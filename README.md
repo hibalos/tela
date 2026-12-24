@@ -16,6 +16,78 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video &amp; audio, Ideogram 4
 
 > **Supported GPUs:** **NVIDIA RTX 20 / 30 / 40 / 50 series** (`sm_75` Turing / Tesla T4, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Release installers ship `sm_86`/`sm_89`/`sm_120` fatbins — build from source with `-DCMAKE_CUDA_ARCHITECTURES=75` (or `native`) for Turing / T4. `sm_80` (A100) is not supported.
 
+---
+
+## Fork Addition: Native Sol-H3-VAE & CrispVAE (`feat/h3-sol-crisp-vae`)
+
+> [!NOTE]
+> This fork branch (`hibalos/tela` @ `feat/h3-sol-crisp-vae`) adds **native C++20/CUDA video decoder support for [Sol-H3-VAE](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) (24L `NonCausalViT3D`, upstream [#129](https://github.com/sfumato-ai/tela/issues/129)) and [MiniMax-H3 CrispVAE](https://huggingface.co/indhic-ai/MiniMax-H3-CrispVAE) (24L + `ContentAnchor2D` + `DetailHead`)**, plus `1-13-1` (`bt709` / `iec61966-2-1`) MP4 color-tag parity for macOS/iOS ColorSync.
+>
+> Upstream `install.sh` / `install.ps1` install official `sfumato-ai/tela` release binaries and do **not** include these changes — build this branch from source below.
+
+### Supported Checkpoints
+
+| Checkpoint | Type | Precision | Encoder Included | CLI Flag |
+|---|---|---|:-:|---|
+| `minimax_h3_crispvae_enc_int8_convrot.safetensors` | CrispVAE 24L | INT8 ConvRot-256 | Yes | `--video-vae` |
+| `minimax_h3_crispvae_int8_convrot.safetensors` | CrispVAE 24L | INT8 ConvRot-256 | No (decode-only) | `--video-vae-decode` |
+| `minimax_h3_crispvae_bf16.safetensors` | CrispVAE 24L | BF16 | No (decode-only) | `--video-vae-decode` |
+| `minimax_h3_sol_vae_int8_convrot.safetensors` | Sol-H3-VAE 24L | INT8 ConvRot-256 | Yes | `--video-vae` |
+| `minimax_h3_sol_vae_fp16.safetensors` / `sol_h3_vae.safetensors` | Sol-H3-VAE 24L | FP16 / BF16 | Yes / No | `--video-vae` / `--video-vae-decode` |
+
+- Auto-detects architecture (`Sol-H3-VAE` vs `CrispVAE`), layer count, and weight quantization (`int8_convrot` vs `bf16`/`fp16`).
+- Supports low-VRAM `Ring` streaming (`--vram-budget`) with bit-exact output parity vs resident mode (`max_diff = 0`).
+- Verified 1:1 against PyTorch `crispvae.py` reference (`50.93 dB` Sol BF16 / `50.77 dB` Crisp BF16 / `49.38 dB` Crisp INT8).
+
+### Build & Usage
+
+```bash
+git clone -b feat/h3-sol-crisp-vae https://github.com/hibalos/tela.git
+cd tela
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build --target tela-cli
+```
+
+```bash
+# 1. Single-file merged Enc+Dec (Ref2V / FL2V / T2V) with CrispVAE INT8
+./build/tela render \
+  --models /path/to/models \
+  --checkpoint Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_int8_convrot.safetensors \
+  --video-vae minimax_h3_crispvae_enc_int8_convrot.safetensors \
+  --ref ref_image.png:match --steps 8 --sampler euler --shift 12/3 --cfg 1.0 \
+  --size 1280x736 --frames 124 --audio generate --vram-budget 14gb \
+  --prompt "..." -o out.mp4
+
+# 2. Decode-only checkpoint (pairs with stock video VAE for encoding if needed)
+./build/tela decode latent.safetensors \
+  --models /path/to/models \
+  --video-vae-decode minimax_h3_crispvae_int8_convrot.safetensors \
+  -o out.mp4
+```
+
+### Benchmarks (RTX 5070 Ti 16 GB · `1280×736`, 124f / 5.17 s)
+
+**Video VAE Pure GPU Decode (INT8 ConvRot):**
+
+| Video VAE | Pure GPU Decode | vs Tela Stock 36L | Peak VRAM (`nvidia-smi`) |
+|---|---:|---:|---:|
+| Tela Stock H3 VAE 36L INT8 | `7.74 s` | `1.00×` | `4,048 MiB` |
+| **CrispVAE 24L INT8 (this fork)** | **`3.56 s`** | **`2.17×`** | **`3,526 MiB`** (`-522 MiB`) |
+| **Sol-H3-VAE 24L INT8 (this fork)** | **`2.75 s`** | **`2.81×`** | **`3,482 MiB`** (`-566 MiB`) |
+
+*(ComfyUI 0.50.0 resident INT8 on the same GPU: Stock `9.16 s` / CrispVAE v0.3.0 `3.77 s` (`5,304 MiB`) / Sol-H3 `2.91 s` (`5,182 MiB`).)*
+
+**Identical-Condition Ref2V E2E (`TurboFusion8s` 8 steps, `Qwen3-VL 32B NVFP4`, 124f + Audio):**
+
+| Resolution & VAE | ComfyUI 0.50.0 | Tela Fork (Cold / Warm prompt) | Speedup | Peak VRAM (ComfyUI → Tela) |
+|---|---:|---:|---:|---|
+| **`1280×736` · CrispVAE INT8** | `257.7 s` (`212.0 s` DiT) | **`98.0 s` / `91.4 s`** (`71.5 s` DiT) | **`2.63×` / `2.82×`** | `14,842 → 13,336 MiB` |
+| **`1280×736` · Sol-H3 INT8** | `245.5 s` (`209.9 s` DiT) | **`90.6 s`** (Warm) | **`2.71×`** | `14,938 → 13,336 MiB` |
+| **`864×480` · CrispVAE INT8** | `107.6 s` (`71.7 s` DiT) | **`51.2 s` / `45.8 s`** (`27.8 s` DiT) | **`2.10×` / `2.35×`** | `15,230 → 13,536 MiB` |
+| **`864×480` · Sol-H3 INT8** | `103.4 s` (`72.4 s` DiT) | **`44.4 s`** (Warm) | **`2.33×`** | `15,258 → 13,536 MiB` |
+
+---
+
 *We are shipping like crazy, we will introduce bugs, regression and fix them on the clock - we are in beta, till we hit v1.0.0 do not consider it stable but workable - love you guys 💝*
 
 ### Quick Install
