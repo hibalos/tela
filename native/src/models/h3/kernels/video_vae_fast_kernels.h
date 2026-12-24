@@ -28,6 +28,15 @@ void launch_fast_pack_prefix_kv(const __nv_bfloat16* ring_qkv, const int* gslot_
 void launch_fast_rms_norm_quant_int8(int rows, const __nv_bfloat16* x, const float* norm_w,
                                      std::int8_t* q_codes, float* q_scale, cudaStream_t stream);
 
+void launch_fast_add_scaled_norm_quant_int8(int rows, __nv_bfloat16* x, const __nv_bfloat16* y,
+                                            const float* scale, const float* next_norm,
+                                            std::int8_t* q_codes, float* q_scale, cudaStream_t stream);
+
+std::size_t fast_global_attn_workspace_bytes(int max_S, int heads) noexcept;
+
+void launch_fast_global_attn_bf16(const __nv_bfloat16* ring_qkv, int s0, int nrows, int S, int heads,
+                                  void* workspace, __nv_bfloat16* ring_attn_out, cudaStream_t stream);
+
 void launch_anchor_logits(const __nv_bfloat16* kk, const float* query, int t_chunk, int hw,
                           int heads, int head_dim, float* logits_out, cudaStream_t stream);
 
@@ -69,12 +78,31 @@ void launch_dw_temporal_nhwc_bf16(const __nv_bfloat16* prev2, const __nv_bfloat1
                                   const float* w_3c, int F, int hw, int C, __nv_bfloat16* out,
                                   __nv_bfloat16* next_prev2, cudaStream_t stream);
 
+void launch_dw_temporal_mlp_add_c16_nhwc_bf16(const __nv_bfloat16* prev2, const __nv_bfloat16* x_dw,
+                                              const float* tdw_w, const __nv_bfloat16* pw1_w,
+                                              const __nv_bfloat16* pw1_b, const __nv_bfloat16* pw2_w,
+                                              const __nv_bfloat16* pw2_b, int F, int hw,
+                                              __nv_bfloat16* xf_inout, __nv_bfloat16* next_prev2,
+                                              cudaStream_t stream);
+
+std::size_t fast_gn3_workspace_bytes(int F, int hw, int groups) noexcept;
+
+void launch_fast_group_norm_silu_add_c3_nhwc_bf16(const __nv_bfloat16* x_in, const float* weight,
+                                                  const float* bias, __nv_bfloat16* x_inout,
+                                                  void* workspace, int F, int hw, int C, int groups,
+                                                  float eps, cudaStream_t stream);
+
 void launch_avg_pool2d_nhwc_bf16(const __nv_bfloat16* x, int F, int H, int W, int C, int k,
                                  __nv_bfloat16* out, cudaStream_t stream);
 
 void launch_pixel_shuffle2_add_nhwc_bf16(const __nv_bfloat16* x4, const __nv_bfloat16* skip,
                                          int F, int H, int W, int C_out, __nv_bfloat16* out,
                                          cudaStream_t stream);
+
+void launch_pixel_shuffle2_add_rgb_nhwc_bf16(const __nv_bfloat16* x4, const __nv_bfloat16* rgb,
+                                             const __nv_bfloat16* rgb_w, const __nv_bfloat16* rgb_b,
+                                             int F, int H, int W, int C_out, __nv_bfloat16* out,
+                                             cudaStream_t stream);
 
 void launch_fast_unpatchify_nhwc_bf16(const __nv_bfloat16* patches, int n_t, int H, int W, int C,
                                       int pt, int p, int trim, bool only_first,

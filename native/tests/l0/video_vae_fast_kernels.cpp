@@ -170,6 +170,67 @@ void test_gather_scatter_prefix_and_quant(Rng& rng, cudaStream_t stream) {
   CUDA_CHECK(cudaStreamSynchronize(stream));
   const auto scales_h = scales_d.download(stream);
   for (float sc : scales_h) require(std::isfinite(sc) && sc > 0.0f, "rms_norm_quant_int8 finite scale");
+
+  const auto yq_h = rand_bf16(rng, sz(qrows, vae::k_dec_dim));
+  std::vector<float> sc_h(vae::k_dec_dim, 0.5f);
+  DeviceBuf<__nv_bfloat16> xq_fused_d(xq_h);
+  const DeviceBuf<__nv_bfloat16> yq_d(yq_h);
+  const DeviceBuf<float> sc_d(sc_h);
+  DeviceBuf<std::int8_t> codes_f_d(sz(qrows, vae::k_dec_dim));
+  DeviceBuf<float> scales_f_d(qrows);
+  vae::launch_fast_add_scaled_norm_quant_int8(qrows, xq_fused_d.ptr, yq_d.ptr, sc_d.ptr, nw_d.ptr, codes_f_d.ptr,
+                                               scales_f_d.ptr, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const auto xq_fused_h = xq_fused_d.download(stream);
+  const auto scales_f_h = scales_f_d.download(stream);
+  for (int r = 0; r < qrows; ++r) {
+    require(std::isfinite(scales_f_h[sz(r)]) && scales_f_h[sz(r)] > 0.0f, "fused norm quant scale");
+    for (int d = 0; d < 16; ++d) {
+      const float ref = bf16_to_f(f_to_bf16(bf16_to_f(xq_h[sz(r, vae::k_dec_dim) + d]) +
+                                            0.5f * bf16_to_f(yq_h[sz(r, vae::k_dec_dim) + d])));
+      require(bf16_to_f(xq_fused_h[sz(r, vae::k_dec_dim) + d]) == ref, "fused add_scaled mismatch");
+    }
+  }
+
+  constexpr int g_nrows = 70, g_S = 5, g_heads = 4;
+  const auto g_qkv_h = rand_bf16(rng, sz(g_nrows, g_heads * 3 * vae::k_dec_head_dim), 0.5f);
+  const DeviceBuf<__nv_bfloat16> g_qkv_d(g_qkv_h);
+  DeviceBuf<__nv_bfloat16> g_out_d(sz(g_nrows, g_heads * vae::k_dec_head_dim));
+  DeviceBuf<std::byte> g_ws_d(vae::fast_global_attn_workspace_bytes(g_S, g_heads));
+  vae::launch_fast_global_attn_bf16(g_qkv_d.ptr, 0, g_nrows, g_S, g_heads, g_ws_d.ptr, g_out_d.ptr, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const auto g_out_h = g_out_d.download(stream);
+  const int g0 = g_nrows - g_S;
+  for (int q = 0; q < g_S; ++q) {
+    for (int h = 0; h < g_heads; ++h) {
+      std::vector<double> logits(g_nrows, 0.0);
+      double mx = -1e30;
+      for (int k = 0; k < g_nrows; ++k) {
+        double dot = 0.0;
+        for (int d = 0; d < vae::k_dec_head_dim; ++d) {
+          const double qv = bf16_to_f(g_qkv_h[(sz(g0 + q) * g_heads * 3 + sz(h) * 3) * vae::k_dec_head_dim + d]);
+          const double kv = bf16_to_f(g_qkv_h[(sz(k) * g_heads * 3 + sz(h) * 3 + 1) * vae::k_dec_head_dim + d]);
+          dot += qv * kv;
+        }
+        logits[sz(k)] = dot * 0.125;
+        mx = std::max(mx, logits[sz(k)]);
+      }
+      double sum = 0.0;
+      for (double& lv : logits) {
+        lv = std::exp(lv - mx);
+        sum += lv;
+      }
+      for (int d = 0; d < vae::k_dec_head_dim; ++d) {
+        double acc = 0.0;
+        for (int k = 0; k < g_nrows; ++k) {
+          const double vv = bf16_to_f(g_qkv_h[(sz(k) * g_heads * 3 + sz(h) * 3 + 2) * vae::k_dec_head_dim + d]);
+          acc += (logits[sz(k)] / sum) * vv;
+        }
+        const float got = bf16_to_f(g_out_h[(sz(g0 + q) * g_heads + h) * vae::k_dec_head_dim + d]);
+        require(std::abs(double(got) - acc) < 2e-2, "fast_global_attn mismatch");
+      }
+    }
+  }
 }
 
 void test_anchor_and_tap(Rng& rng, cudaStream_t stream) {
@@ -294,6 +355,89 @@ void test_detail_and_head_kernels(Rng& rng, cudaStream_t stream) {
   for (std::size_t i = 0; i < f32_h.size(); ++i) {
     require(f32_h[i] >= 0.0f && f32_h[i] <= 1.0f, "finalize range");
     require(u8_h[i] == static_cast<std::uint8_t>(std::rintf(f32_h[i] * 255.0f)), "finalize u8/f32 consistency");
+  }
+
+  for (int C_gn : {24, 48}) {
+    const int G_gn = C_gn / 3;
+    constexpr int F_gn = 2, hw_gn = 19;
+    const auto gn_in_h = rand_bf16(rng, sz(F_gn * hw_gn, C_gn));
+    auto gn_io_h = rand_bf16(rng, sz(F_gn * hw_gn, C_gn));
+    std::vector<float> gn_w(C_gn), gn_b(C_gn);
+    for (float& v : gn_w) v = static_cast<float>(0.5 + rng.uniform());
+    for (float& v : gn_b) v = static_cast<float>((rng.uniform() - 0.5) * 0.2);
+    const DeviceBuf<__nv_bfloat16> gn_in_d(gn_in_h);
+    DeviceBuf<__nv_bfloat16> gn_io_d(gn_io_h);
+    const DeviceBuf<float> gn_w_d(gn_w), gn_b_d(gn_b);
+    DeviceBuf<std::byte> gn_ws_d(vae::fast_gn3_workspace_bytes(F_gn, hw_gn, G_gn));
+    vae::launch_fast_group_norm_silu_add_c3_nhwc_bf16(gn_in_d.ptr, gn_w_d.ptr, gn_b_d.ptr, gn_io_d.ptr, gn_ws_d.ptr,
+                                                      F_gn, hw_gn, C_gn, G_gn, 1e-6f, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto gn_got = gn_io_d.download(stream);
+    for (int f = 0; f < F_gn; ++f) {
+      for (int g = 0; g < G_gn; ++g) {
+        double mean = 0.0, var = 0.0;
+        for (int p = 0; p < hw_gn; ++p)
+          for (int k = 0; k < 3; ++k) mean += bf16_to_f(gn_in_h[(sz(f) * hw_gn + p) * C_gn + g * 3 + k]);
+        mean /= double(hw_gn * 3);
+        for (int p = 0; p < hw_gn; ++p)
+          for (int k = 0; k < 3; ++k) {
+            const double d = bf16_to_f(gn_in_h[(sz(f) * hw_gn + p) * C_gn + g * 3 + k]) - mean;
+            var += d * d;
+          }
+        var /= double(hw_gn * 3);
+        const double inv = 1.0 / std::sqrt(var + 1e-6);
+        for (int p = 0; p < hw_gn; ++p)
+          for (int k = 0; k < 3; ++k) {
+            const int c = g * 3 + k;
+            const std::size_t idx = (sz(f) * hw_gn + p) * C_gn + c;
+            const double n = (bf16_to_f(gn_in_h[idx]) - mean) * inv * gn_w[sz(c)] + gn_b[sz(c)];
+            const double s = n / (1.0 + std::exp(-n));
+            const double ref = bf16_to_f(gn_io_h[idx]) + s;
+            require(std::abs(double(bf16_to_f(gn_got[idx])) - ref) < 3e-2, "fast_gn3 mismatch");
+          }
+      }
+    }
+  }
+
+  constexpr int C16 = 16, F16 = 2, H16 = 4, W16 = 4, hw16 = H16 * W16;
+  const auto x16_h = rand_bf16(rng, sz(F16 * hw16, C16), 0.5f);
+  const auto dw16_w = rand_bf16(rng, sz(C16, 9), 0.3f), dw16_b = rand_bf16(rng, C16, 0.1f);
+  const auto pw1_w = rand_bf16(rng, sz(32, C16), 0.3f), pw1_b = rand_bf16(rng, 32, 0.1f);
+  const auto pw2_w = rand_bf16(rng, sz(C16, 32), 0.3f), pw2_b = rand_bf16(rng, C16, 0.1f);
+  const auto out16_w = rand_bf16(rng, sz(3 * C16, 9), 0.3f), out16_b = rand_bf16(rng, 3, 0.1f);
+  std::vector<float> tdw16_w(sz(3, C16), 0.25f);
+  DeviceBuf<__nv_bfloat16> xf16_d(x16_h), dw16_out_d(sz(F16 * hw16, C16)), next16_d(sz(2 * hw16, C16));
+  DeviceBuf<__nv_bfloat16> out16_d(sz(F16 * hw16, 3));
+  const DeviceBuf<__nv_bfloat16> dw16_w_d(dw16_w), dw16_b_d(dw16_b), pw1_w_d(pw1_w), pw1_b_d(pw1_b), pw2_w_d(pw2_w),
+      pw2_b_d(pw2_b), out16_w_d(out16_w), out16_b_d(out16_b);
+  const DeviceBuf<float> tdw16_w_d(tdw16_w);
+  vae::launch_dw_conv2d_3x3_nhwc_bf16(xf16_d.ptr, dw16_w_d.ptr, dw16_b_d.ptr, F16, H16, W16, C16, dw16_out_d.ptr,
+                                      stream);
+  vae::launch_dw_temporal_mlp_add_c16_nhwc_bf16(nullptr, dw16_out_d.ptr, tdw16_w_d.ptr, pw1_w_d.ptr, pw1_b_d.ptr,
+                                                pw2_w_d.ptr, pw2_b_d.ptr, F16, hw16, xf16_d.ptr, next16_d.ptr, stream);
+  vae::launch_conv2d_3x3_direct_nhwc_bf16(xf16_d.ptr, out16_w_d.ptr, out16_b_d.ptr, F16, H16, W16, C16, 3, out16_d.ptr,
+                                          stream);
+
+  const auto up_rgb_x4 = rand_bf16(rng, sz(1 * 2 * 2, 4 * C16), 0.5f);
+  const auto rgb_h = rand_bf16(rng, sz(1 * 4 * 4, 3), 0.5f);
+  const auto rgb_w = rand_bf16(rng, sz(C16, 3), 0.3f), rgb_b = rand_bf16(rng, C16, 0.1f);
+  const DeviceBuf<__nv_bfloat16> up_x4_d(up_rgb_x4), rgb_d(rgb_h), rgb_w_d(rgb_w), rgb_b_d(rgb_b);
+  DeviceBuf<__nv_bfloat16> shuf_rgb_d(sz(1 * 4 * 4, C16));
+  vae::launch_pixel_shuffle2_add_rgb_nhwc_bf16(up_x4_d.ptr, rgb_d.ptr, rgb_w_d.ptr, rgb_b_d.ptr, 1, 2, 2, C16,
+                                               shuf_rgb_d.ptr, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const auto shuf_rgb_got = shuf_rgb_d.download(stream);
+  for (int oy = 0; oy < 4; ++oy) {
+    for (int ox = 0; ox < 4; ++ox) {
+      const int p = oy * 4 + ox, iy = oy >> 1, dy = oy & 1, ix = ox >> 1, dx = ox & 1;
+      for (int c = 0; c < C16; ++c) {
+        double skip = bf16_to_f(rgb_b[sz(c)]);
+        for (int ci = 0; ci < 3; ++ci) skip += bf16_to_f(rgb_h[sz(p, 3) + ci]) * bf16_to_f(rgb_w[sz(c, 3) + ci]);
+        const double ref = skip + bf16_to_f(up_rgb_x4[sz(iy * 2 + ix, 4 * C16) + c * 4 + dy * 2 + dx]);
+        require(std::abs(double(bf16_to_f(shuf_rgb_got[sz(p, C16) + c])) - ref) < 3e-2,
+                "pixel_shuffle2_add_rgb mismatch");
+      }
+    }
   }
 }
 

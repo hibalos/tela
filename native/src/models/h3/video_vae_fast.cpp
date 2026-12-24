@@ -51,6 +51,7 @@ namespace {
 
 constexpr int k_fast_ring = 2;
 constexpr int k_fast_max_windows = 32;
+constexpr int k_fast_ff_rows_hi = 8192;
 constexpr int k_fast_ff_rows_default = 4096;
 constexpr int k_fast_ff_rows_low = 1024;
 constexpr int k_anchor_heads = 4;
@@ -513,22 +514,18 @@ void run_post_int8(nn::Ctx& c, int l, const FastStaticWeights& sw, const FastLay
     const int sr = std::min(ff_rows, x_blk.rows - i);
     auto x_sub = x_blk.slice(i, sr);
     auto a_sub = attn_blk.slice(i, sr);
+    auto cur8_ws = c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, sr, k_dec_dim));
+    const auto cur8 = nn::CodedTensor::at(linear::Format::int8, linear::Path::base, cur8_ws.data, sr, k_dec_dim);
     {
       auto out_scope = c.scope();
       auto out_y = lw.out(c, nn::Tensor<const __nv_bfloat16>{a_sub.data, sr, k_dec_dim});
-      if (!c.is_measuring()) norm::gate_broadcast(x_sub.data, out_y.data, sw.scale1 + vec_off, sr, k_dec_dim, c.stream);
-    }
-    auto mid = c.alloc<__nv_bfloat16>(sr, k_dec_ff_dim);
-    {
-      auto w1_scope = c.scope();
-      auto ws = c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, sr, k_dec_dim));
-      const auto cur8 = nn::CodedTensor::at(linear::Format::int8, linear::Path::base, ws.data, sr, k_dec_dim);
       if (!c.is_measuring()) {
-        launch_fast_rms_norm_quant_int8(sr, x_sub.data, sw.norm2 + vec_off,
-                                        static_cast<std::int8_t*>(cur8.codes), cur8.scale, c.stream);
-        linear::int8::multiply_swiglu(cur8.view(), lw.w1.w, mid.data, c.stream);
+        launch_fast_add_scaled_norm_quant_int8(sr, x_sub.data, out_y.data, sw.scale1 + vec_off, sw.norm2 + vec_off,
+                                               static_cast<std::int8_t*>(cur8.codes), cur8.scale, c.stream);
       }
     }
+    auto mid = c.alloc<__nv_bfloat16>(sr, k_dec_ff_dim);
+    if (!c.is_measuring()) linear::int8::multiply_swiglu(cur8.view(), lw.w1.w, mid.data, c.stream);
     auto w2_y = lw.w2(c, nn::Tensor<const __nv_bfloat16>{mid.data, sr, k_dec_ff_dim});
     if (!c.is_measuring()) norm::gate_broadcast(x_sub.data, w2_y.data, sw.scale2 + vec_off, sr, k_dec_dim, c.stream);
   }
@@ -553,7 +550,13 @@ void run_window_span(nn::Ctx& c, const FastPersistent& pers, const FastWindowSpa
 }
 
 void run_global_attention(nn::Ctx& c, nn::Tensor<__nv_bfloat16> ring_qkv,
-                          nn::Tensor<__nv_bfloat16> ring_attn_out, int s0, int nrows, int S) {
+                          nn::Tensor<__nv_bfloat16> ring_attn_out, int s0, int nrows, int S,
+                          void* global_ws) {
+  if (S <= 8 && global_ws) {
+    launch_fast_global_attn_bf16(ring_qkv.data, s0, nrows, S, k_dec_heads, global_ws, ring_attn_out.data,
+                                 c.stream);
+    return;
+  }
   const int g_slot0 = s0 + nrows - S;
   __nv_bfloat16* qkv_slot = ring_qkv.row(s0);
   flash::Args ga{};
@@ -576,7 +579,8 @@ void run_global_attention(nn::Ctx& c, nn::Tensor<__nv_bfloat16> ring_qkv,
 
 void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo,
                          const FastStaticWeights& sw, const FastPersistent& pers, Ring* ring,
-                         const gpu::Event* layer_ready, std::size_t slot_bytes, int ff_rows) {
+                         RingFeeder* resident_feeder, const gpu::Event* layer_ready,
+                         std::size_t slot_bytes, int ff_rows) {
   auto scope = c.scope();
   const int ring_rows = checked_mul_i32(k_fast_ring, geo.slot_rows, "ring_rows");
   auto ring_qkv = c.alloc<__nv_bfloat16>(ring_rows, k_dec_qkv_dim);
@@ -584,6 +588,7 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
   auto win_qkv = c.alloc<__nv_bfloat16>(geo.max_win_rows, k_dec_qkv_dim);
   auto win_out = c.alloc<__nv_bfloat16>(geo.max_win_rows, k_dec_dim);
   auto prefix_kv = c.alloc<__nv_bfloat16>(2 * k_dec_heads * (2 * geo.S), k_dec_head_dim);
+  auto global_ws = c.alloc_ws(fast_global_attn_workspace_bytes(geo.S, k_dec_heads));
 
   if (c.is_measuring()) {
     Bump lb = Bump::measure();
@@ -606,6 +611,7 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
   for (int l = 0; l < cfg.num_layers; ++l) {
     if (cfg.use_anchor && l == cfg.tap_at) run_tap(c, cfg, sw, pers, geo, 0);
 
+    if (resident_feeder) resident_feeder->wait_issued(l);
     if (layer_ready) layer_ready[l].wait_on(c.stream);
     Ring::Guard lease = ring ? ring->lease(l) : Ring::Guard{};
     std::byte* lptr = pers.dev_layers ? (pers.dev_layers + std::size_t(l) * slot_bytes)
@@ -636,7 +642,7 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
 
       for (const FastWindowSpan& wb : sh.windows_at[std::size_t(b)])
         run_window_span(c, pers, wb, ring_qkv, ring_attn_out, win_qkv, win_out, prefix_kv);
-      run_global_attention(c, ring_qkv, ring_attn_out, s0, nrows, geo.S);
+      run_global_attention(c, ring_qkv, ring_attn_out, s0, nrows, geo.S, global_ws.data);
 
       for (int blk_c : sh.blocks_at[std::size_t(b)]) {
         const int c0 = geo.rows[std::size_t(blk_c)].first;
@@ -694,13 +700,10 @@ void run_dense_res_block(nn::Ctx& c, const DenseResWeights& bw, DetailStateBufs:
   auto conv_out = c.alloc<__nv_bfloat16>(f_hw, C);
   {
     auto col_scope = c.scope();
-    auto col = c.alloc<__nv_bfloat16>(hw, C * 9);
+    auto col = c.alloc<__nv_bfloat16>(f_hw, C * 9);
     if (!c.is_measuring()) {
-      for (int f = 0; f < F; ++f) {
-        launch_im2col_nhwc_bf16(x_inout + std::size_t(f) * hw * C, 1, H, W, C, dil, col.data, c.stream);
-        gemm_bf16(c, bw.conv_w, col.data, conv_out.data + std::size_t(f) * hw * C, bw.conv_b, hw, C, C * 9,
-                  blas_ws);
-      }
+      launch_im2col_nhwc_bf16(x_inout, F, H, W, C, dil, col.data, c.stream);
+      gemm_bf16(c, bw.conv_w, col.data, conv_out.data, bw.conv_b, f_hw, C, C * 9, blas_ws);
     }
   }
   auto mix_out = c.alloc<__nv_bfloat16>(f_hw, C);
@@ -715,33 +718,35 @@ void run_dense_res_block(nn::Ctx& c, const DenseResWeights& bw, DetailStateBufs:
     }
     gemm_bf16(c, bw.tconv_w, cat3.data, mix_out.data, bw.tconv_b, f_hw, C, 3 * C, blas_ws);
   }
-  auto gn_ws = c.alloc_ws(norm::group_norm_workspace_bytes(F, hw, groups));
-  if (!c.is_measuring()) {
-    norm::group_norm_bf16(mix_out.data, bw.norm_w, bw.norm_b, conv_out.data, gn_ws.data, F, hw, C, groups,
-                          k_dec_eps, true, c.stream);
-    norm::add_inplace(x_inout, conv_out.data, std::size_t(f_hw) * C, c.stream);
+  if (C == groups * 3 && (C == 24 || C == 48)) {
+    auto gn_ws = c.alloc_ws(fast_gn3_workspace_bytes(F, hw, groups));
+    if (!c.is_measuring()) {
+      launch_fast_group_norm_silu_add_c3_nhwc_bf16(mix_out.data, bw.norm_w, bw.norm_b, x_inout, gn_ws.data, F, hw, C,
+                                                   groups, k_dec_eps, c.stream);
+    }
+  } else {
+    auto gn_ws = c.alloc_ws(norm::group_norm_workspace_bytes(F, hw, groups));
+    if (!c.is_measuring()) {
+      norm::group_norm_bf16(mix_out.data, bw.norm_w, bw.norm_b, conv_out.data, gn_ws.data, F, hw, C, groups,
+                            k_dec_eps, true, c.stream);
+      norm::add_inplace(x_inout, conv_out.data, std::size_t(f_hw) * C, c.stream);
+    }
   }
 }
 
 void run_dw_res_block(nn::Ctx& c, const DWResWeights& fb, DetailStateBufs::Slot& fslot, int F, int Hf, int Wf,
-                      __nv_bfloat16* xf, void* blas_ws) {
+                      __nv_bfloat16* xf) {
   auto scope = c.scope();
   const int hw_f = Hf * Wf;
   const int f_hw = checked_mul_i32(F, hw_f, "detail f_hw_full");
   auto dw_out = c.alloc<__nv_bfloat16>(f_hw, k_detail_f_ch);
-  auto tdw_out = c.alloc<__nv_bfloat16>(f_hw, k_detail_f_ch);
-  auto pw1_out = c.alloc<__nv_bfloat16>(f_hw, 32);
   if (!c.is_measuring()) {
     launch_dw_conv2d_3x3_nhwc_bf16(xf, fb.dw_w, fb.dw_b, F, Hf, Wf, k_detail_f_ch, dw_out.data, c.stream);
-    launch_dw_temporal_nhwc_bf16(fslot.valid ? fslot.cur : nullptr, dw_out.data, fb.tdw_w, F, hw_f,
-                                 k_detail_f_ch, tdw_out.data, fslot.next, c.stream);
+    launch_dw_temporal_mlp_add_c16_nhwc_bf16(fslot.valid ? fslot.cur : nullptr, dw_out.data, fb.tdw_w, fb.pw1_w,
+                                             fb.pw1_b, fb.pw2_w, fb.pw2_b, F, hw_f, xf, fslot.next, c.stream);
     std::swap(fslot.cur, fslot.next);
     fslot.valid = true;
   }
-  gemm_bf16(c, fb.pw1_w, tdw_out.data, pw1_out.data, fb.pw1_b, f_hw, 32, k_detail_f_ch, blas_ws);
-  if (!c.is_measuring()) norm::silu(pw1_out.data, std::size_t(f_hw) * 32, c.stream);
-  gemm_bf16(c, fb.pw2_w, pw1_out.data, dw_out.data, fb.pw2_b, f_hw, k_detail_f_ch, 32, blas_ws);
-  if (!c.is_measuring()) norm::add_inplace(xf, dw_out.data, std::size_t(f_hw) * k_detail_f_ch, c.stream);
 }
 
 void run_detail_chunk(nn::Ctx& c, const FastConfig& cfg, const DetailWeights& dw, DetailStateBufs& st,
@@ -752,32 +757,30 @@ void run_detail_chunk(nn::Ctx& c, const FastConfig& cfg, const DetailWeights& dw
   const int Hh = H_lat * 8, Wh = W_lat * 8, f_hw_h = checked_mul_i32(F, Hh * Wh, "f_hw_h");
   const int Hf = H_lat * 16, Wf = W_lat * 16, f_hw_f = checked_mul_i32(F, Hf * Wf, "f_hw_f");
 
-  auto xq = c.alloc<__nv_bfloat16>(f_hw_q, k_detail_q_ch);
-  {
-    auto p_scope = c.scope();
-    auto rgb_q = c.alloc<__nv_bfloat16>(f_hw_q, 3);
-    if (!c.is_measuring()) {
-      launch_avg_pool2d_nhwc_bf16(base_in, F, Hf, Wf, 3, 4, rgb_q.data, c.stream);
-      launch_conv1x1_direct_nhwc_bf16(rgb_q.data, dw.rgb_q_w, dw.rgb_q_b, f_hw_q, 3, k_detail_q_ch, xq.data,
-                                      c.stream);
-      norm::add_inplace(xq.data, q_in, std::size_t(f_hw_q) * k_detail_q_ch, c.stream);
-    }
-  }
-  for (std::size_t i = 0; i < cfg.q_dil.size(); ++i)
-    run_dense_res_block(c, dw.q_blocks[i], st.q_st[i], F, Hq, Wq, k_detail_q_ch, 16, cfg.q_dil[i], xq.data, blas_ws);
-
   auto xh = c.alloc<__nv_bfloat16>(f_hw_h, k_detail_h_ch);
   {
-    auto u_scope = c.scope();
+    auto q_scope = c.scope();
+    auto xq = c.alloc<__nv_bfloat16>(f_hw_q, k_detail_q_ch);
+    {
+      auto p_scope = c.scope();
+      auto rgb_q = c.alloc<__nv_bfloat16>(f_hw_q, 3);
+      if (!c.is_measuring()) {
+        launch_avg_pool2d_nhwc_bf16(base_in, F, Hf, Wf, 3, 4, rgb_q.data, c.stream);
+        launch_conv1x1_direct_nhwc_bf16(rgb_q.data, dw.rgb_q_w, dw.rgb_q_b, f_hw_q, 3, k_detail_q_ch, xq.data,
+                                        c.stream);
+        norm::add_inplace(xq.data, q_in, std::size_t(f_hw_q) * k_detail_q_ch, c.stream);
+      }
+    }
+    for (std::size_t i = 0; i < cfg.q_dil.size(); ++i)
+      run_dense_res_block(c, dw.q_blocks[i], st.q_st[i], F, Hq, Wq, k_detail_q_ch, 16, cfg.q_dil[i], xq.data, blas_ws);
+
     auto up_q = c.alloc<__nv_bfloat16>(f_hw_q, 96);
     auto rgb_h = c.alloc<__nv_bfloat16>(f_hw_h, 3);
-    auto skip_h = c.alloc<__nv_bfloat16>(f_hw_h, k_detail_h_ch);
     gemm_bf16(c, dw.up_h_w, xq.data, up_q.data, dw.up_h_b, f_hw_q, 96, k_detail_q_ch, blas_ws);
     if (!c.is_measuring()) {
       launch_avg_pool2d_nhwc_bf16(base_in, F, Hf, Wf, 3, 2, rgb_h.data, c.stream);
-      launch_conv1x1_direct_nhwc_bf16(rgb_h.data, dw.rgb_h_w, dw.rgb_h_b, f_hw_h, 3, k_detail_h_ch, skip_h.data,
-                                      c.stream);
-      launch_pixel_shuffle2_add_nhwc_bf16(up_q.data, skip_h.data, F, Hq, Wq, k_detail_h_ch, xh.data, c.stream);
+      launch_pixel_shuffle2_add_rgb_nhwc_bf16(up_q.data, rgb_h.data, dw.rgb_h_w, dw.rgb_h_b, F, Hq, Wq,
+                                              k_detail_h_ch, xh.data, c.stream);
     }
   }
   for (int i = 0; i < k_detail_h_blocks; ++i)
@@ -787,16 +790,14 @@ void run_detail_chunk(nn::Ctx& c, const FastConfig& cfg, const DetailWeights& dw
   {
     auto u_scope = c.scope();
     auto up_h = c.alloc<__nv_bfloat16>(f_hw_h, 64);
-    auto skip_f = c.alloc<__nv_bfloat16>(f_hw_f, k_detail_f_ch);
     gemm_bf16(c, dw.up_f_w, xh.data, up_h.data, dw.up_f_b, f_hw_h, 64, k_detail_h_ch, blas_ws);
     if (!c.is_measuring()) {
-      launch_conv1x1_direct_nhwc_bf16(base_in, dw.rgb_f_w, dw.rgb_f_b, f_hw_f, 3, k_detail_f_ch, skip_f.data,
-                                      c.stream);
-      launch_pixel_shuffle2_add_nhwc_bf16(up_h.data, skip_f.data, F, Hh, Wh, k_detail_f_ch, xf.data, c.stream);
+      launch_pixel_shuffle2_add_rgb_nhwc_bf16(up_h.data, base_in, dw.rgb_f_w, dw.rgb_f_b, F, Hh, Wh,
+                                              k_detail_f_ch, xf.data, c.stream);
     }
   }
   for (int i = 0; i < cfg.f_depth; ++i)
-    run_dw_res_block(c, dw.f_blocks[std::size_t(i)], st.f_st[std::size_t(i)], F, Hf, Wf, xf.data, blas_ws);
+    run_dw_res_block(c, dw.f_blocks[std::size_t(i)], st.f_st[std::size_t(i)], F, Hf, Wf, xf.data);
 
   if (!c.is_measuring())
     launch_conv2d_3x3_direct_nhwc_bf16(xf.data, dw.out_w, dw.out_b, F, Hf, Wf, k_detail_f_ch, 3, delta_out, c.stream);
@@ -910,7 +911,7 @@ std::size_t measure_fast_decode(const FastConfig& cfg, const FastGeometry& geo, 
   Bump sb = Bump::measure();
   const FastStaticWeights dummy_sw = carve_fast_static(sb, cfg);
   if (cfg.use_anchor) run_anchor_2d(c, cfg, geo, dummy_sw, pers);
-  run_backbone_stream(c, cfg, geo, dummy_sw, pers, nullptr, nullptr, slot_bytes, ff_rows);
+  run_backbone_stream(c, cfg, geo, dummy_sw, pers, nullptr, nullptr, nullptr, slot_bytes, ff_rows);
   float dummy_f32 = 0.f;
   run_decode_head(c, cfg, geo, dummy_sw, pers, only_first, nullptr, nullptr, need_f32 ? &dummy_f32 : nullptr);
   return c.total_bytes();
@@ -924,9 +925,9 @@ struct FastDecodePlan {
 
 FastDecodePlan select_fast_plan(const FastConfig& cfg, const FastGeometry& geo, std::size_t static_bytes,
                                 std::size_t slot_bytes, std::size_t limit_bytes, bool only_first, bool need_f32) {
-  const std::size_t res_def =
-      measure_fast_decode(cfg, geo, static_bytes, slot_bytes, true, k_fast_ff_rows_default, only_first, need_f32);
-  if (res_def <= limit_bytes) return {true, k_fast_ff_rows_default, res_def};
+  const std::size_t res_hi =
+      measure_fast_decode(cfg, geo, static_bytes, slot_bytes, true, k_fast_ff_rows_hi, only_first, need_f32);
+  if (res_hi <= limit_bytes) return {true, k_fast_ff_rows_hi, res_hi};
 
   std::vector<FastDecodePlan> cands;
   std::vector<vram::Option> opts;
@@ -936,8 +937,9 @@ FastDecodePlan select_fast_plan(const FastConfig& cfg, const FastGeometry& geo, 
     opts.push_back({.workspace_bytes = bytes, .extra_ms = penalty});
     cands.push_back({resident, ff_rows, bytes});
   };
-  add(true, k_fast_ff_rows_default, 0.0);
-  add(true, k_fast_ff_rows_low, 1.0);
+  add(true, k_fast_ff_rows_hi, 0.0);
+  add(true, k_fast_ff_rows_default, 0.5);
+  add(true, k_fast_ff_rows_low, 1.5);
   add(false, k_fast_ff_rows_default, 20.0);
   add(false, k_fast_ff_rows_low, 25.0);
   const vram::Pick picked = vram::pick(limit_bytes, {}, opts, 22.0, 1.0);
@@ -1460,8 +1462,7 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
   const int out_frames = Decoder::output_frames(t);
   const std::size_t out_elems = std::size_t(out_frames) * (std::size_t(h) * k_vae_ratio) *
                                 (std::size_t(w) * k_vae_ratio) * k_rgb_channels;
-  std::vector<std::uint8_t> out_u8(out_elems);
-  if (frames_f32) frames_f32->resize(out_elems);
+  std::vector<std::uint8_t> out_u8;
 
   std::vector<float> still_z;
   const float* z_host = latent;
@@ -1480,6 +1481,7 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
   std::vector<gpu::Event> layer_ready;
   gpu::StreamSyncGuard stream_guard{stream};
   PinnedUploader::DrainGuard drain_guard(impl_->uploader, &copy_stream);
+  std::unique_ptr<RingFeeder> resident_feeder;
 
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const FastPersistent pers =
@@ -1499,11 +1501,30 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
   if (!geo.flat_gk.empty())
     impl_->uploader.upload(pers.dev_gk, geo.flat_gk.data(), geo.flat_gk.size() * sizeof(int), stream);
 
+  Pieces ring_pieces;
+  std::unique_ptr<Ring> ring;
   if (plan.resident) {
     copy_stream = gpu::Stream::create(true, true);
     start_ev = gpu::Event::create();
     start_ev.record(stream);
     start_ev.wait_on(copy_stream);
+    layer_ready.resize(std::size_t(impl_->cfg.num_layers));
+    for (int l = 0; l < impl_->cfg.num_layers; ++l) layer_ready[std::size_t(l)] = gpu::Event::create();
+    int dev_id = 0;
+    CUDA_CHECK(cudaGetDevice(&dev_id));
+    resident_feeder = std::make_unique<RingFeeder>(
+        impl_->cfg.num_layers, impl_->cfg.num_layers,
+        [this, dev_id, dev_layers = pers.dev_layers, &copy_stream, &layer_ready](int l) {
+          CUDA_CHECK(cudaSetDevice(dev_id));
+          impl_->uploader.upload(dev_layers + std::size_t(l) * impl_->slot_bytes, impl_->layers.source(l),
+                                 copy_stream);
+          layer_ready[std::size_t(l)].record(copy_stream);
+        });
+    resident_feeder->prefetch();
+  } else {
+    ring_pieces = impl_->layers.pieces(1);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
+    ring->prefetch();
   }
 
   for (int p = 0; p < 2; ++p) {
@@ -1520,24 +1541,12 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
   }
   if (impl_->cfg.use_anchor) run_anchor_2d(c, impl_->cfg, geo, sw, pers);
 
-  Pieces ring_pieces;
-  std::unique_ptr<Ring> ring;
-  if (plan.resident) {
-    layer_ready.resize(std::size_t(impl_->cfg.num_layers));
-    for (int l = 0; l < impl_->cfg.num_layers; ++l) {
-      layer_ready[std::size_t(l)] = gpu::Event::create();
-      impl_->uploader.upload(pers.dev_layers + std::size_t(l) * impl_->slot_bytes, impl_->layers.source(l),
-                             copy_stream);
-      layer_ready[std::size_t(l)].record(copy_stream);
-    }
-  } else {
-    ring_pieces = impl_->layers.pieces(1);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
-    ring->prefetch();
-  }
+  run_backbone_stream(c, impl_->cfg, geo, sw, pers, ring.get(), resident_feeder.get(),
+                      plan.resident ? layer_ready.data() : nullptr, impl_->slot_bytes, plan.ff_rows);
 
-  run_backbone_stream(c, impl_->cfg, geo, sw, pers, ring.get(), plan.resident ? layer_ready.data() : nullptr,
-                      impl_->slot_bytes, plan.ff_rows);
+  out_u8.resize(out_elems);
+  if (frames_f32) frames_f32->resize(out_elems);
+  if (resident_feeder) resident_feeder->stop();
 
   D2hStager stager(impl_->pinned_io ? impl_->pinned_io->data() : nullptr,
                    impl_->pinned_io ? impl_->pinned_io->size() : 0,
