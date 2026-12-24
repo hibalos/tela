@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -101,19 +102,22 @@ std::string fast_key(const Safetensors& st, const std::string& prefix, std::stri
   return std::string(key);
 }
 
+int parse_strict_int(std::string_view sv, const char* key) {
+  if (sv.empty()) throw std::runtime_error(std::string("fast vae metadata '") + key + "': empty integer");
+  int v = 0;
+  const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+    throw std::runtime_error(std::string("fast vae metadata '") + key + "': invalid integer '" + std::string(sv) +
+                             "'");
+  }
+  return v;
+}
+
 int parse_meta_int(const std::unordered_map<std::string, std::string>& meta, const char* key, int def, int lo,
                    int hi) {
   auto it = meta.find(key);
   if (it == meta.end() || it->second.empty()) return def;
-  int v = 0;
-  try {
-    std::size_t pos = 0;
-    v = std::stoi(it->second, &pos);
-    if (pos != it->second.size()) throw std::invalid_argument("trailing characters");
-  } catch (const std::exception& e) {
-    throw std::runtime_error(std::string("fast vae metadata '") + key + "': invalid integer '" + it->second + "' (" +
-                             e.what() + ")");
-  }
+  const int v = parse_strict_int(it->second, key);
   if (v < lo || v > hi) {
     throw std::runtime_error(std::format("fast vae metadata '{}': {} out of bounds [{}, {}]", key, v, lo, hi));
   }
@@ -156,26 +160,6 @@ void gemm_bf16(nn::Ctx& c, const __nv_bfloat16* w, const __nv_bfloat16* x, __nv_
   linear::dense_gemm(g, c.stream);
   if (bias) norm::add_bias(y, bias, m, n, c.stream);
 }
-
-struct FastLayerBf16 {
-  __nv_bfloat16 *qkv_w = nullptr, *qkv_b = nullptr;
-  __nv_bfloat16 *out_w = nullptr, *out_b = nullptr;
-  __nv_bfloat16 *w1_w = nullptr, *w1_b = nullptr;
-  __nv_bfloat16 *w2_w = nullptr, *w2_b = nullptr;
-
-  static FastLayerBf16 carve(Bump& b) {
-    return {
-        .qkv_w = b.alloc<__nv_bfloat16>(std::size_t(k_dec_qkv_dim) * k_dec_dim, 128),
-        .qkv_b = b.alloc<__nv_bfloat16>(k_dec_qkv_dim, 128),
-        .out_w = b.alloc<__nv_bfloat16>(std::size_t(k_dec_dim) * k_dec_dim, 128),
-        .out_b = b.alloc<__nv_bfloat16>(k_dec_dim, 128),
-        .w1_w = b.alloc<__nv_bfloat16>(std::size_t(k_dec_ff_w1_dim) * k_dec_dim, 128),
-        .w1_b = b.alloc<__nv_bfloat16>(k_dec_ff_w1_dim, 128),
-        .w2_w = b.alloc<__nv_bfloat16>(std::size_t(k_dec_dim) * k_dec_ff_dim, 128),
-        .w2_b = b.alloc<__nv_bfloat16>(k_dec_dim, 128),
-    };
-  }
-};
 
 nn::Linear carve_int8_linear(Bump& b, int rows, int cols) {
   linear::Weight w{};
@@ -347,7 +331,7 @@ std::size_t fast_static_bytes(const FastConfig& cfg) {
 std::size_t fast_layer_slot_bytes(bool is_int8) {
   Bump b = Bump::measure();
   if (is_int8) (void)FastLayerInt8::carve(b);
-  else (void)FastLayerBf16::carve(b);
+  else (void)VitBf16Layer::carve(b, k_dec_dim, k_dec_ff_dim);
   return b.bytes(256);
 }
 
@@ -469,7 +453,7 @@ void run_tap(nn::Ctx& c, const FastConfig& cfg, const FastStaticWeights& sw, con
   }
 }
 
-void run_qkv_bf16(nn::Ctx& c, int l, const FastStaticWeights& sw, const FastLayerBf16& lw,
+void run_qkv_bf16(nn::Ctx& c, int l, const FastStaticWeights& sw, const VitBf16Layer& lw,
                   const FastPersistent& pers, nn::Tensor<__nv_bfloat16> x_blk,
                   nn::Tensor<__nv_bfloat16> qkv_dst) {
   auto scope = c.scope();
@@ -494,7 +478,7 @@ void run_qkv_int8(nn::Ctx& c, int l, const FastStaticWeights& sw, const FastLaye
   lw.qkv.forward_coded(c, coded, qkv_dst);
 }
 
-void run_post_bf16(nn::Ctx& c, int l, const FastStaticWeights& sw, const FastLayerBf16& lw,
+void run_post_bf16(nn::Ctx& c, int l, const FastStaticWeights& sw, const VitBf16Layer& lw,
                    const FastPersistent& pers, nn::Tensor<__nv_bfloat16> attn_blk,
                    nn::Tensor<__nv_bfloat16> x_blk, int ff_rows) {
   const std::size_t vec_off = std::size_t(l) * k_dec_dim;
@@ -505,8 +489,7 @@ void run_post_bf16(nn::Ctx& c, int l, const FastStaticWeights& sw, const FastLay
     auto a_sub = attn_blk.slice(i, sr);
     auto tmp = c.alloc<__nv_bfloat16>(sr, k_dec_dim);
     gemm_bf16(c, lw.out_w, a_sub.data, tmp.data, lw.out_b, sr, k_dec_dim, k_dec_dim, pers.dev_blas_ws);
-    if (!c.is_measuring())
-      launch_fast_add_scaled_bf16(x_sub.data, tmp.data, sw.scale1 + vec_off, sr, k_dec_dim, c.stream);
+    if (!c.is_measuring()) norm::gate_broadcast(x_sub.data, tmp.data, sw.scale1 + vec_off, sr, k_dec_dim, c.stream);
 
     if (!c.is_measuring())
       norm::rms_norm(x_sub.data, sw.norm2 + vec_off, sr, k_dec_dim, k_dec_eps, tmp.data, c.stream);
@@ -518,8 +501,7 @@ void run_post_bf16(nn::Ctx& c, int l, const FastStaticWeights& sw, const FastLay
       if (!c.is_measuring()) norm::swiglu(w1.data, mid.data, sr, k_dec_ff_dim, c.stream);
     }
     gemm_bf16(c, lw.w2_w, mid.data, tmp.data, lw.w2_b, sr, k_dec_dim, k_dec_ff_dim, pers.dev_blas_ws);
-    if (!c.is_measuring())
-      launch_fast_add_scaled_bf16(x_sub.data, tmp.data, sw.scale2 + vec_off, sr, k_dec_dim, c.stream);
+    if (!c.is_measuring()) norm::gate_broadcast(x_sub.data, tmp.data, sw.scale2 + vec_off, sr, k_dec_dim, c.stream);
   }
 }
 
@@ -534,8 +516,7 @@ void run_post_int8(nn::Ctx& c, int l, const FastStaticWeights& sw, const FastLay
     {
       auto out_scope = c.scope();
       auto out_y = lw.out(c, nn::Tensor<const __nv_bfloat16>{a_sub.data, sr, k_dec_dim});
-      if (!c.is_measuring())
-        launch_fast_add_scaled_bf16(x_sub.data, out_y.data, sw.scale1 + vec_off, sr, k_dec_dim, c.stream);
+      if (!c.is_measuring()) norm::gate_broadcast(x_sub.data, out_y.data, sw.scale1 + vec_off, sr, k_dec_dim, c.stream);
     }
     auto mid = c.alloc<__nv_bfloat16>(sr, k_dec_ff_dim);
     {
@@ -549,8 +530,7 @@ void run_post_int8(nn::Ctx& c, int l, const FastStaticWeights& sw, const FastLay
       }
     }
     auto w2_y = lw.w2(c, nn::Tensor<const __nv_bfloat16>{mid.data, sr, k_dec_ff_dim});
-    if (!c.is_measuring())
-      launch_fast_add_scaled_bf16(x_sub.data, w2_y.data, sw.scale2 + vec_off, sr, k_dec_dim, c.stream);
+    if (!c.is_measuring()) norm::gate_broadcast(x_sub.data, w2_y.data, sw.scale2 + vec_off, sr, k_dec_dim, c.stream);
   }
 }
 
@@ -614,7 +594,7 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
       run_qkv_int8(c, 0, sw, lw, x_dummy, qkv_dummy);
       run_post_int8(c, 0, sw, lw, x_dummy, x_dummy, ff_rows);
     } else {
-      const auto lw = FastLayerBf16::carve(lb);
+      const auto lw = VitBf16Layer::carve(lb, k_dec_dim, k_dec_ff_dim);
       run_qkv_bf16(c, 0, sw, lw, pers, x_dummy, qkv_dummy);
       run_post_bf16(c, 0, sw, lw, pers, x_dummy, x_dummy, ff_rows);
     }
@@ -632,7 +612,7 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
                                       : const_cast<std::byte*>(lease.ptr);
     Bump lb = Bump::over(lptr, slot_bytes);
     const FastLayerInt8 lw_i8 = cfg.is_int8 ? FastLayerInt8::carve(lb) : FastLayerInt8{};
-    const FastLayerBf16 lw_bf = !cfg.is_int8 ? FastLayerBf16::carve(lb) : FastLayerBf16{};
+    const VitBf16Layer lw_bf = !cfg.is_int8 ? VitBf16Layer::carve(lb, k_dec_dim, k_dec_ff_dim) : VitBf16Layer{};
     const FastShiftPlan& sh = geo.shifts[l & 1];
     const float2* rope_tbl = pers.dev_rope[l & 1];
 
@@ -837,23 +817,30 @@ void run_decode_head(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo,
   DetailStateBufs dstate;
   if (cfg.use_detail) dstate.carve(c, cfg, H, W);
 
-  auto u_buf = c.alloc<__nv_bfloat16>(max_tok, k_dec_dim);
-  auto proj_buf = c.alloc<__nv_bfloat16>(max_tok, k_dec_proj_out_dim);
   auto base_buf = c.alloc<__nv_bfloat16>(checked_mul_i32(max_fb, Hf, "base_rows"), Wf * k_rgb_channels);
   auto q_buf = cfg.use_detail
                    ? c.alloc<__nv_bfloat16>(checked_mul_i32(max_fb, H * 4, "q_rows"), (W * 4) * k_detail_q_ch)
                    : nn::Tensor<__nv_bfloat16>{};
   const int chunk_f = cfg.use_detail ? std::min(k_detail_frames_chunk, max_fb) : max_fb;
-  auto delta_buf = cfg.use_detail
-                       ? c.alloc<__nv_bfloat16>(checked_mul_i32(chunk_f, Hf, "delta_rows"), Wf * k_rgb_channels)
-                       : nn::Tensor<__nv_bfloat16>{};
-  auto out_u8_dev = c.alloc<std::uint8_t>(checked_mul_i32(chunk_f, Hf, "u8_rows"), Wf * k_rgb_channels);
-  auto out_f32_dev =
-      host_f32 ? c.alloc<float>(checked_mul_i32(chunk_f, Hf, "f32_rows"), Wf * k_rgb_channels) : nn::Tensor<float>{};
 
   if (c.is_measuring()) {
-    if (cfg.use_detail)
-      run_detail_chunk(c, cfg, sw.detail, dstate, nullptr, nullptr, chunk_f, H, W, nullptr, pers.dev_blas_ws);
+    {
+      auto proj_scope = c.scope();
+      (void)c.alloc<__nv_bfloat16>(max_tok, k_dec_dim);
+      (void)c.alloc<__nv_bfloat16>(max_tok, k_dec_proj_out_dim);
+    }
+    {
+      auto chunk_scope = c.scope();
+      if (cfg.use_detail) {
+        (void)c.alloc<__nv_bfloat16>(checked_mul_i32(chunk_f, Hf, "delta_rows"), Wf * k_rgb_channels);
+        run_detail_chunk(c, cfg, sw.detail, dstate, nullptr, nullptr, chunk_f, H, W, nullptr, pers.dev_blas_ws);
+      }
+      {
+        auto fin_scope = c.scope();
+        (void)c.alloc<std::uint8_t>(checked_mul_i32(chunk_f, Hf, "u8_rows"), Wf * k_rgb_channels);
+        if (host_f32) (void)c.alloc<float>(checked_mul_i32(chunk_f, Hf, "f32_rows"), Wf * k_rgb_channels);
+      }
+    }
     return;
   }
 
@@ -864,20 +851,29 @@ void run_decode_head(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo,
     const int n_t = tok_rows / hw;
     const int F_b = only_first_frame ? 1 : (n_t * k_vae_ratio_t - cfg.frames_to_trim);
 
-    norm::layer_norm(pers.dev_x.row(r0), sw.norm_out_w, sw.norm_out_b, tok_rows, k_dec_dim, k_dec_eps,
-                     u_buf.data, c.stream);
-    gemm_bf16(c, sw.proj_out_w, u_buf.data, proj_buf.data, sw.proj_out_b, tok_rows, k_dec_proj_out_dim, k_dec_dim,
-              pers.dev_blas_ws);
-    launch_fast_unpatchify_nhwc_bf16(proj_buf.data, n_t, H, W, k_rgb_channels, k_vae_ratio_t, k_vae_ratio,
-                                     cfg.frames_to_trim, only_first_frame, base_buf.data, c.stream);
-    if (cfg.use_detail) {
-      gemm_bf16(c, sw.detail.detail_in_w, u_buf.data, proj_buf.data, sw.detail.detail_in_b, tok_rows,
-                k_detail_q_ch * 64, k_dec_dim, pers.dev_blas_ws);
-      launch_fast_unpatchify_nhwc_bf16(proj_buf.data, n_t, H, W, k_detail_q_ch, 4, 4, cfg.frames_to_trim,
-                                       only_first_frame, q_buf.data, c.stream);
+    {
+      auto proj_scope = c.scope();
+      auto u_buf = c.alloc<__nv_bfloat16>(max_tok, k_dec_dim);
+      auto proj_buf = c.alloc<__nv_bfloat16>(max_tok, k_dec_proj_out_dim);
+      norm::layer_norm(pers.dev_x.row(r0), sw.norm_out_w, sw.norm_out_b, tok_rows, k_dec_dim, k_dec_eps,
+                       u_buf.data, c.stream);
+      gemm_bf16(c, sw.proj_out_w, u_buf.data, proj_buf.data, sw.proj_out_b, tok_rows, k_dec_proj_out_dim, k_dec_dim,
+                pers.dev_blas_ws);
+      launch_fast_unpatchify_nhwc_bf16(proj_buf.data, n_t, H, W, k_rgb_channels, k_vae_ratio_t, k_vae_ratio,
+                                       cfg.frames_to_trim, only_first_frame, base_buf.data, c.stream);
+      if (cfg.use_detail) {
+        gemm_bf16(c, sw.detail.detail_in_w, u_buf.data, proj_buf.data, sw.detail.detail_in_b, tok_rows,
+                  k_detail_q_ch * 64, k_dec_dim, pers.dev_blas_ws);
+        launch_fast_unpatchify_nhwc_bf16(proj_buf.data, n_t, H, W, k_detail_q_ch, 4, 4, cfg.frames_to_trim,
+                                         only_first_frame, q_buf.data, c.stream);
+      }
     }
 
     const int step_f = cfg.use_detail ? k_detail_frames_chunk : F_b;
+    auto chunk_scope = c.scope();
+    auto delta_buf = cfg.use_detail
+                         ? c.alloc<__nv_bfloat16>(checked_mul_i32(chunk_f, Hf, "delta_rows"), Wf * k_rgb_channels)
+                         : nn::Tensor<__nv_bfloat16>{};
     for (int f0 = 0; f0 < F_b; f0 += step_f) {
       const int fn = std::min(step_f, F_b - f0);
       const __nv_bfloat16* base_slice = base_buf.data + std::size_t(f0) * Hf * Wf * k_rgb_channels;
@@ -887,16 +883,24 @@ void run_decode_head(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo,
         run_detail_chunk(c, cfg, sw.detail, dstate, q_slice, base_slice, fn, H, W, delta_buf.data, pers.dev_blas_ws);
         delta_ptr = delta_buf.data;
       }
-      launch_fast_finalize_nhwc_bf16(base_slice, delta_ptr, fn, Hf, Wf, out_u8_dev.data,
-                                     host_f32 ? out_f32_dev.data : nullptr, c.stream);
-      const std::size_t frame_elems = std::size_t(fn) * Hf * Wf * k_rgb_channels;
-      const std::size_t dst_off = std::size_t(f_write) * Hf * Wf * k_rgb_channels;
-      stager->copy_async(host_u8 + dst_off, out_u8_dev.data, frame_elems * sizeof(std::uint8_t), c.stream);
-      if (host_f32) stager->copy_async(host_f32 + dst_off, out_f32_dev.data, frame_elems * sizeof(float), c.stream);
+      {
+        auto fin_scope = c.scope();
+        auto out_u8_dev = c.alloc<std::uint8_t>(checked_mul_i32(fn, Hf, "u8_rows"), Wf * k_rgb_channels);
+        auto out_f32_dev =
+            host_f32 ? c.alloc<float>(checked_mul_i32(fn, Hf, "f32_rows"), Wf * k_rgb_channels) : nn::Tensor<float>{};
+        launch_fast_finalize_nhwc_bf16(base_slice, delta_ptr, fn, Hf, Wf, out_u8_dev.data,
+                                       host_f32 ? out_f32_dev.data : nullptr, c.stream);
+        const std::size_t frame_elems = std::size_t(fn) * Hf * Wf * k_rgb_channels;
+        const std::size_t dst_off = std::size_t(f_write) * Hf * Wf * k_rgb_channels;
+        stager->copy_async(host_u8 + dst_off, out_u8_dev.data, frame_elems * sizeof(std::uint8_t), c.stream);
+        if (host_f32) stager->copy_async(host_f32 + dst_off, out_f32_dev.data, frame_elems * sizeof(float), c.stream);
+      }
       f_write += fn;
     }
     if (only_first_frame) break;
   }
+  TELA_CHECK(only_first_frame ? (f_write == 1) : (f_write == Decoder::output_frames(geo.T)),
+             "fast vae: output frame count mismatch");
 }
 
 std::size_t measure_fast_decode(const FastConfig& cfg, const FastGeometry& geo, std::size_t static_bytes,
@@ -919,12 +923,10 @@ struct FastDecodePlan {
 };
 
 FastDecodePlan select_fast_plan(const FastConfig& cfg, const FastGeometry& geo, std::size_t static_bytes,
-                                std::size_t slot_bytes, std::size_t vram_budget, std::size_t owned_bytes,
-                                bool only_first, bool need_f32) {
-  const std::size_t limit = vram::usable_bytes_or_fallback(-1, owned_bytes, vram_budget);
+                                std::size_t slot_bytes, std::size_t limit_bytes, bool only_first, bool need_f32) {
   const std::size_t res_def =
       measure_fast_decode(cfg, geo, static_bytes, slot_bytes, true, k_fast_ff_rows_default, only_first, need_f32);
-  if (res_def <= limit) return {true, k_fast_ff_rows_default, res_def};
+  if (res_def <= limit_bytes) return {true, k_fast_ff_rows_default, res_def};
 
   std::vector<FastDecodePlan> cands;
   std::vector<vram::Option> opts;
@@ -938,7 +940,7 @@ FastDecodePlan select_fast_plan(const FastConfig& cfg, const FastGeometry& geo, 
   add(true, k_fast_ff_rows_low, 1.0);
   add(false, k_fast_ff_rows_default, 20.0);
   add(false, k_fast_ff_rows_low, 25.0);
-  const vram::Pick picked = vram::pick(limit, {}, opts, 22.0, 1.0);
+  const vram::Pick picked = vram::pick(limit_bytes, {}, opts, 22.0, 1.0);
   return cands[picked.index >= 0 ? std::size_t(picked.index) : (cands.size() - 1)];
 }
 
@@ -963,32 +965,8 @@ FastHeaderInfo inspect_fast_header(const Safetensors& st, const std::filesystem:
   return info;
 }
 
-struct FastHeaderCacheEntry {
-  std::uintmax_t size = 0;
-  std::filesystem::file_time_type mtime{};
-  FastHeaderInfo info{};
-};
-
 FastHeaderInfo cached_fast_header(const std::filesystem::path& path) {
-  std::error_code sz_ec, mt_ec;
-  const std::uintmax_t sz = std::filesystem::file_size(path, sz_ec);
-  const auto mt = std::filesystem::last_write_time(path, mt_ec);
-  const bool stamp_ok = !sz_ec && !mt_ec;
-  const std::string key = parse::utf8_from_path(path);
-  static std::mutex mu;
-  static std::unordered_map<std::string, FastHeaderCacheEntry> cache;
-  if (stamp_ok) {
-    std::lock_guard<std::mutex> lk(mu);
-    if (auto it = cache.find(key); it != cache.end() && it->second.size == sz && it->second.mtime == mt)
-      return it->second.info;
-  }
-  const Safetensors st(path);
-  const FastHeaderInfo info = inspect_fast_header(st, path);
-  if (stamp_ok) {
-    std::lock_guard<std::mutex> lk(mu);
-    cache[key] = {sz, mt, info};
-  }
-  return info;
+  return cached_vae_header<FastHeaderInfo>(path, inspect_fast_header);
 }
 
 void validate_precision_for_fast(const std::filesystem::path& path, DecodePrecision prec, bool ckpt_is_int8) {
@@ -1107,15 +1085,8 @@ void load_layer_weights(const Safetensors& st, const FastConfig& cfg, int l, con
     load_lin(".ff.w1", lw.w1);
     load_lin(".ff.w2", lw.w2);
   } else {
-    const FastLayerBf16 lw = FastLayerBf16::carve(lb);
-    queue_or_convert(st, p + ".attn.to_qkv.weight", {k_dec_qkv_dim, k_dec_dim}, lw.qkv_w, batch);
-    queue_or_convert(st, p + ".attn.to_qkv.bias", {k_dec_qkv_dim}, lw.qkv_b, batch);
-    queue_or_convert(st, p + ".attn.to_out.weight", {k_dec_dim, k_dec_dim}, lw.out_w, batch);
-    queue_or_convert(st, p + ".attn.to_out.bias", {k_dec_dim}, lw.out_b, batch);
-    queue_or_convert(st, p + ".ff.w1.weight", {k_dec_ff_w1_dim, k_dec_dim}, lw.w1_w, batch);
-    queue_or_convert(st, p + ".ff.w1.bias", {k_dec_ff_w1_dim}, lw.w1_b, batch);
-    queue_or_convert(st, p + ".ff.w2.weight", {k_dec_dim, k_dec_ff_dim}, lw.w2_w, batch);
-    queue_or_convert(st, p + ".ff.w2.bias", {k_dec_dim}, lw.w2_b, batch);
+    const VitBf16Layer lw = VitBf16Layer::carve(lb, k_dec_dim, k_dec_ff_dim);
+    queue_vit_float_layer(st, p + ".", k_dec_dim, k_dec_ff_dim, lw, batch);
   }
 }
 
@@ -1269,23 +1240,17 @@ FastConfig parse_fast_config(const std::vector<std::string>& keys,
   cfg.use_detail = meta_flag("tela.use_detail", has_detail_key);
   if (auto it = metadata.find("tela.q_dil"); it != metadata.end() && !it->second.empty()) {
     cfg.q_dil.clear();
+    const std::string_view sv = it->second;
     std::size_t pos = 0;
-    while (pos < it->second.size()) {
-      const std::size_t comma = it->second.find(',', pos);
-      const std::string tok = it->second.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
-      std::size_t end_p = 0;
-      int d = 0;
-      try {
-        d = std::stoi(tok, &end_p);
-        if (end_p != tok.size()) throw std::invalid_argument("trailing characters");
-      } catch (const std::exception& e) {
-        throw std::runtime_error("fast vae metadata 'tela.q_dil': invalid entry '" + tok + "' (" + e.what() + ")");
-      }
+    for (;;) {
+      const std::size_t comma = sv.find(',', pos);
+      const std::string_view tok = sv.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+      const int d = parse_strict_int(tok, "tela.q_dil");
       if (d < 1 || d > k_max_dilation)
         throw std::runtime_error(std::format("fast vae metadata 'tela.q_dil': dilation {} out of range [1, {}]", d,
                                              k_max_dilation));
       cfg.q_dil.push_back(d);
-      if (comma == std::string::npos) break;
+      if (comma == std::string_view::npos) break;
       pos = comma + 1;
     }
     if (cfg.q_dil.empty() || int(cfg.q_dil.size()) > k_max_q_blocks)
@@ -1342,9 +1307,11 @@ struct FastDecoder::Impl {
     batch.reserve(128);
     auto k = [&](std::string_view name) { return fast_key(st, cfg.prefix, name); };
 
-    if (st.has("latents_mean")) queue_or_convert(st, "latents_mean", {k_latent_channels}, sw.lat_mean, batch);
+    if (const std::string mk = k("latents_mean"); st.has(mk))
+      queue_or_convert(st, mk, {k_latent_channels}, sw.lat_mean, batch);
     else std::memcpy(sw.lat_mean, k_default_latents_mean.data(), k_latent_channels * sizeof(float));
-    if (st.has("latents_std")) queue_or_convert(st, "latents_std", {k_latent_channels}, sw.lat_std, batch);
+    if (const std::string sk = k("latents_std"); st.has(sk))
+      queue_or_convert(st, sk, {k_latent_channels}, sw.lat_std, batch);
     else std::memcpy(sw.lat_std, k_default_latents_std.data(), k_latent_channels * sizeof(float));
 
     const std::string pq_w_key = k("post_quant_conv.weight");
@@ -1419,7 +1386,9 @@ std::size_t FastDecoder::scratch_bytes(const std::filesystem::path& checkpoint, 
   const int t_eff = still ? info.cfg.block : t;
   const FastGeometry geo = FastGeometry::build(t_eff, h, w, info.cfg.window, info.cfg.block, info.cfg.time_shift,
                                                info.cfg.num_registers + 1, k_fast_ring, k_fast_max_windows);
-  return select_fast_plan(info.cfg, geo, info.static_bytes, info.slot_bytes, vram_budget, 0, still, false).bytes;
+  return select_fast_plan(info.cfg, geo, info.static_bytes, info.slot_bytes, usable_decode_budget(vram_budget),
+                          still, false)
+      .bytes;
 }
 
 FastDecoder::FastDecoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -1458,8 +1427,8 @@ std::size_t FastDecoder::scratch_bytes(int t, int h, int w) const {
   const FastGeometry geo = FastGeometry::build(t_eff, h, w, impl_->cfg.window, impl_->cfg.block,
                                                impl_->cfg.time_shift, impl_->cfg.num_registers + 1, k_fast_ring,
                                                k_fast_max_windows);
-  return select_fast_plan(impl_->cfg, geo, impl_->static_bytes, impl_->slot_bytes, impl_->vram_budget_bytes, 0,
-                          still, false)
+  return select_fast_plan(impl_->cfg, geo, impl_->static_bytes, impl_->slot_bytes,
+                          usable_decode_budget(impl_->vram_budget_bytes), still, false)
       .bytes;
 }
 
@@ -1475,9 +1444,10 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
                                                impl_->cfg.time_shift, impl_->cfg.num_registers + 1, k_fast_ring,
                                                k_fast_max_windows);
   const bool need_f32 = (frames_f32 != nullptr);
+  const std::size_t limit_bytes =
+      std::min(scratch_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes));
   const FastDecodePlan plan =
-      select_fast_plan(impl_->cfg, geo, impl_->static_bytes, impl_->slot_bytes, impl_->vram_budget_bytes,
-                       scratch_bytes, still, need_f32);
+      select_fast_plan(impl_->cfg, geo, impl_->static_bytes, impl_->slot_bytes, limit_bytes, still, need_f32);
   if (plan.bytes > scratch_bytes) {
     throw std::runtime_error(std::format("FastDecoder::decode: scratch {} B < required {} B", scratch_bytes,
                                          plan.bytes));
@@ -1529,6 +1499,13 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
   if (!geo.flat_gk.empty())
     impl_->uploader.upload(pers.dev_gk, geo.flat_gk.data(), geo.flat_gk.size() * sizeof(int), stream);
 
+  if (plan.resident) {
+    copy_stream = gpu::Stream::create(true, true);
+    start_ev = gpu::Event::create();
+    start_ev.record(stream);
+    start_ev.wait_on(copy_stream);
+  }
+
   for (int p = 0; p < 2; ++p) {
     launch_fast_build_rope(geo.T, geo.H, geo.W, impl_->cfg.block, impl_->cfg.window, geo.shifts[p].s,
                            geo.shifts[p].st, geo.S, pers.dev_starts, geo.nb, pers.dev_rope[p], stream);
@@ -1546,10 +1523,6 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
   Pieces ring_pieces;
   std::unique_ptr<Ring> ring;
   if (plan.resident) {
-    copy_stream = gpu::Stream::create(true, true);
-    start_ev = gpu::Event::create();
-    start_ev.record(stream);
-    start_ev.wait_on(copy_stream);
     layer_ready.resize(std::size_t(impl_->cfg.num_layers));
     for (int l = 0; l < impl_->cfg.num_layers; ++l) {
       layer_ready[std::size_t(l)] = gpu::Event::create();

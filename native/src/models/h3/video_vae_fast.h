@@ -2,17 +2,11 @@
 
 #include "models/h3/video_vae.h"
 
-#include "core/check.h"
-#include "core/cuda_raii.h"
-#include "core/duty.h"
-
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -109,62 +103,6 @@ class FastDecoder {
   struct Impl;
   explicit FastDecoder(std::unique_ptr<Impl> impl) noexcept;
   std::unique_ptr<Impl> impl_;
-};
-
-class D2hStager {
- public:
-  D2hStager(std::byte* pinned_base, std::size_t total_bytes, bool is_pinned)
-      : base_(is_pinned ? pinned_base : nullptr), half_bytes_(is_pinned ? (total_bytes / 2) : 0) {
-    if (base_)
-      for (auto& slot : slots_) slot.ev = gpu::Event::create();
-  }
-  D2hStager(const D2hStager&) = delete;
-  D2hStager& operator=(const D2hStager&) = delete;
-
-  void copy_async(void* dst, const void* dev_src, std::size_t bytes, cudaStream_t stream) {
-    if (!base_ || half_bytes_ == 0) {
-      CUDA_CHECK(cudaMemcpyAsync(dst, dev_src, bytes, cudaMemcpyDeviceToHost, stream));
-      return;
-    }
-    auto* dst_b = static_cast<std::byte*>(dst);
-    const auto* src_b = static_cast<const std::byte*>(dev_src);
-    for (std::size_t off = 0; off < bytes; off += half_bytes_) {
-      const std::size_t chunk = std::min(half_bytes_, bytes - off);
-      flush(slot_);
-      std::byte* stage = base_ + std::size_t(slot_) * half_bytes_;
-      CUDA_CHECK(cudaMemcpyAsync(stage, src_b + off, chunk, cudaMemcpyDeviceToHost, stream));
-      slots_[slot_].ev.record(stream);
-      slots_[slot_].dst = dst_b + off;
-      slots_[slot_].src = stage;
-      slots_[slot_].bytes = chunk;
-      slots_[slot_].active = true;
-      slot_ ^= 1;
-    }
-  }
-
-  void flush_all() {
-    flush(0);
-    flush(1);
-  }
-
- private:
-  struct Pending {
-    gpu::Event ev{};
-    std::byte* dst = nullptr;
-    const std::byte* src = nullptr;
-    std::size_t bytes = 0;
-    bool active = false;
-  };
-  void flush(int idx) {
-    if (!slots_[idx].active) return;
-    gpu::sync_download(slots_[idx].ev);
-    std::memcpy(slots_[idx].dst, slots_[idx].src, slots_[idx].bytes);
-    slots_[idx].active = false;
-  }
-  std::byte* base_ = nullptr;
-  std::size_t half_bytes_ = 0;
-  Pending slots_[2];
-  int slot_ = 0;
 };
 
 }

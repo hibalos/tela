@@ -259,6 +259,7 @@ void apply_h3_quant(Options& options, std::string_view value) {
     };
     options.vae_decode_precision = named("quant", value, k_dec, type);
     options.has_explicit_vae_decode_precision = true;
+    options.allow_merged_vae_reprobe = false;
     if (!options.has_explicit_video_vae_decode)
       options.video_vae_decode =
           (options.vae_decode_precision == vae::DecodePrecision::fp16) ? k_vae_fp16_file : k_vae_int8_file;
@@ -386,10 +387,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   if (key == "video-vae") {
     set_path(options.video_vae, key, value);
     options.has_explicit_video_vae = true;
+    options.allow_merged_vae_reprobe = !options.has_explicit_video_vae_decode;
   } else if (key == "video-vae-decode") {
     set_path(options.video_vae_decode, key, value);
     options.has_explicit_video_vae_decode = true;
     options.has_explicit_vae_decode_precision = false;
+    options.allow_merged_vae_reprobe = false;
     if (options.vae_decode_precision == vae::DecodePrecision::int4 ||
         options.vae_decode_precision == vae::DecodePrecision::fp16)
       options.vae_decode_precision = vae::DecodePrecision::int8;
@@ -978,12 +981,29 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
   opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
   std::error_code dec_ec, enc_ec;
-  if (opts.has_explicit_video_vae && !opts.has_explicit_video_vae_decode &&
-      fs::is_regular_file(opts.video_vae, enc_ec) && !enc_ec) {
+  if (opts.has_explicit_video_vae && fs::is_regular_file(opts.video_vae, enc_ec) && !enc_ec) {
+    bool is_dec_only_fast = false;
     try {
       const Safetensors enc_st(opts.video_vae);
-      if (vae::Decoder::is_fast_checkpoint(enc_st)) opts.video_vae_decode = opts.video_vae;
+      if (vae::Decoder::is_fast_checkpoint(enc_st)) {
+        if (!enc_st.has("encoder.conv_in.weight")) {
+          is_dec_only_fast = true;
+        } else if (!opts.has_explicit_video_vae_decode) {
+          opts.video_vae_decode = opts.video_vae;
+          if (!opts.has_explicit_vae_decode_precision || opts.allow_merged_vae_reprobe) {
+            opts.has_explicit_vae_decode_precision = false;
+            opts.vae_decode_precision = vae::Decoder::is_float_checkpoint(enc_st) ? vae::DecodePrecision::fp16
+                                                                                  : vae::DecodePrecision::int8;
+          }
+        }
+      }
     } catch (const std::exception&) {
+    }
+    if (is_dec_only_fast) {
+      throw engine::ValidationError(
+          std::format("video-vae '{}' is a decoder-only Sol/CrispVAE checkpoint; pass it with --video-vae-decode",
+                      parse::utf8_from_path(opts.video_vae)),
+          "video-vae");
     }
   }
   if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::is_regular_file(opts.video_vae_decode, dec_ec) &&

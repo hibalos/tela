@@ -163,20 +163,6 @@ fast_pack_prefix_kv_kernel(const __nv_bfloat16* __restrict__ ring_qkv,
   reinterpret_cast<uint4*>(prefix_kv)[tid] = *reinterpret_cast<const uint4*>(ring_qkv + src_off);
 }
 
-__global__ void __launch_bounds__(k_threads)
-fast_add_scaled_bf16_vec2_kernel(__nv_bfloat162* __restrict__ x,
-                                 const __nv_bfloat162* __restrict__ y,
-                                 const float2* __restrict__ scale, int rows, int dim2) {
-  const std::size_t tid = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * dim2;
-  if (tid >= total) return;
-  const int d2 = int(tid % dim2);
-  const float2 xv = __bfloat1622float2(x[tid]);
-  const float2 yv = __bfloat1622float2(y[tid]);
-  const float2 sv = scale[d2];
-  x[tid] = __floats2bfloat162_rn(fmaf(yv.x, sv.x, xv.x), fmaf(yv.y, sv.y, xv.y));
-}
-
 __global__ void __launch_bounds__(128)
 fast_rms_norm_quant_int8_kernel(int rows, const __nv_bfloat16* __restrict__ x,
                                 const float* __restrict__ norm_w, std::int8_t* __restrict__ q_codes,
@@ -630,20 +616,6 @@ void launch_fast_pack_prefix_kv(const __nv_bfloat16* ring_qkv, const int* gslot_
   const std::size_t total = std::size_t(2) * heads * prefix_rows * (head_dim / 8);
   fast_pack_prefix_kv_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
       ring_qkv, gslot_idx, prefix_rows, heads, head_dim, prefix_kv);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_fast_add_scaled_bf16(__nv_bfloat16* x, const __nv_bfloat16* y, const float* scale,
-                                 int rows, int dim, cudaStream_t stream) {
-  if (rows <= 0) return;
-  TELA_CHECK(x && y && scale, "fast_add_scaled_bf16: null pointer");
-  TELA_CHECK(dim > 0 && dim % 2 == 0, "fast_add_scaled_bf16: dim must be positive even");
-  TELA_CHECK(aligned16(x) && aligned16(y) && aligned16(scale), "fast_add_scaled_bf16: 16-byte alignment required");
-  const int dim2 = dim / 2;
-  const std::size_t total = std::size_t(rows) * dim2;
-  fast_add_scaled_bf16_vec2_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
-      reinterpret_cast<__nv_bfloat162*>(x), reinterpret_cast<const __nv_bfloat162*>(y),
-      reinterpret_cast<const float2*>(scale), rows, dim2);
   CUDA_CHECK(cudaGetLastError());
 }
 

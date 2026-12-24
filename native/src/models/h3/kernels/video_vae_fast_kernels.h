@@ -25,9 +25,6 @@ void launch_fast_scatter_rows(const __nv_bfloat16* src, const int* row_idx, int 
 void launch_fast_pack_prefix_kv(const __nv_bfloat16* ring_qkv, const int* gslot_idx, int prefix_rows,
                                 int heads, int head_dim, __nv_bfloat16* prefix_kv, cudaStream_t stream);
 
-void launch_fast_add_scaled_bf16(__nv_bfloat16* x, const __nv_bfloat16* y, const float* scale,
-                                 int rows, int dim, cudaStream_t stream);
-
 void launch_fast_rms_norm_quant_int8(int rows, const __nv_bfloat16* x, const float* norm_w,
                                      std::int8_t* q_codes, float* q_scale, cudaStream_t stream);
 

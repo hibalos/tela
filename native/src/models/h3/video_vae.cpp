@@ -664,11 +664,6 @@ struct DecodeChoice {
   std::size_t bytes = 0;
 };
 
-std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) {
-  if (vram_budget == 0) return std::numeric_limits<std::size_t>::max();
-  return vram::usable_bytes_or_fallback(-1, owned_bytes, vram_budget);
-}
-
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
                                   DecodePrecision precision, std::size_t limit_bytes, bool need_f32) {
   const bool is_int4 = (precision == DecodePrecision::int4);
@@ -984,14 +979,7 @@ struct Decoder::Impl {
       Bump lb = Bump::over(layers.stage(l), slot_bytes);
       if (is_fp16) {
         const VitFp16Layer lw = VitFp16Layer::carve(lb, k_dec_dim, k_dec_ff_dim);
-        queue_or_convert(st, p + ".attn.to_qkv.weight", {k_dec_qkv_dim, k_dec_dim}, lw.qkv_w, batch);
-        queue_or_convert(st, p + ".attn.to_qkv.bias", {k_dec_qkv_dim}, lw.qkv_b, batch);
-        queue_or_convert(st, p + ".attn.to_out.weight", {k_dec_dim, k_dec_dim}, lw.out_w, batch);
-        queue_or_convert(st, p + ".attn.to_out.bias", {k_dec_dim}, lw.out_b, batch);
-        queue_or_convert(st, p + ".ff.w1.weight", {k_dec_ff_w1_dim, k_dec_dim}, lw.w1_w, batch);
-        queue_or_convert(st, p + ".ff.w1.bias", {k_dec_ff_w1_dim}, lw.w1_b, batch);
-        queue_or_convert(st, p + ".ff.w2.weight", {k_dec_dim, k_dec_ff_dim}, lw.w2_w, batch);
-        queue_or_convert(st, p + ".ff.w2.bias", {k_dec_dim}, lw.w2_b, batch);
+        queue_vit_float_layer(st, p + ".", k_dec_dim, k_dec_ff_dim, lw, batch);
       } else {
         const Layer lw = Layer::carve(lb, is_int4);
         auto load_lin = [&](const char* sub, const nn::Linear& lin) {

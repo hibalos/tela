@@ -585,6 +585,63 @@ TEST_NOINLINE void test_vae_fp16_decode_options() {
     model::resolve_vae_paths(fp16_then_int8, std::span(&root, 1), false, false);
     require(fp16_then_int8.vae_decode_precision == tela::vae::DecodePrecision::int8,
             "--quant vae-video-dec=fp16 --video-vae-decode <int8> re-probes to int8");
+
+    auto write_fast_vae = [](const fs::path& dst, const char* dtype, std::size_t nbytes, bool has_enc) {
+      std::string hdr = std::string(R"({"blocks.0.attn.to_qkv.weight":{"dtype":")") + dtype +
+                        R"(","shape":[2,2],"data_offsets":[0,)" + std::to_string(nbytes) + "]}";
+      if (has_enc) {
+        hdr += R"(,"encoder.conv_in.weight":{"dtype":"F16","shape":[2,2],"data_offsets":[0,8]})";
+      }
+      hdr += "}";
+      const std::size_t data_len = std::max(nbytes, std::size_t(8));
+      const std::uint64_t hlen = hdr.size();
+      std::ofstream out(dst, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(&hlen), 8);
+      out.write(hdr.data(), std::streamsize(hdr.size()));
+      const std::vector<char> zeros(data_len, 0);
+      out.write(zeros.data(), std::streamsize(zeros.size()));
+    };
+    const fs::path fast_dec_i8 = vae_dir / "crisp_dec_i8.safetensors";
+    const fs::path fast_enc_i8 = vae_dir / "crisp_enc_i8.safetensors";
+    const fs::path fast_enc_bf16 = vae_dir / "sol_enc_bf16.safetensors";
+    write_fast_vae(fast_dec_i8, "I8", 4, false);
+    write_fast_vae(fast_enc_i8, "I8", 4, true);
+    write_fast_vae(fast_enc_bf16, "BF16", 8, true);
+
+    model::Options merged_i8 =
+        parse({"quant=vae-video-dec=fp16", "video-vae=" + tela::parse::utf8_from_path(fast_enc_i8)});
+    model::resolve_vae_paths(merged_i8, std::span(&root, 1), false, false);
+    require(merged_i8.video_vae_decode == fast_enc_i8 &&
+                merged_i8.vae_decode_precision == tela::vae::DecodePrecision::int8,
+            "merged --video-vae routes to video_vae_decode and re-probes int8 over preset fp16");
+
+    model::Options merged_bf16 =
+        parse({"quant=vae-video-dec=int4", "video-vae=" + tela::parse::utf8_from_path(fast_enc_bf16)});
+    model::resolve_vae_paths(merged_bf16, std::span(&root, 1), false, false);
+    require(merged_bf16.video_vae_decode == fast_enc_bf16 &&
+                merged_bf16.vae_decode_precision == tela::vae::DecodePrecision::fp16,
+            "merged --video-vae routes to video_vae_decode and re-probes fp16 over preset int4");
+
+    model::Options merged_explicit_q =
+        parse({"video-vae=" + tela::parse::utf8_from_path(fast_enc_i8), "quant=vae-video-dec=int4"});
+    model::resolve_vae_paths(merged_explicit_q, std::span(&root, 1), false, false);
+    require(merged_explicit_q.video_vae_decode == fast_enc_i8 &&
+                merged_explicit_q.vae_decode_precision == tela::vae::DecodePrecision::int4,
+            "explicit --quant after merged --video-vae is preserved");
+
+    model::Options dec_only_as_enc = parse({"video-vae=" + tela::parse::utf8_from_path(fast_dec_i8)});
+    bool dec_only_rejected = false;
+    try {
+      model::resolve_vae_paths(dec_only_as_enc, std::span(&root, 1), false, false);
+    } catch (const tela::engine::ValidationError&) {
+      dec_only_rejected = true;
+    }
+    require(dec_only_rejected, "decoder-only Sol/CrispVAE passed to --video-vae raises ValidationError");
+
+    model::Options dec_only_decode = parse({"video-vae-decode=" + tela::parse::utf8_from_path(fast_dec_i8)});
+    model::resolve_vae_paths(dec_only_decode, std::span(&root, 1), false, false);
+    require(dec_only_decode.video_vae != fast_dec_i8,
+            "decoder-only --video-vae-decode is not silently copied into video_vae encoder slot");
   }
 }
 

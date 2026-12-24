@@ -54,8 +54,10 @@ void test_parse_config() {
   check::require(pref.num_layers == 24 && pref.use_anchor && pref.use_detail, "pref flags");
 
   require_throws([&] { (void)parse_fast_config(sol_keys, {{"tela.num_layers", "abc"}}, false); }, "bad num_layers");
+  require_throws([&] { (void)parse_fast_config(sol_keys, {{"tela.num_layers", " 24"}}, false); }, "leading ws");
   require_throws([&] { (void)parse_fast_config(sol_keys, {{"tela.num_layers", "0"}}, false); }, "zero num_layers");
   require_throws([&] { (void)parse_fast_config(sol_keys, {{"tela.q_dil", "1,0"}}, false); }, "zero dilation");
+  require_throws([&] { (void)parse_fast_config(sol_keys, {{"tela.q_dil", "1,1,2,4,"}}, false); }, "trailing comma");
   require_throws([&] { (void)parse_fast_config(sol_keys, {{"tela.use_anchor", "maybe"}}, false); }, "bad bool");
   require_throws([&] { (void)parse_fast_config(sol_keys, {{"tela.tap_at", "24"}}, false); }, "tap_at oob");
 
@@ -138,9 +140,12 @@ void test_measure_scratch() {
     const std::size_t res_vid = measure_fast_scratch(*cfg, 12, 30, 54, true, false);
     const std::size_t str_vid = measure_fast_scratch(*cfg, 12, 30, 54, false, false);
     const std::size_t res_f32 = measure_fast_scratch(*cfg, 12, 30, 54, true, true);
+    const std::size_t res_736 = measure_fast_scratch(*cfg, 37, 46, 80, true, false);
+    const std::size_t res_736_f32 = measure_fast_scratch(*cfg, 37, 46, 80, true, true);
     check::require(res_still > str_still && str_still > 0, "still scratch ordering");
     check::require(res_vid > str_vid && str_vid > 0, "video scratch ordering");
-    check::require(res_f32 >= res_vid, "f32 scratch >= u8 scratch");
+    check::require(res_f32 == res_vid, "480p f32 fits inside u8 scratch");
+    check::require(res_736_f32 == res_736, "736p f32 fits inside u8 scratch");
   }
 }
 

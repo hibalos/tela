@@ -934,6 +934,7 @@ if(TELA_TESTS)
   tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
+  tela_add_test(l0 video_vae_fast_kernels tests/l0/video_vae_fast_kernels.cpp tela_h3_video_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)
 
   add_executable(test_w4a4_c_gpu tests/l0/w4a4_c_gpu.cpp)
