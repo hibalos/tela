@@ -2,11 +2,17 @@
 
 #include "models/h3/video_vae.h"
 
+#include "core/check.h"
+#include "core/cuda_raii.h"
+#include "core/duty.h"
+
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -28,7 +34,6 @@ struct FastConfig {
   int time_shift = 2;
   int frames_to_trim = 3;
   int num_registers = 4;
-  int anchor_ch = 512;
   int f_depth = 1;
   std::vector<int> q_dil = {1, 1, 2, 4};
   bool use_anchor = false;
@@ -37,40 +42,51 @@ struct FastConfig {
   std::string prefix;
 };
 
-struct FastWindowBatch {
-  std::vector<int> qi;    // ring slot indices for all spatial windows in this temporal span
-  std::vector<int> segs;  // segment offsets into qi (size = num_windows + 1)
-  std::vector<int> gk;    // ring slot indices for shared global tokens (5 or 10)
+struct FastWindowSpan {
+  int qi_off = 0, qi_count = 0;
+  int segs_off = 0, segs_count = 0;
+  int gk_off = 0, gk_count = 0;
 };
 
 struct FastShiftPlan {
   int s = 0;
   int st = 0;
-  std::vector<std::vector<FastWindowBatch>> windows_at;  // [nb]
-  std::vector<std::vector<int>> blocks_at;               // [nb]
+  std::vector<std::vector<FastWindowSpan>> windows_at;
+  std::vector<std::vector<int>> blocks_at;
 };
 
 struct FastGeometry {
   int T = 0, H = 0, W = 0, nb = 0, S = 5, N = 0, slot_rows = 0;
-  std::vector<int> starts;                    // [nb + 1]
-  std::vector<std::pair<int, int>> rows;      // [nb]
+  int max_win_rows = 1;
+  std::vector<int> starts;
+  std::vector<std::pair<int, int>> rows;
+  std::vector<int> flat_qi;
+  std::vector<int> flat_segs;
+  std::vector<int> flat_gk;
   FastShiftPlan shifts[2];
 
   static FastGeometry build(int T, int H, int W, int window = 16, int block = 5, int time_shift = 2,
-                            int S = 5, int ring = 2);
+                            int S = 5, int ring = 2, int max_windows = 32);
 };
 
 FastConfig parse_fast_config(const std::vector<std::string>& keys,
                              const std::unordered_map<std::string, std::string>& metadata,
                              bool probe_is_int8);
 
+std::size_t measure_fast_scratch(const FastConfig& cfg, int t, int h, int w, bool resident,
+                                 bool need_f32 = false);
+
 class FastDecoder {
  public:
   static bool is_fast_checkpoint(const Safetensors& st) noexcept;
   static bool is_float_checkpoint(const Safetensors& st) noexcept;
+  static bool is_fast_checkpoint(const std::filesystem::path& checkpoint) noexcept;
 
-  static std::unique_ptr<FastDecoder> load(const std::filesystem::path& checkpoint,
-                                           DecodePrecision precision, int threads = 0,
+  static std::size_t host_bytes(const std::filesystem::path& checkpoint);
+  static std::size_t scratch_bytes(const std::filesystem::path& checkpoint, int t, int h, int w,
+                                   std::size_t vram_budget = 0);
+
+  static std::unique_ptr<FastDecoder> load(const Safetensors& st, DecodePrecision precision, int threads = 0,
                                            const std::atomic<bool>* cancel = nullptr,
                                            const std::filesystem::path& spill_dir = {});
 
@@ -95,4 +111,60 @@ class FastDecoder {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace tela::vae
+class D2hStager {
+ public:
+  D2hStager(std::byte* pinned_base, std::size_t total_bytes, bool is_pinned)
+      : base_(is_pinned ? pinned_base : nullptr), half_bytes_(is_pinned ? (total_bytes / 2) : 0) {
+    if (base_)
+      for (auto& slot : slots_) slot.ev = gpu::Event::create();
+  }
+  D2hStager(const D2hStager&) = delete;
+  D2hStager& operator=(const D2hStager&) = delete;
+
+  void copy_async(void* dst, const void* dev_src, std::size_t bytes, cudaStream_t stream) {
+    if (!base_ || half_bytes_ == 0) {
+      CUDA_CHECK(cudaMemcpyAsync(dst, dev_src, bytes, cudaMemcpyDeviceToHost, stream));
+      return;
+    }
+    auto* dst_b = static_cast<std::byte*>(dst);
+    const auto* src_b = static_cast<const std::byte*>(dev_src);
+    for (std::size_t off = 0; off < bytes; off += half_bytes_) {
+      const std::size_t chunk = std::min(half_bytes_, bytes - off);
+      flush(slot_);
+      std::byte* stage = base_ + std::size_t(slot_) * half_bytes_;
+      CUDA_CHECK(cudaMemcpyAsync(stage, src_b + off, chunk, cudaMemcpyDeviceToHost, stream));
+      slots_[slot_].ev.record(stream);
+      slots_[slot_].dst = dst_b + off;
+      slots_[slot_].src = stage;
+      slots_[slot_].bytes = chunk;
+      slots_[slot_].active = true;
+      slot_ ^= 1;
+    }
+  }
+
+  void flush_all() {
+    flush(0);
+    flush(1);
+  }
+
+ private:
+  struct Pending {
+    gpu::Event ev{};
+    std::byte* dst = nullptr;
+    const std::byte* src = nullptr;
+    std::size_t bytes = 0;
+    bool active = false;
+  };
+  void flush(int idx) {
+    if (!slots_[idx].active) return;
+    gpu::sync_download(slots_[idx].ev);
+    std::memcpy(slots_[idx].dst, slots_[idx].src, slots_[idx].bytes);
+    slots_[idx].active = false;
+  }
+  std::byte* base_ = nullptr;
+  std::size_t half_bytes_ = 0;
+  Pending slots_[2];
+  int slot_ = 0;
+};
+
+}

@@ -977,9 +977,23 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
   namespace fs = std::filesystem;
   opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
-  if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
-    opts.video_vae = opts.video_vae_decode;
-  std::error_code dec_ec;
+  std::error_code dec_ec, enc_ec;
+  if (opts.has_explicit_video_vae && !opts.has_explicit_video_vae_decode &&
+      fs::is_regular_file(opts.video_vae, enc_ec) && !enc_ec) {
+    try {
+      const Safetensors enc_st(opts.video_vae);
+      if (vae::Decoder::is_fast_checkpoint(enc_st)) opts.video_vae_decode = opts.video_vae;
+    } catch (const std::exception&) {
+    }
+  }
+  if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::is_regular_file(opts.video_vae_decode, dec_ec) &&
+      !dec_ec) {
+    try {
+      if (Safetensors(opts.video_vae_decode).has("encoder.conv_in.weight"))
+        opts.video_vae = opts.video_vae_decode;
+    } catch (const std::exception&) {
+    }
+  }
   if (!opts.has_explicit_vae_decode_precision && fs::is_regular_file(opts.video_vae_decode, dec_ec) && !dec_ec) {
     try {
       if (vae::Decoder::is_float_checkpoint(Safetensors(opts.video_vae_decode)))

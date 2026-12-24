@@ -33,6 +33,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -708,57 +709,6 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
   return choices[picked.index >= 0 ? std::size_t(picked.index) : (choices.size() - 1)];
 }
 
-class D2hStager {
- public:
-  D2hStager(std::byte* pinned_base, std::size_t total_bytes, bool is_pinned)
-      : base_(is_pinned ? pinned_base : nullptr), half_bytes_(is_pinned ? (total_bytes / 2) : 0) {
-    if (base_)
-      for (auto& slot : slots_) slot.ev = gpu::Event::create();
-  }
-  D2hStager(const D2hStager&) = delete;
-  D2hStager& operator=(const D2hStager&) = delete;
-
-  void copy_async(std::uint8_t* dst, const std::uint8_t* dev_src, std::size_t bytes, cudaStream_t stream) {
-    if (!base_ || half_bytes_ == 0) {
-      CUDA_CHECK(cudaMemcpyAsync(dst, dev_src, bytes, cudaMemcpyDeviceToHost, stream));
-      return;
-    }
-    for (std::size_t off = 0; off < bytes; off += half_bytes_) {
-      const std::size_t chunk = std::min(half_bytes_, bytes - off);
-      flush(slot_);
-      std::byte* stage = base_ + std::size_t(slot_) * half_bytes_;
-      CUDA_CHECK(cudaMemcpyAsync(stage, dev_src + off, chunk, cudaMemcpyDeviceToHost, stream));
-      slots_[slot_].ev.record(stream);
-      slots_[slot_].dst = dst + off;
-      slots_[slot_].src = stage;
-      slots_[slot_].bytes = chunk;
-      slots_[slot_].active = true;
-      slot_ ^= 1;
-    }
-  }
-
-  void flush_all() { flush(0); flush(1); }
-
- private:
-  struct Pending {
-    gpu::Event ev{};
-    std::uint8_t* dst = nullptr;
-    const std::byte* src = nullptr;
-    std::size_t bytes = 0;
-    bool active = false;
-  };
-  void flush(int idx) {
-    if (!slots_[idx].active) return;
-    gpu::sync_download(slots_[idx].ev);
-    std::memcpy(slots_[idx].dst, slots_[idx].src, slots_[idx].bytes);
-    slots_[idx].active = false;
-  }
-  std::byte* base_ = nullptr;
-  std::size_t half_bytes_ = 0;
-  Pending slots_[2];
-  int slot_ = 0;
-};
-
 struct DecodeChunkState {
   const DecodePlan& p;
   const PersistentDecode& pers;
@@ -832,10 +782,10 @@ struct Decoder::Impl {
   std::unique_ptr<Pinned> static_buf;
   LayerTable layers;
   mutable std::unique_ptr<Pinned> pinned_io;
-  mutable PinnedUploader uploader;
+  mutable std::optional<PinnedUploader> uploader;
 
-  explicit Impl(int threads = PinnedUploader::k_default_threads)
-      : uploader("vae_dec_uploader", k_upload_slot_bytes, threads) {}
+  Impl() = default;
+  explicit Impl(int threads) { uploader.emplace("vae_dec_uploader", k_upload_slot_bytes, threads); }
 
   void ensure_gpu_ready(bool resident, std::size_t min_io_bytes = k_pinned_io_bytes) {
     const std::size_t headroom = os::host_pin_headroom_bytes();
@@ -854,7 +804,7 @@ struct Decoder::Impl {
   void upload_decode_inputs(const DecodePlan& p, const PersistentDecode& pers, bool resident, gpu::Stream& copy_stream,
                             gpu::Event& start_ev, std::array<gpu::Event, k_dec_layers>& layer_ready,
                             cudaStream_t stream) const {
-    uploader.upload(pers.dev_static, static_buf->data(), static_bytes, stream);
+    uploader->upload(pers.dev_static, static_buf->data(), static_bytes, stream);
     CUDA_CHECK(cudaMemcpyAsync(pers.dev_mean, latents_mean.data(), k_latent_channels * sizeof(float),
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(pers.dev_std, latents_std.data(), k_latent_channels * sizeof(float),
@@ -874,7 +824,7 @@ struct Decoder::Impl {
     start_ev.wait_on(copy_stream);
     for (int l = 0; l < k_dec_layers; ++l) {
       layer_ready[l] = gpu::Event::create();
-      uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes, layers.source(l), copy_stream);
+      uploader->upload(pers.dev_layers + std::size_t(l) * slot_bytes, layers.source(l), copy_stream);
       layer_ready[l].record(copy_stream);
     }
   }
@@ -934,7 +884,7 @@ struct Decoder::Impl {
       std::memcpy(st.lat_stage.data() + std::size_t(ch_c) * slice_elems,
                   latent + (std::size_t(ch_c) * t + t_start) * lat_hw, slice_elems * sizeof(float));
     }
-    uploader.upload(pers.dev_latent, st.lat_stage.data(), st.lat_stage.size() * sizeof(float), c.stream);
+    uploader->upload(pers.dev_latent, st.lat_stage.data(), st.lat_stage.size() * sizeof(float), c.stream);
 
     const std::size_t tile_px_elems = std::size_t(kept_count) * k_rgb_channels * p.th * p.tw;
     auto blend_scope = c.scope();
@@ -963,31 +913,31 @@ struct Decoder::Impl {
     emit_chunk_temporal(c, st, ch, bb.canvas.data, part0_len, part1_len);
   }
 
-  bool populate_host(const std::filesystem::path& checkpoint, DecodePrecision prec,
+  bool populate_host(const Safetensors& st, DecodePrecision prec,
                      const std::atomic<bool>* cancel, const std::filesystem::path& spill_dir) {
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_acquire); };
     if (cancelled()) return false;
     precision = prec;
     const bool is_fp16 = (precision == DecodePrecision::fp16);
     const bool is_int4 = (precision == DecodePrecision::int4);
-    const Safetensors st(checkpoint);
+    const std::string ckpt_str = st.path().string();
     const TensorView& probe_w = st.at("decoder.transformer_blocks.0.attn.to_qkv.weight");
     const bool ckpt_is_float = Decoder::is_float_checkpoint(st);
     if (is_fp16 && !ckpt_is_float) {
       if (probe_w.dtype == Dtype::i8)
-        throw std::runtime_error(checkpoint.string() +
+        throw std::runtime_error(ckpt_str +
                                  ": quantized video VAE checkpoint cannot run with --quant vae-video-dec=fp16; "
                                  "pass minimax_h3_video_vae_fp16.safetensors or --quant vae-video-dec=int8");
-      throw std::runtime_error(checkpoint.string() +
+      throw std::runtime_error(ckpt_str +
                                ": unsupported video VAE checkpoint weight dtype for --quant vae-video-dec=fp16 "
                                "(expected F16, BF16, or F32)");
     }
     if (!is_fp16 && probe_w.dtype != Dtype::i8) {
       if (ckpt_is_float)
-        throw std::runtime_error(checkpoint.string() +
+        throw std::runtime_error(ckpt_str +
                                  ": floating-point video VAE checkpoint requires --quant vae-video-dec=fp16 "
                                  "(or pass minimax_h3_video_vae_int8_convrot.safetensors for int8)");
-      throw std::runtime_error(checkpoint.string() +
+      throw std::runtime_error(ckpt_str +
                                ": unsupported video VAE checkpoint weight dtype (expected I8 for quantized decode)");
     }
 
@@ -1013,7 +963,7 @@ struct Decoder::Impl {
     queue_or_convert(st, "decoder.proj_out.weight", {k_dec_proj_out_dim, k_dec_dim}, sw.proj_out_w, batch);
     queue_or_convert(st, "decoder.proj_out.bias", {k_dec_proj_out_dim}, sw.proj_out_b, batch);
     if (!batch.empty()) {
-      uploader.read_host_batch(batch);
+      uploader->read_host_batch(batch);
       batch.clear();
     }
     for (int ch = 0; ch < k_dec_dim; ++ch)
@@ -1049,7 +999,7 @@ struct Decoder::Impl {
           const std::string key = p + sub;
           queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias), batch);
           if (w4_conv) {
-            w4_conv->load(st, key, w, uploader);
+            w4_conv->load(st, key, w, *uploader);
           } else {
             const TensorView& wv = expect_tensor(st, key + ".weight", Dtype::i8, {w.rows, w.cols});
             const TensorView& sv = expect_scale_float(st, key + ".weight_scale", w.rows);
@@ -1064,7 +1014,7 @@ struct Decoder::Impl {
         load_lin(".ff.w2", lw.w2);
       }
       if (!batch.empty() && (layers.spilled() || (l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
-        uploader.read_host_batch(batch);
+        uploader->read_host_batch(batch);
         batch.clear();
       }
       layers.commit(l);
@@ -1080,20 +1030,18 @@ Decoder::Decoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {
 std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, DecodePrecision precision, int threads,
                                        const std::atomic<bool>* cancel, const std::filesystem::path& spill_dir) {
   const int eff_threads = threads > 0 ? threads : PinnedUploader::k_default_threads;
-  {
-    const Safetensors probe_st(checkpoint);
-    if (FastDecoder::is_fast_checkpoint(probe_st)) {
-      auto fast = FastDecoder::load(checkpoint, precision, eff_threads, cancel, spill_dir);
-      if (!fast) return nullptr;
-      auto impl = std::make_unique<Impl>(1);
-      impl->fast = std::move(fast);
-      return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
-    }
+  const Safetensors st(checkpoint);
+  if (FastDecoder::is_fast_checkpoint(st)) {
+    auto fast = FastDecoder::load(st, precision, eff_threads, cancel, spill_dir);
+    if (!fast) return nullptr;
+    auto impl = std::make_unique<Impl>();
+    impl->fast = std::move(fast);
+    return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
   }
   if (cancel && precision == DecodePrecision::int4)
     throw std::invalid_argument("vae::Decoder::load: int4 conversion requires GPU");
   auto impl = std::make_unique<Impl>(eff_threads);
-  if (!impl->populate_host(checkpoint, precision, cancel, spill_dir)) return nullptr;
+  if (!impl->populate_host(st, precision, cancel, spill_dir)) return nullptr;
   return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
 }
 
@@ -1105,7 +1053,7 @@ void Decoder::set_vram_budget(std::size_t bytes) {
 }
 void Decoder::release_gpu() const noexcept {
   if (impl_->fast) impl_->fast->release_gpu();
-  impl_->uploader.release_gpu();
+  if (impl_->uploader) impl_->uploader->release_gpu();
   impl_->pinned_io.reset();
 }
 
@@ -1115,6 +1063,10 @@ bool Decoder::is_float_checkpoint(const Safetensors& st) noexcept {
   if (!st.has(k_probe_key)) return false;
   const Dtype dt = st.at(k_probe_key).dtype;
   return dt == Dtype::f16 || dt == Dtype::bf16 || dt == Dtype::f32;
+}
+
+bool Decoder::is_fast_checkpoint(const Safetensors& st) noexcept {
+  return FastDecoder::is_fast_checkpoint(st);
 }
 
 int Decoder::output_frames(int latent_t) {
@@ -1135,10 +1087,23 @@ std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
   return static_weights_bytes() + LayerTable::ram_bytes(layer_slot_bytes(precision), k_dec_layers);
 }
 
+std::size_t Decoder::host_bytes(const std::filesystem::path& checkpoint, DecodePrecision precision) {
+  if (!checkpoint.empty() && FastDecoder::is_fast_checkpoint(checkpoint))
+    return FastDecoder::host_bytes(checkpoint);
+  return Decoder::host_bytes(precision);
+}
+
 std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
   return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(precision), precision,
                               usable_decode_budget(vram_budget), false)
       .bytes;
+}
+
+std::size_t Decoder::scratch_bytes(const std::filesystem::path& checkpoint, int t, int h, int w,
+                                   DecodePrecision precision, std::size_t vram_budget) {
+  if (!checkpoint.empty() && FastDecoder::is_fast_checkpoint(checkpoint))
+    return FastDecoder::scratch_bytes(checkpoint, t, h, w, vram_budget);
+  return Decoder::scratch_bytes(t, h, w, precision, vram_budget);
 }
 
 std::size_t Decoder::host_bytes() const noexcept {
@@ -1171,29 +1136,29 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
   impl_->ensure_gpu_ready(resident);
   Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
   gpu::StreamSyncGuard stream_guard{stream};
-  PinnedUploader::DrainGuard drain_guard(impl_->uploader);
+  PinnedUploader::DrainGuard drain_guard(*impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
                                                  uses_flash_attn(impl_->precision));
 
-  impl_->uploader.upload(pers.dev_static, impl_->static_buf->data(), impl_->static_bytes, stream);
+  impl_->uploader->upload(pers.dev_static, impl_->static_buf->data(), impl_->static_bytes, stream);
   if (resident) {
     for (int l = 0; l < k_dec_layers; ++l)
-      impl_->uploader.upload(pers.dev_layers + std::size_t(l) * impl_->slot_bytes, impl_->layers.source(l), stream);
+      impl_->uploader->upload(pers.dev_layers + std::size_t(l) * impl_->slot_bytes, impl_->layers.source(l), stream);
   }
   const std::size_t z_bytes = std::size_t(k_latent_channels) * t * h * w * sizeof(float);
-  impl_->uploader.upload(pers.dev_z, post_quant_z, z_bytes, stream);
+  impl_->uploader->upload(pers.dev_z, post_quant_z, z_bytes, stream);
 
   Pieces ring_pieces;
   std::unique_ptr<Ring> ring;
   if (!resident) {
     ring_pieces = impl_->layers.pieces(1);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &*impl_->uploader);
   }
   DecodeTap tap;
   run_vit_batch(c, ring.get(), nullptr, impl_->precision, 0, pers, impl_->static_bytes, impl_->slot_bytes, 1, 1, 1, t, h,
                 w, false, 0, nullptr, &tap);
-  impl_->uploader.drain();
+  impl_->uploader->drain();
   stream_guard.dismiss();
   return tap;
 }
@@ -1221,14 +1186,14 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   gpu::Stream copy_stream;
   std::vector<std::uint8_t> out_u8;
   gpu::StreamSyncGuard stream_guard{stream};
-  PinnedUploader::DrainGuard drain_guard(impl_->uploader, &copy_stream);
+  PinnedUploader::DrainGuard drain_guard(*impl_->uploader, &copy_stream);
   Pieces ring_pieces;
   std::unique_ptr<Ring> ring;
   impl_->upload_decode_inputs(p, pers, resident, copy_stream, start_ev, layer_ready, stream);
 
   if (!resident) {
     ring_pieces = impl_->layers.pieces(p.num_chunks * p.tile_groups);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &*impl_->uploader);
   }
   D2hStager stager(impl_->pinned_io ? impl_->pinned_io->data() : nullptr,
                    impl_->pinned_io ? impl_->pinned_io->size() : 0,
@@ -1241,7 +1206,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
 
   stager.flush_all();
   gpu::sync_download(stream);
-  impl_->uploader.drain();
+  impl_->uploader->drain();
   stream_guard.dismiss();
   if (copy_stream) gpu::sync_download(copy_stream);
   return out_u8;

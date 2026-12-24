@@ -31,7 +31,6 @@ void launch_fast_add_scaled_bf16(__nv_bfloat16* x, const __nv_bfloat16* y, const
 void launch_fast_rms_norm_quant_int8(int rows, const __nv_bfloat16* x, const float* norm_w,
                                      std::int8_t* q_codes, float* q_scale, cudaStream_t stream);
 
-// ContentAnchor2D kernels
 void launch_anchor_logits(const __nv_bfloat16* kk, const float* query, int t_chunk, int hw,
                           int heads, int head_dim, float* logits_out, cudaStream_t stream);
 
@@ -47,8 +46,8 @@ void launch_anchor_finalize_feat(const float* s1, const float* s2, const float* 
 void launch_tap_cat_bf16(const __nv_bfloat16* h, const __nv_bfloat16* anchor_hw, int n_t, int hw,
                          int dim, int ch, __nv_bfloat16* cat_out, cudaStream_t stream);
 
-void launch_tap_gate_mul_bf16(const __nv_bfloat16* gate_logits, const __nv_bfloat16* anchor_hw,
-                              int n_t, int hw, int ch, __nv_bfloat16* ga_out, cudaStream_t stream);
+void launch_tap_gate_mul_inplace_bf16(__nv_bfloat16* gate_io, const __nv_bfloat16* anchor_hw,
+                                      int n_t, int hw, int ch, cudaStream_t stream);
 
 void launch_im2col_nhwc_bf16(const __nv_bfloat16* x, int N, int H, int W, int C, int dil,
                              __nv_bfloat16* col, cudaStream_t stream);
@@ -88,4 +87,4 @@ void launch_fast_finalize_nhwc_bf16(const __nv_bfloat16* base, const __nv_bfloat
                                     int H, int W, std::uint8_t* out_u8, float* out_f32,
                                     cudaStream_t stream);
 
-}  // namespace tela::vae
+}
