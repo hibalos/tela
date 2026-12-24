@@ -279,26 +279,32 @@ fast_global_attn_split_kernel(const __nv_bfloat16* __restrict__ ring_qkv, int s0
     const __nv_bfloat16* kv_ptr = ring_qkv + std::size_t(s0 + k) * row_stride + h_kv_off;
     const float2 kf = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(kv_ptr) + lane));
     const float2 vf = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(kv_ptr + k_dec_head_dim) + lane));
-    for (int q = 0; q < S; ++q) {
-      float dot = fmaf(kf.x, sq[q][2 * lane], kf.y * sq[q][2 * lane + 1]);
 #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-      const float nm = fmaxf(wm[q], dot);
-      const float alpha = (wl[q] > 0.f) ? __expf(wm[q] - nm) : 0.f;
-      const float p = __expf(dot - nm);
-      wl[q] = fmaf(wl[q], alpha, p);
-      wo0[q] = fmaf(p, vf.x, wo0[q] * alpha);
-      wo1[q] = fmaf(p, vf.y, wo1[q] * alpha);
-      wm[q] = nm;
+    for (int q = 0; q < k_global_max_s; ++q) {
+      if (q < S) {
+        float dot = fmaf(kf.x, sq[q][2 * lane], kf.y * sq[q][2 * lane + 1]);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        const float nm = fmaxf(wm[q], dot);
+        const float alpha = (wl[q] > 0.f) ? __expf(wm[q] - nm) : 0.f;
+        const float p = __expf(dot - nm);
+        wl[q] = fmaf(wl[q], alpha, p);
+        wo0[q] = fmaf(p, vf.x, wo0[q] * alpha);
+        wo1[q] = fmaf(p, vf.y, wo1[q] * alpha);
+        wm[q] = nm;
+      }
     }
   }
 
-  for (int q = 0; q < S; ++q) {
-    sm_o[warp][q][2 * lane] = wo0[q];
-    sm_o[warp][q][2 * lane + 1] = wo1[q];
-    if (lane == 0) {
-      sm_m[warp][q] = wm[q];
-      sm_l[warp][q] = wl[q];
+#pragma unroll
+  for (int q = 0; q < k_global_max_s; ++q) {
+    if (q < S) {
+      sm_o[warp][q][2 * lane] = wo0[q];
+      sm_o[warp][q][2 * lane + 1] = wo1[q];
+      if (lane == 0) {
+        sm_m[warp][q] = wm[q];
+        sm_l[warp][q] = wl[q];
+      }
     }
   }
   __syncthreads();
@@ -931,38 +937,70 @@ gn3_stats_vec8_kernel(const uint4* __restrict__ x, Gn3Partial* __restrict__ part
   }
   __syncthreads();
 
-  float ref_c[8];
-  int lg_c[8];
-#pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    const int g = (c0 + k) / 3;
-    lg_c[k] = g - g_base;
-    ref_c[k] = s_ref[g];
-  }
-  double loc_dx[4] = {0.0, 0.0, 0.0, 0.0};
-  double loc_dx2[4] = {0.0, 0.0, 0.0, 0.0};
+  const int phase = c0 % 3;
+  const float r0 = s_ref[g_base];
+  const float r1 = s_ref[g_base + 1];
+  const float r2 = s_ref[g_base + 2];
+  const float r3 = (phase == 2) ? s_ref[g_base + 3] : 0.f;
+  const float ref0 = r0;
+  const float ref1 = (phase == 2) ? r1 : r0;
+  const float ref2 = (phase == 0) ? r0 : r1;
+  const float ref3 = r1;
+  const float ref4 = (phase == 2) ? r2 : r1;
+  const float ref5 = (phase == 0) ? r1 : r2;
+  const float ref6 = r2;
+  const float ref7 = (phase == 2) ? r3 : r2;
+
+  double dx0 = 0.0, dx1 = 0.0, dx2 = 0.0, dx3 = 0.0;
+  double dx2_0 = 0.0, dx2_1 = 0.0, dx2_2 = 0.0, dx2_3 = 0.0;
 
   for (int r = row_begin + p_lane; r < row_end; r += p_step) {
     const uint4 u = l2::ld_stream<l2::Evict::first>(frame_ptr + std::size_t(r) * c_vec + c_v, pol);
     const auto* b = reinterpret_cast<const __nv_bfloat162*>(&u);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float2 fv = __bfloat1622float2(b[i]);
-      const int k0 = 2 * i, k1 = k0 + 1;
-      const double d0 = double(fv.x - ref_c[k0]);
-      const double d1 = double(fv.y - ref_c[k1]);
-      loc_dx[lg_c[k0]] += d0;
-      loc_dx2[lg_c[k0]] += d0 * d0;
-      loc_dx[lg_c[k1]] += d1;
-      loc_dx2[lg_c[k1]] += d1 * d1;
+    const float2 f0 = __bfloat1622float2(b[0]);
+    const float2 f1 = __bfloat1622float2(b[1]);
+    const float2 f2 = __bfloat1622float2(b[2]);
+    const float2 f3 = __bfloat1622float2(b[3]);
+    const double d0 = double(f0.x - ref0), d1 = double(f0.y - ref1);
+    const double d2 = double(f1.x - ref2), d3 = double(f1.y - ref3);
+    const double d4 = double(f2.x - ref4), d5 = double(f2.y - ref5);
+    const double d6 = double(f3.x - ref6), d7 = double(f3.y - ref7);
+    const double s0 = d0 * d0, s1 = d1 * d1, s2 = d2 * d2, s3 = d3 * d3;
+    const double s4 = d4 * d4, s5 = d5 * d5, s6 = d6 * d6, s7 = d7 * d7;
+    if (phase == 0) {
+      dx0 += d0 + d1 + d2;
+      dx2_0 += s0 + s1 + s2;
+      dx1 += d3 + d4 + d5;
+      dx2_1 += s3 + s4 + s5;
+      dx2 += d6 + d7;
+      dx2_2 += s6 + s7;
+    } else if (phase == 1) {
+      dx0 += d0 + d1;
+      dx2_0 += s0 + s1;
+      dx1 += d2 + d3 + d4;
+      dx2_1 += s2 + s3 + s4;
+      dx2 += d5 + d6 + d7;
+      dx2_2 += s5 + s6 + s7;
+    } else {
+      dx0 += d0;
+      dx2_0 += s0;
+      dx1 += d1 + d2 + d3;
+      dx2_1 += s1 + s2 + s3;
+      dx2 += d4 + d5 + d6;
+      dx2_2 += s4 + s5 + s6;
+      dx3 += d7;
+      dx2_3 += s7;
     }
   }
 
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    s_dx[tid][j] = loc_dx[j];
-    s_dx2[tid][j] = loc_dx2[j];
-  }
+  s_dx[tid][0] = dx0;
+  s_dx[tid][1] = dx1;
+  s_dx[tid][2] = dx2;
+  s_dx[tid][3] = dx3;
+  s_dx2[tid][0] = dx2_0;
+  s_dx2[tid][1] = dx2_1;
+  s_dx2[tid][2] = dx2_2;
+  s_dx2[tid][3] = dx2_3;
   __syncthreads();
 
   if (tid < groups) {
