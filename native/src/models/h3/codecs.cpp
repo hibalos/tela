@@ -823,7 +823,7 @@ ResidencyStatus Codecs::residency_status() const noexcept {
   } else {
     st.aux_tier = os::HostTier::disk;
   }
-  if (impl_->video_dec) st.host_resident_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
+  if (impl_->video_dec) st.host_resident_bytes += impl_->video_dec->host_bytes();
   if (impl_->image_dec) st.host_resident_bytes += impl_->image_dec->host_bytes();
   if (impl_->audio_dec) st.host_resident_bytes += audio_vae::decode_weight_bytes();
   if (impl_->audio) st.host_resident_bytes += impl_->audio->weight_bytes;
@@ -1422,8 +1422,15 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                  : vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w,
                                                     impl_->vram_budget.load(std::memory_order_acquire));
     } else {
-      need = vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
-                                         impl_->vram_budget.load(std::memory_order_acquire));
+      std::size_t cached_need = 0;
+      {
+        std::lock_guard<std::mutex> lock(impl_->state_mu);
+        if (impl_->video_dec) cached_need = impl_->video_dec->scratch_bytes(t, h, w);
+      }
+      need = cached_need > 0
+                 ? cached_need
+                 : vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
+                                               impl_->vram_budget.load(std::memory_order_acquire));
     }
   }
   if (needs_audio_decode(audio_mode, audio_window) && audio_t > 0)
@@ -1468,8 +1475,7 @@ Decoded Codecs::decode_latent(std::span<const float> video, int t, int h, int w,
   } else {
     vae::Decoder& dec_vid = impl_->ensure_video_dec();
     const std::string fname = impl_->paths.video_vae_decode.filename().string();
-    const char* prec = vae_dec_label(impl_->paths.vae_decode_precision);
-    out.vae_label = std::format("{} (ViT3DDecoder {})", fname, prec);
+    out.vae_label = std::format("{} ({})", fname, dec_vid.arch_label());
     log("decode", "video_vae: " + out.vae_label);
     ensure_arena(arena, dec_vid.scratch_bytes(t, h, w));
     out.frame_count = vae::Decoder::output_frames(t);

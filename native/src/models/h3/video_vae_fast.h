@@ -1,0 +1,98 @@
+#pragma once
+
+#include "models/h3/video_vae.h"
+
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace tela {
+class Safetensors;
+}
+
+namespace tela::vae {
+
+struct FastConfig {
+  int num_layers = 24;
+  int tap_at = 20;
+  int window = 16;
+  int block = 5;
+  int time_shift = 2;
+  int frames_to_trim = 3;
+  int num_registers = 4;
+  int anchor_ch = 512;
+  int f_depth = 1;
+  std::vector<int> q_dil = {1, 1, 2, 4};
+  bool use_anchor = false;
+  bool use_detail = false;
+  bool is_int8 = false;
+  std::string prefix;
+};
+
+struct FastWindowBatch {
+  std::vector<int> qi;    // ring slot indices for all spatial windows in this temporal span
+  std::vector<int> segs;  // segment offsets into qi (size = num_windows + 1)
+  std::vector<int> gk;    // ring slot indices for shared global tokens (5 or 10)
+};
+
+struct FastShiftPlan {
+  int s = 0;
+  int st = 0;
+  std::vector<std::vector<FastWindowBatch>> windows_at;  // [nb]
+  std::vector<std::vector<int>> blocks_at;               // [nb]
+};
+
+struct FastGeometry {
+  int T = 0, H = 0, W = 0, nb = 0, S = 5, N = 0, slot_rows = 0;
+  std::vector<int> starts;                    // [nb + 1]
+  std::vector<std::pair<int, int>> rows;      // [nb]
+  FastShiftPlan shifts[2];
+
+  static FastGeometry build(int T, int H, int W, int window = 16, int block = 5, int time_shift = 2,
+                            int S = 5, int ring = 2);
+};
+
+FastConfig parse_fast_config(const std::vector<std::string>& keys,
+                             const std::unordered_map<std::string, std::string>& metadata,
+                             bool probe_is_int8);
+
+class FastDecoder {
+ public:
+  static bool is_fast_checkpoint(const Safetensors& st) noexcept;
+  static bool is_float_checkpoint(const Safetensors& st) noexcept;
+
+  static std::unique_ptr<FastDecoder> load(const std::filesystem::path& checkpoint,
+                                           DecodePrecision precision, int threads = 0,
+                                           const std::atomic<bool>* cancel = nullptr,
+                                           const std::filesystem::path& spill_dir = {});
+
+  ~FastDecoder();
+  FastDecoder(const FastDecoder&) = delete;
+  FastDecoder& operator=(const FastDecoder&) = delete;
+
+  void set_vram_budget(std::size_t bytes);
+  void release_gpu() const noexcept;
+  std::size_t host_bytes() const noexcept;
+  std::size_t scratch_bytes(int t, int h, int w) const;
+  std::string label() const;
+  const FastConfig& config() const noexcept;
+
+  std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w, void* scratch,
+                                   std::size_t scratch_bytes, cudaStream_t stream,
+                                   std::vector<float>* frames_f32 = nullptr) const;
+
+ private:
+  struct Impl;
+  explicit FastDecoder(std::unique_ptr<Impl> impl) noexcept;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace tela::vae

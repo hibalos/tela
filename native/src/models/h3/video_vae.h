@@ -87,7 +87,9 @@ class Decoder {
 
   void set_vram_budget(std::size_t bytes);
   void release_gpu() const noexcept;
+  std::size_t host_bytes() const noexcept;
   std::size_t scratch_bytes(int t, int h, int w) const;
+  std::string arch_label() const;
 
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w,
                                    void* scratch, std::size_t scratch_bytes, cudaStream_t stream,

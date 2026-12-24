@@ -1,6 +1,7 @@
 #include "models/h3/video_vae_config.h"
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/video_vae.h"
+#include "models/h3/video_vae_fast.h"
 #include "models/common/vram.h"
 
 #include "core/arena.h"
@@ -823,6 +824,7 @@ void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int
 }
 
 struct Decoder::Impl {
+  std::unique_ptr<FastDecoder> fast;
   DecodePrecision precision = DecodePrecision::int8;
   std::size_t vram_budget_bytes = 0;
   std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0;
@@ -1077,22 +1079,38 @@ Decoder::Decoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {
 
 std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, DecodePrecision precision, int threads,
                                        const std::atomic<bool>* cancel, const std::filesystem::path& spill_dir) {
+  const int eff_threads = threads > 0 ? threads : PinnedUploader::k_default_threads;
+  {
+    const Safetensors probe_st(checkpoint);
+    if (FastDecoder::is_fast_checkpoint(probe_st)) {
+      auto fast = FastDecoder::load(checkpoint, precision, eff_threads, cancel, spill_dir);
+      if (!fast) return nullptr;
+      auto impl = std::make_unique<Impl>(1);
+      impl->fast = std::move(fast);
+      return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
+    }
+  }
   if (cancel && precision == DecodePrecision::int4)
     throw std::invalid_argument("vae::Decoder::load: int4 conversion requires GPU");
-  auto impl = std::make_unique<Impl>(threads > 0 ? threads : PinnedUploader::k_default_threads);
+  auto impl = std::make_unique<Impl>(eff_threads);
   if (!impl->populate_host(checkpoint, precision, cancel, spill_dir)) return nullptr;
   return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
 }
 
 Decoder::~Decoder() = default;
 
-void Decoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
+void Decoder::set_vram_budget(std::size_t bytes) {
+  impl_->vram_budget_bytes = bytes;
+  if (impl_->fast) impl_->fast->set_vram_budget(bytes);
+}
 void Decoder::release_gpu() const noexcept {
+  if (impl_->fast) impl_->fast->release_gpu();
   impl_->uploader.release_gpu();
   impl_->pinned_io.reset();
 }
 
 bool Decoder::is_float_checkpoint(const Safetensors& st) noexcept {
+  if (FastDecoder::is_fast_checkpoint(st)) return FastDecoder::is_float_checkpoint(st);
   constexpr std::string_view k_probe_key = "decoder.transformer_blocks.0.attn.to_qkv.weight";
   if (!st.has(k_probe_key)) return false;
   const Dtype dt = st.at(k_probe_key).dtype;
@@ -1123,12 +1141,29 @@ std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precisio
       .bytes;
 }
 
+std::size_t Decoder::host_bytes() const noexcept {
+  if (impl_->fast) return impl_->fast->host_bytes();
+  return Decoder::host_bytes(impl_->precision);
+}
+
+std::string Decoder::arch_label() const {
+  if (impl_->fast) return impl_->fast->label();
+  const char* p = "int8";
+  if (impl_->precision == DecodePrecision::fp16) p = "fp16";
+  else if (impl_->precision == DecodePrecision::int4) p = "int4";
+  else if (impl_->precision == DecodePrecision::int8_bf16) p = "int8:bf16";
+  return std::string("ViT3DDecoder ") + p;
+}
+
 std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
+  if (impl_->fast) return impl_->fast->scratch_bytes(t, h, w);
   return Decoder::scratch_bytes(t, h, w, impl_->precision, impl_->vram_budget_bytes);
 }
 
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
                                cudaStream_t stream) const {
+  if (impl_->fast)
+    throw std::runtime_error("vae::Decoder::decode_tile: not supported on non-causal Sol/CrispVAE decoder");
   const DecodePlan p = make_decode_plan(t, h, w, true);
   const std::size_t limit_bytes = std::min(scratch_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes));
   const bool resident =
@@ -1166,6 +1201,7 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
 std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat, int w_lat, void* scratch,
                                           std::size_t scratch_bytes, cudaStream_t stream,
                                           std::vector<float>* frames_f32) const {
+  if (impl_->fast) return impl_->fast->decode(latent, t, h_lat, w_lat, scratch, scratch_bytes, stream, frames_f32);
   const bool need_f32 = (frames_f32 != nullptr);
   const std::size_t limit_bytes = std::min(scratch_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes));
   DecodeChoice choice = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->precision,
