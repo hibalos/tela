@@ -125,8 +125,6 @@ void gemm_bf16(nn::Ctx& c, const __nv_bfloat16* w, const __nv_bfloat16* x, __nv_
   if (bias) norm::add_bias(y, bias, m, n, c.stream);
 }
 
-// ------------------------------------------------------------------ weight layouts
-
 struct FastLayerBf16 {
   __nv_bfloat16 *qkv_w = nullptr, *qkv_b = nullptr;
   __nv_bfloat16 *out_w = nullptr, *out_b = nullptr;
@@ -321,8 +319,6 @@ std::size_t fast_layer_slot_bytes(bool is_int8) {
   return b.bytes();
 }
 
-// ------------------------------------------------------------------ execution helpers
-
 struct FastPersistent {
   std::byte *dev_static = nullptr, *dev_layers = nullptr, *dev_ring = nullptr;
   void* dev_blas_ws = nullptr;
@@ -393,7 +389,6 @@ void run_anchor_2d(nn::Ctx& c, const FastStaticWeights& sw, const FastPersistent
               3 * k_dec_dim, pers.dev_blas_ws);
   }
 
-  // 3 residual 3x3 Conv2D + GroupNorm(32, 512) + SiLU blocks over [1, H, W, 512]
   auto col = c.alloc<__nv_bfloat16>(hw, k_anchor_ch * 9);
   auto conv_out = c.alloc<__nv_bfloat16>(hw, k_anchor_ch);
   auto gn_out = c.alloc<__nv_bfloat16>(hw, k_anchor_ch);
@@ -579,7 +574,6 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
       if (cfg.is_int8) run_qkv_int8(c, l, sw, lw_i8, x_blk, nrows, qkv_slot);
       else run_qkv_bf16(c, l, sw, lw_bf, pers, x_blk, nrows, qkv_slot);
 
-      // In-place per-head RMSNorm + split-half RoPE on qkv_slot
       {
         flash::Args prep = nn::interleaved_qkv(nn::Tensor<__nv_bfloat16>{qkv_slot, nrows, k_dec_qkv_dim},
                                                nn::Tensor<__nv_bfloat16>{nullptr, nrows, k_dec_dim},
@@ -590,7 +584,6 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
         nn::attend(c, prep);
       }
 
-      // Window attention batches triggered at block b
       for (const FastWindowBatch& wb : sh.windows_at[b]) {
         const int w_rows = int(wb.qi.size());
         const int n_wins = int(wb.segs.size()) - 1;
@@ -614,7 +607,6 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
         launch_fast_scatter_rows(win_out.data, dev_qi.data, w_rows, k_dec_dim, ring_attn_out.data, c.stream);
       }
 
-      // Global tokens attend to all rows of their own native block
       {
         const int g_slot0 = s0 + nrows - geo.S;
         flash::Args ga{};
@@ -635,7 +627,6 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
         nn::attend(c, ga);
       }
 
-      // Post-attention + MLP for blocks finished at step b
       for (int blk_c : sh.blocks_at[b]) {
         const int c0 = geo.rows[blk_c].first;
         const int c1 = geo.rows[blk_c].second;
@@ -650,8 +641,6 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
     gpu::pace(c.stream);
   }
 }
-
-// ------------------------------------------------------------------ DetailHead execution
 
 struct DetailStateBufs {
   struct Slot {
@@ -692,7 +681,6 @@ void run_dense_res_block(nn::Ctx& c, const DenseResWeights& bw, DetailStateBufs:
   auto scope = c.scope();
   const int hw = H * W;
   auto conv_out = c.alloc<__nv_bfloat16>(F * hw, C);
-  // Frame-by-frame im2col + BF16 TensorCore GEMM keeps peak workspace tiny
   {
     auto col_scope = c.scope();
     auto col = c.alloc<__nv_bfloat16>(hw, C * 9);
@@ -885,7 +873,11 @@ std::size_t measure_fast_decode(const FastConfig& cfg, const FastGeometry& geo, 
                                 std::size_t slot_bytes, bool resident, bool only_first, bool need_f32) {
   nn::Ctx c = nn::Ctx::measure();
   const FastPersistent pers = carve_fast_persistent(c, cfg, geo, static_bytes, slot_bytes, resident);
-  const FastStaticWeights dummy_sw{};
+  FastStaticWeights dummy_sw{};
+  if (cfg.use_detail) {
+    dummy_sw.detail.q_blocks.resize(cfg.q_dil.size());
+    dummy_sw.detail.f_blocks.resize(std::size_t(cfg.f_depth));
+  }
   if (cfg.use_anchor) run_anchor_2d(c, dummy_sw, pers, geo.T, geo.H, geo.W);
   run_backbone_stream(c, cfg, geo, dummy_sw, pers, nullptr, nullptr, slot_bytes);
   float dummy_f32 = 0.f;
@@ -894,8 +886,6 @@ std::size_t measure_fast_decode(const FastConfig& cfg, const FastGeometry& geo, 
 }
 
 }  // namespace
-
-// ------------------------------------------------------------------ public API
 
 FastGeometry FastGeometry::build(int T, int H, int W, int window, int block, int time_shift, int S, int ring) {
   if (T <= 0 || H <= 0 || W <= 0) throw std::invalid_argument("fast vae: invalid latent shape");
@@ -1301,7 +1291,6 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
   Bump sb = Bump::over(pers.dev_static, impl_->static_bytes);
   const FastStaticWeights sw = carve_fast_static(sb, impl_->cfg);
 
-  // Upload latent [24, t_eff, h, w] (repeating the single frame 5x when t == 1)
   std::vector<float> still_z;
   const float* z_host = latent;
   if (still) {
@@ -1323,7 +1312,6 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
                            geo.shifts[p].st, geo.S, pers.dev_starts, geo.nb, pers.dev_rope[p], stream);
   }
 
-  // Kick off async layer upload while embedding & anchor run
   Pieces ring_pieces;
   std::unique_ptr<Ring> ring;
   if (resident) {
@@ -1343,7 +1331,6 @@ std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h,
     ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
   }
 
-  // Embed tokens + global rows block by block into pers.dev_x
   const int hw = h * w;
   for (int b = 0; b < geo.nb; ++b) {
     const int r0 = geo.rows[std::size_t(b)].first;

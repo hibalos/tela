@@ -20,7 +20,6 @@ __global__ void fast_build_rope_kernel(int T, int H, int W, int block, int windo
   const int total = blk_starts[nb];
   if (row >= total) return;
 
-  // Binary search which block owns `row`
   int lo = 0, hi = nb - 1;
   while (lo < hi) {
     const int mid = (lo + hi + 1) >> 1;
@@ -195,8 +194,6 @@ fast_rms_norm_quant_int8_kernel(int rows, const __nv_bfloat16* __restrict__ x,
   rms_norm_convrot_quant_int8(v, ss, row, norm_w, q_codes, q_scale);
 }
 
-// ------------------------------------------------------------------ ContentAnchor2D
-
 __global__ void anchor_logits_kernel(const __nv_bfloat16* __restrict__ kk,
                                      const float* __restrict__ query, int t_chunk, int hw,
                                      int heads, int head_dim, float* __restrict__ logits_out) {
@@ -302,8 +299,6 @@ __global__ void tap_gate_mul_bf16_kernel(const __nv_bfloat16* __restrict__ gate_
   const float a = __bfloat162float(anchor_hw[std::size_t(p) * ch + c]);
   ga_out[tid] = __float2bfloat16_rn(g * a);
 }
-
-// ------------------------------------------------------------------ NHWC BF16 Conv / DetailHead
 
 __global__ void im2col_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__ x, int N, int H, int W,
                                         int C, int dil, __nv_bfloat16* __restrict__ col) {
@@ -548,7 +543,9 @@ __global__ void fast_finalize_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__
   const int c = int(tid % k_rgb_channels);
   float v = __bfloat162float(base[tid]);
   if (delta) v += __bfloat162float(delta[tid]);
-  v = fmaf(v, k_imagenet_std[c], k_imagenet_mean[c]);
+  constexpr float mean[3] = {k_imagenet_mean[0], k_imagenet_mean[1], k_imagenet_mean[2]};
+  constexpr float stdv[3] = {k_imagenet_std[0], k_imagenet_std[1], k_imagenet_std[2]};
+  v = fmaf(v, stdv[c], mean[c]);
   v = fminf(1.f, fmaxf(0.f, v));
   if (out_f32) out_f32[tid] = v;
   out_u8[tid] = static_cast<std::uint8_t>(rintf(v * 255.f));

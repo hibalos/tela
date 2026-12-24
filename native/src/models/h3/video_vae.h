@@ -82,7 +82,7 @@ class Decoder {
 
   static int output_frames(int latent_t);
   static bool is_float_checkpoint(const Safetensors& st) noexcept;
-  static std::size_t host_bytes(DecodePrecision precision = DecodePrecision::int8) noexcept;
+  static std::size_t host_bytes(DecodePrecision precision) noexcept;
   static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0);
 
   void set_vram_budget(std::size_t bytes);

@@ -50,7 +50,6 @@ void launch_tap_cat_bf16(const __nv_bfloat16* h, const __nv_bfloat16* anchor_hw,
 void launch_tap_gate_mul_bf16(const __nv_bfloat16* gate_logits, const __nv_bfloat16* anchor_hw,
                               int n_t, int hw, int ch, __nv_bfloat16* ga_out, cudaStream_t stream);
 
-// NHWC BF16 Conv / DetailHead kernels
 void launch_im2col_nhwc_bf16(const __nv_bfloat16* x, int N, int H, int W, int C, int dil,
                              __nv_bfloat16* col, cudaStream_t stream);
 
