@@ -71,7 +71,8 @@ void require_bt709_tags(const fs::path& mp4, const std::string& want_pix_fmt, co
   check::require(t.pix_fmt == want_pix_fmt, label + ": expected pix_fmt=" + want_pix_fmt + ", got '" + t.pix_fmt + "'");
   check::require(t.color_range == "tv", label + ": expected color_range=tv, got '" + t.color_range + "'");
   check::require(t.color_space == "bt709", label + ": expected color_space=bt709, got '" + t.color_space + "'");
-  check::require(t.color_transfer == "bt709", label + ": expected color_transfer=bt709, got '" + t.color_transfer + "'");
+  check::require(t.color_transfer == "iec61966-2-1",
+                 label + ": expected color_transfer=iec61966-2-1, got '" + t.color_transfer + "'");
   check::require(t.color_primaries == "bt709", label + ": expected color_primaries=bt709, got '" + t.color_primaries + "'");
 }
 
@@ -572,6 +573,7 @@ int main() {
                            lines[0].find("-preset p4") != std::string::npos &&
                            lines[0].find("-rc vbr -cq 16 -b:v 0") != std::string::npos &&
                            lines[0].find("-colorspace bt709") != std::string::npos &&
+                           lines[0].find("-color_trc iec61966-2-1") != std::string::npos &&
                            lines[0].find("-movflags +faststart") != std::string::npos,
                        "h264_nvenc VBR args mismatch: " + lines[0]);
         check::require(lines[1].find("-c:v h264_nvenc") != std::string::npos &&

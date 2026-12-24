@@ -103,7 +103,7 @@ void append_video_codec_args(Args& args, const VideoEncodeOptions& encode, std::
                              bool add_faststart) {
   const std::string color_vf =
       "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=" + encode.pix_fmt +
-      ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
+      ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=iec61966-2-1:range=tv";
   const std::string preset = map_preset_for_codec(encode.preset, resolved_codec);
   args.insert(args.end(), {"-vf", color_vf});
   if (resolved_codec == "h264_nvenc") {
@@ -117,7 +117,7 @@ void append_video_codec_args(Args& args, const VideoEncodeOptions& encode, std::
     args.insert(args.end(), {"-crf", std::to_string(encode.crf)});
   }
   args.insert(args.end(), {"-pix_fmt", encode.pix_fmt, "-colorspace", "bt709", "-color_primaries", "bt709",
-                           "-color_trc", "bt709", "-color_range", "tv"});
+                           "-color_trc", "iec61966-2-1", "-color_range", "tv"});
   if (add_faststart) args.insert(args.end(), {"-movflags", "+faststart"});
 }
 
