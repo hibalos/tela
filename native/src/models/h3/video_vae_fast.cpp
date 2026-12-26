@@ -837,6 +837,7 @@ void run_decode_head(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo,
     }
     return;
   }
+  TELA_CHECK(stager != nullptr, "fast vae: null D2hStager");
 
   int f_write = 0;
   for (int b = 0; b < geo.nb; ++b) {
