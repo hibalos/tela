@@ -643,6 +643,195 @@ def test_empty_tree_fails_closed() -> None:
         assert counts["dit_files"] == 0
 
 
+def test_dispatch_monotonicity_and_raw_sm() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_disp_") as td:
+        root = Path(td)
+        nn_case = write_case(
+            root,
+            "native/src/nn/linear.cpp",
+            "\n".join(
+                [
+                    "int pick(const Facts& f) {",
+                    "  if (!f.has_fp8 && supports_int8(f)) { run_int8(); }",
+                    "  if (!f.has_fp4 && supports_int8(f)) return 0;",
+                    "  const bool bad_b = !f.has_fp8 && can_w8a8(f);",
+                    "  if (f.cc == 89) { run_ada(); }",
+                    "  return m > 16 ? bf16 : int8_path;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings = perf_lint.scan_file(nn_case, root=root)
+        neg = [f.line for f in findings if f.rule == "neg-capability-dispatch"]
+        raw_sm = [f.line for f in findings if f.rule == "raw-sm-dispatch"]
+        tern = [f.line for f in findings if f.rule == "ternary-bf16-shortcircuit"]
+        assert neg == [2, 4], f"expected neg-capability-dispatch [2, 4], got {neg}"
+        assert raw_sm == [5], f"expected raw-sm-dispatch [5], got {raw_sm}"
+        assert tern == [6], f"expected ternary-bf16-shortcircuit [6], got {tern}"
+
+
+def test_static_gpu_buffer_and_ratchet() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_sgb_") as td:
+        root = Path(td)
+        rel = "native/src/kernels/linear/scratch.cu"
+        write_case(
+            root,
+            rel,
+            "\n".join(
+                [
+                    "namespace tela {",
+                    "DeviceBuf g_bad_buf;",
+                    "struct Holder {",
+                    "  static DeviceBuf make_default();",
+                    "  static Arena create_arena(int n);",
+                    "};",
+                    "void run() {",
+                    "  static Arena s_scratch;",
+                    "  static std::unique_ptr<Heap> s_heap;",
+                    "}",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
+        sgb = [f.line for f in findings if f.rule == "static-gpu-buffer"]
+        assert sgb == [2, 8, 9], f"expected static-gpu-buffer on [2, 8, 9] (factory decls excluded), got {sgb}"
+        assert not hasattr(perf_lint, "STATIC_GPU_BUFFER_LEGACY_ALLOWLIST")
+
+
+def test_silent_skip_test_loop_and_unguarded_tok_gather() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_skip_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "native/tests/l0/bad_loop.cpp",
+            "\n".join(
+                [
+                    "void run_all() {",
+                    "  for (int i = 0; i < 4; ++i) {",
+                    "    if (!supports_fast(i)) continue;",
+                    "    if (kernels::supports_gemm(i)) {",
+                    "      run_gemm(i);",
+                    "    }",
+                    "  }",
+                    "}",
+                    "void run_checked() {",
+                    "  for (int i = 0; i < 4; ++i) {",
+                    "    const bool exp = expect_supported(i);",
+                    "    if (!supports_fast(i)) continue;",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "native/src/kernels/embed/gather.cu",
+            "\n".join(
+                [
+                    "__global__ void bad_gather(const int* tokens, const float* table, float* out) {",
+                    "  int tok = tokens[threadIdx.x];",
+                    "  out[threadIdx.x] = *(table + tok * 4);",
+                    "}",
+                    "__global__ void ok_gather(const int* tokens, int vocab, const float* table, float* out) {",
+                    "  int tok = tokens[threadIdx.x];",
+                    "  if (static_cast<uint64_t>(tok) >= static_cast<uint64_t>(vocab)) return;",
+                    "  out[threadIdx.x] = *(table + tok * 4);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
+        skips = [f.line for f in findings if f.rule == "silent-skip-test-loop"]
+        toks = [f.line for f in findings if f.rule == "unguarded-tok-gather"]
+        assert skips == [3, 4], f"expected silent-skip-test-loop [3, 4], got {skips}"
+        assert toks == [3], f"expected unguarded-tok-gather [3], got {toks}"
+
+
+def test_raw_mem_get_info_silent_fallback_and_widened_layers() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_wide_") as td:
+        root = Path(td)
+        write_case(root, "native/src/models/newfam/dit.cpp", "\n")
+        write_case(
+            root,
+            "native/src/core/bad_core.cpp",
+            '#include "nn/tensor.h"\nint x = 0;\n',
+        )
+        write_case(
+            root,
+            "native/src/plan/leak.cpp",
+            "void f() { const bool b = is_ideogram(1); int relayvsr_x = 0; int newfam_k = 0; (void)(b + relayvsr_x + newfam_k); }\n",
+        )
+        write_case(
+            root,
+            "native/src/engine/bad_mem.cpp",
+            "void q() { size_t a, b; cudaMemGetInfo(&a, &b); }\n",
+        )
+        write_case(
+            root,
+            "native/src/models/h3/bad_fb.cpp",
+            "\n".join(
+                [
+                    "void f(int s) {",
+                    "  if (res.status == GraphReplay::fallback) run_body();",
+                    "  const char* e = getenv(\"FOO\");",
+                    "  std::memcpy(dst, opt_buf->data(), 16);",
+                    "  (void)e;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
+        rules = {(f.file, f.rule) for f in findings}
+        assert ("native/src/core/bad_core.cpp", "layer-include-leak") in rules, rules
+        assert ("native/src/plan/leak.cpp", "model-leak-identifier") in rules, rules
+        assert ("native/src/engine/bad_mem.cpp", "raw-mem-get-info") in rules, rules
+        assert not hasattr(perf_lint, "RAW_MEM_GET_INFO_LEGACY_ALLOWLIST")
+        assert not hasattr(perf_lint, "SILENT_SKIP_TEST_LEGACY_ALLOWLIST")
+        assert not hasattr(perf_lint, "RAW_SM_DISPATCH_LEGACY_ALLOWLIST")
+        assert ("native/src/models/h3/bad_fb.cpp", "silent-graph-fallback") in rules, rules
+        assert ("native/src/models/h3/bad_fb.cpp", "hot-getenv") in rules, rules
+        assert ("native/src/models/h3/bad_fb.cpp", "unguarded-optional-data") in rules, rules
+
+
+def test_ffmpeg_shortest_ban_in_engine_media() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_shortest_") as td:
+        root = Path(td)
+        bad_stream = write_case(
+            root,
+            "native/src/engine/media/stream.cpp",
+            "\n".join(
+                [
+                    'args.insert(args.end(), {"-i", src, "-shortest"});',
+                    '// "-shortest" in comment is ignored',
+                    'args.insert(args.end(), {"-t", dur, "-i", src});',
+                ]
+            )
+            + "\n",
+        )
+        bad_media = write_case(
+            root,
+            "native/src/engine/media.cpp",
+            'args.push_back("-shortest");\n',
+        )
+        ok_other = write_case(
+            root,
+            "native/apps/tela/other.cpp",
+            'const char* flag = "-shortest";\n',
+        )
+        h1 = [f for f in perf_lint.scan_file(bad_stream, root=root) if f.rule == "ffmpeg-shortest-truncation"]
+        h2 = [f for f in perf_lint.scan_file(bad_media, root=root) if f.rule == "ffmpeg-shortest-truncation"]
+        h3 = [f for f in perf_lint.scan_file(ok_other, root=root) if f.rule == "ffmpeg-shortest-truncation"]
+        assert [f.line for f in h1] == [1], f"expected line [1], got {h1}"
+        assert [f.line for f in h2] == [1], f"expected line [1], got {h2}"
+        assert not h3, f"expected 0 hits outside engine/media, got {h3}"
+
+
 def test_live_repo_clean_and_counts_all_families() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -665,8 +854,13 @@ def main() -> int:
     test_overloaded_sys_helpers_and_deterministic_pdl_allowlist()
     test_cli_root_flag()
     test_empty_tree_fails_closed()
+    test_dispatch_monotonicity_and_raw_sm()
+    test_static_gpu_buffer_and_ratchet()
+    test_silent_skip_test_loop_and_unguarded_tok_gather()
+    test_raw_mem_get_info_silent_fallback_and_widened_layers()
+    test_ffmpeg_shortest_ban_in_engine_media()
     test_live_repo_clean_and_counts_all_families()
-    print("PASS test_perf_lint (16/16)")
+    print("PASS test_perf_lint (21/21)")
     return 0
 
 

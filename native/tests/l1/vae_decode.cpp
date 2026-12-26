@@ -1,5 +1,5 @@
-#include "test_gpu_utils.h"
-#include "vae_seam_metric.h"
+#include "common/gpu_support.h"
+#include "common/vae_seam_metric.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "models/h3/video_vae.h"

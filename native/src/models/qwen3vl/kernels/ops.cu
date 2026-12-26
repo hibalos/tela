@@ -214,18 +214,6 @@ rms_norm_f32_to_bf16_generic_kernel(const float* __restrict__ x, const __nv_bflo
   }
 }
 
-__global__ void accumulate_col_sq_bf16_kernel(const __nv_bfloat16* __restrict__ x, int rows, int cols,
-                                              double* __restrict__ sum_sq) {
-  const int col = int(blockIdx.x) * k_block_threads + int(threadIdx.x);
-  if (col >= cols) return;
-  double acc = 0.0;
-  for (int r = 0; r < rows; ++r) {
-    const double v = double(__bfloat162float(x[std::size_t(r) * cols + col]));
-    acc += v * v;
-  }
-  sum_sq[col] += acc;
-}
-
 template <bool kHadamard16>
 __global__ void __launch_bounds__(k_block_threads)
 dequantize_coded_nvfp4_kernel(const std::uint8_t* __restrict__ codes, const std::uint32_t* __restrict__ packed_sfs,
@@ -613,12 +601,6 @@ void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows,
 }
 
 namespace detail {
-
-void accumulate_col_sq_bf16(const __nv_bfloat16* x, int rows, int cols, double* sum_sq, cudaStream_t stream) {
-  if (rows <= 0 || cols <= 0) return;
-  accumulate_col_sq_bf16_kernel<<<blocks_for(cols, k_block_threads), k_block_threads, 0, stream>>>(x, rows, cols, sum_sq);
-  CUDA_CHECK(cudaGetLastError());
-}
 
 void dequantize_nvfp4_coded_f32(const linear::Coded& x, linear::Path path, float* out, cudaStream_t stream) {
   if (x.rows <= 0) return;

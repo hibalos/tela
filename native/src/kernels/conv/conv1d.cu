@@ -5,7 +5,6 @@
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
-#include "kernels/common/reduce.cuh"
 
 #include <cmath>
 #include <cstddef>
@@ -16,7 +15,6 @@ namespace tela::kernels {
 namespace {
 
 constexpr int k_block = 256;
-constexpr int k_warps = k_block / 32;
 
 __device__ __forceinline__ float snake_inv_alpha(float a) {
   const float d = a + 1e-9f;
@@ -83,58 +81,6 @@ snake1d_scalar_kernel(Seq1d x, const float* __restrict__ alpha, Seq1d y) {
   const int c = int(i % std::size_t(x.cols));
   const int r = int(i / std::size_t(x.cols));
   seq1d_at(y, s, r)[c] = snake_op(seq1d_at(x, s, r)[c], alpha[c]);
-}
-
-__global__ void __launch_bounds__(k_block, 4)
-tanh_f32_vec4_kernel(const float* x, float* y, std::size_t vecs) {
-  const std::size_t i = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  if (i >= vecs) return;
-  const float4 v = reinterpret_cast<const float4*>(x)[i];
-  reinterpret_cast<float4*>(y)[i] = make_float4(tanhf(v.x), tanhf(v.y), tanhf(v.z), tanhf(v.w));
-}
-
-__global__ void __launch_bounds__(k_block)
-tanh_f32_kernel(const float* x, float* y, std::size_t count) {
-  const std::size_t i = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  if (i < count) y[i] = tanhf(x[i]);
-}
-
-__global__ void __launch_bounds__(k_block)
-group_norm_1d_kernel(const float* x, const float* __restrict__ weight, const float* __restrict__ bias, int rows,
-                     int cols, int groups, float eps, float* y) {
-  const int g = int(blockIdx.x);
-  if (g >= groups) return;
-  const int cpg = cols / groups;
-  const int c0 = g * cpg;
-  const std::size_t total = std::size_t(rows) * std::size_t(cpg);
-  __shared__ double smem[k_warps];
-
-  double sum = 0.0;
-  for (std::size_t idx = threadIdx.x; idx < total; idx += k_block) {
-    const int r = int(idx / std::size_t(cpg));
-    const int c = c0 + int(idx % std::size_t(cpg));
-    sum += double(x[std::size_t(r) * std::size_t(cols) + std::size_t(c)]);
-  }
-  const double mean = block_reduce_sum<k_block>(sum, smem) / double(total);
-
-  double var_sum = 0.0;
-  for (std::size_t idx = threadIdx.x; idx < total; idx += k_block) {
-    const int r = int(idx / std::size_t(cpg));
-    const int c = c0 + int(idx % std::size_t(cpg));
-    const double d = double(x[std::size_t(r) * std::size_t(cols) + std::size_t(c)]) - mean;
-    var_sum += d * d;
-  }
-  const float mean_f = float(mean);
-  const float inv_std = rsqrtf(float(block_reduce_sum<k_block>(var_sum, smem) / double(total)) + eps);
-
-  for (std::size_t idx = threadIdx.x; idx < total; idx += k_block) {
-    const int r = int(idx / std::size_t(cpg));
-    const int c = c0 + int(idx % std::size_t(cpg));
-    const std::size_t off = std::size_t(r) * std::size_t(cols) + std::size_t(c);
-    const float w = weight != nullptr ? weight[c] : 1.f;
-    const float b = bias != nullptr ? bias[c] : 0.f;
-    y[off] = fmaf((x[off] - mean_f) * inv_std, w, b);
-  }
 }
 
 __global__ void __launch_bounds__(k_block)
@@ -221,27 +167,6 @@ void snake1d(const Seq1d& x, const float* alpha, const Seq1d& y, cudaStream_t st
     const dim3 grid(blocks_for(std::size_t(x.rows) * std::size_t(x.cols), k_block), unsigned(x.streams));
     snake1d_scalar_kernel<<<grid, k_block, 0, stream>>>(x, alpha, y);
   }
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void tanh_f32(const float* x, float* y, std::size_t count, cudaStream_t stream) {
-  if (count == 0) return;
-  TELA_CHECK(x != nullptr && y != nullptr, "tanh_f32: null pointer");
-  if ((count & 3u) == 0u && is_aligned16(x) && is_aligned16(y)) {
-    const std::size_t vecs = count >> 2;
-    tanh_f32_vec4_kernel<<<blocks_for(vecs, k_block), k_block, 0, stream>>>(x, y, vecs);
-  } else {
-    tanh_f32_kernel<<<blocks_for(count, k_block), k_block, 0, stream>>>(x, y, count);
-  }
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void group_norm_1d_f32(const float* x, const float* weight, const float* bias, int rows, int cols, int groups,
-                       float eps, float* y, cudaStream_t stream) {
-  TELA_CHECK(x != nullptr && y != nullptr, "group_norm_1d_f32: null pointer");
-  TELA_CHECK(rows > 0 && cols > 0 && groups > 0 && (cols % groups) == 0 && eps >= 0.f,
-             "group_norm_1d_f32: invalid shape or eps");
-  group_norm_1d_kernel<<<unsigned(groups), k_block, 0, stream>>>(x, weight, bias, rows, cols, groups, eps, y);
   CUDA_CHECK(cudaGetLastError());
 }
 

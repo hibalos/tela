@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/safetensors.h"
 #include "models/h3/request.h"
 #include "tela/engine.h"

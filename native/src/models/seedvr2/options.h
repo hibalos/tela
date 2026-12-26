@@ -35,6 +35,7 @@ linear::Format resolve_weight_format(const ArchConfig& arch, const Options& opts
 
 std::span<const engine::OptionDef> option_defs() noexcept;
 std::optional<ArchConfig> probe_arch(const Safetensors& st);
+engine::ModelSpec probe_model_spec(const ArchConfig& arch) noexcept;
 std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st);
 Options parse(const engine::Options& base);
 std::filesystem::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot> roots);

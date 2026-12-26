@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/capacity.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
 #include "core/math.h"
@@ -8,6 +9,7 @@
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
+#include "gpu/memory_plan.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/linear.h"
 #include "lora/lora.h"
@@ -94,7 +96,10 @@ int read_int8_convrot_groupsize(const Safetensors& st, std::string_view prefix, 
 void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols);
 void convrot_inplace(float* x, int cols, int group_size);
 void convrot_256_inplace(float* x, int cols);
+const TensorView& check_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows);
 void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows, float* dst);
+std::span<const std::byte> read_int8_row_scale_bytes(const Safetensors& st, std::string_view prefix, int rows,
+                                                     std::vector<float>& expanded);
 
 struct F16Range {
   std::size_t offset = 0;
@@ -137,6 +142,76 @@ void build_block_ring_pieces(const Heap& heap, std::span<const BlockT> blocks, i
   }
 }
 
+template <class BlockT>
+void restore_block_heap(Heap& heap, Arena& ring_arena, std::span<const BlockT> blocks, int resident_blocks,
+                        int ring_slots, Pieces& ring_pieces, cudaStream_t stream, int restore_from = 0) {
+  if (blocks.empty()) return;
+  const int depth = static_cast<int>(blocks.size());
+  const bool all_res = (resident_blocks >= depth);
+  const std::size_t keep_bytes =
+      all_res ? heap.used() : blocks[static_cast<std::size_t>(resident_blocks)].heap_offset;
+  heap.set_resident(keep_bytes, stream, all_res ? HostPin::unpinned : HostPin::tail);
+  if (!all_res && resident_blocks == 0) heap.pin_host_tail(0);
+  for (int i = restore_from; i < resident_blocks; ++i) {
+    const BlockT& blk = blocks[static_cast<std::size_t>(i)];
+    if (!blk.f16_ranges.empty()) {
+      cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap.base()) + blk.heap_offset, stream);
+    }
+  }
+  if (!all_res) {
+    build_block_ring_pieces(heap, blocks, resident_blocks, ring_pieces);
+    ring_arena.resize(ring_pieces.slot_bytes * static_cast<std::size_t>(ring_slots));
+  } else {
+    ring_pieces = {};
+  }
+}
+
+template <class BlockT>
+bool rebudget_block_heap(int device, Heap& heap, Arena& ring_arena, std::size_t scratch_bytes,
+                         std::span<const BlockT> blocks, int& resident_blocks, int& ring_slots, bool& parked,
+                         Pieces& ring_pieces, std::size_t vram_budget_bytes, std::size_t est_work_bytes,
+                         cudaStream_t stream) {
+  if (blocks.empty()) return false;
+  const int depth = static_cast<int>(blocks.size());
+  std::vector<std::size_t> blk_sizes(blocks.size());
+  std::size_t max_blk = 0;
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    blk_sizes[i] = blocks[i].bytes;
+    max_blk = std::max(max_blk, blocks[i].bytes);
+  }
+  const std::size_t owned = heap.mapped_bytes() + ring_arena.capacity() + scratch_bytes;
+  const std::size_t avail = vram::usable_bytes(device, owned, vram_budget_bytes, est_work_bytes);
+  const vram::RingPlan rp = vram::pick_ring_plan(avail, blk_sizes, max_blk, 24.0, 4.0);
+  const int target_res = std::clamp(rp.resident_layers, 0, depth);
+  const int target_slots = (target_res < depth) ? std::max(1, rp.ring_slots) : 0;
+  const bool was_parked = parked || (resident_blocks > 0 && heap.is_parked());
+  if (target_res == resident_blocks && target_slots == ring_slots && !was_parked) return false;
+
+  const int restore_from = was_parked ? 0 : resident_blocks;
+  ring_arena.release();
+  parked = true;
+  restore_block_heap(heap, ring_arena, blocks, target_res, target_slots, ring_pieces, stream, restore_from);
+  resident_blocks = target_res;
+  ring_slots = target_slots;
+  parked = false;
+  return true;
+}
+
+template <class BlockT>
+bool finalize_block_ring(Heap& heap, Arena& ring_arena, std::span<const BlockT> blocks, int resident_blocks,
+                         int ring_slots, Pieces& ring_pieces) {
+  if (resident_blocks < static_cast<int>(blocks.size())) {
+    heap.pin_host_tail(blocks[static_cast<std::size_t>(resident_blocks)].heap_offset);
+    const bool pin_degraded = (!heap.host_is_pinned() && heap.borrowed_bytes() == 0);
+    build_block_ring_pieces(heap, blocks, resident_blocks, ring_pieces);
+    ring_arena.resize(ring_pieces.slot_bytes * static_cast<std::size_t>(ring_slots));
+    return pin_degraded;
+  }
+  ring_pieces = {};
+  ring_arena.release();
+  return false;
+}
+
 struct StagedSmall {
   std::vector<std::byte> buf;
   struct Patch {
@@ -159,6 +234,24 @@ struct StagedSmall {
     }
   }
 };
+
+template <class BlockT>
+void flush_resident_blocks(const char* uploader_tag, Heap& heap, std::span<BlockT> blocks, int resident_blocks,
+                           const StagedSmall& small, std::vector<DevCopy>& copies, cudaStream_t stream) {
+  small.append_copies(copies);
+  if (!copies.empty()) {
+    PinnedUploader uploader(uploader_tag);
+    PinnedUploader::DrainGuard drain(uploader);
+    uploader.upload_batch(copies, stream);
+  }
+  for (int i = 0; i < resident_blocks; ++i) {
+    BlockT& blk = blocks[static_cast<std::size_t>(i)];
+    if (!blk.f16_ranges.empty()) {
+      cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap.base()) + blk.heap_offset, stream);
+      blk.f16_ranges.clear();
+    }
+  }
+}
 
 class OnTheFlyInt8Stage {
  public:
@@ -194,6 +287,10 @@ void queue_matrix_resident(const Safetensors& st, const std::string& stem, int r
 void populate_matrix_unmapped(const std::shared_ptr<const Safetensors>& st_owner, const std::string& stem, int rows,
                               int cols, linear::Format fmt, Heap& heap, std::size_t blk_heap_off, std::size_t w_off,
                               std::size_t sc_off, std::vector<F16Range>& f16_ranges, std::string_view tag);
+
+std::optional<std::string> detect_safetensors_prefix(const Safetensors& st,
+                                                     std::span<const std::string_view> required_keys,
+                                                     std::span<const std::string_view> any_of_keys = {});
 
 const TensorView& require_tensor(const Safetensors& st, const std::string& name, std::string_view param = "upscaler");
 std::optional<linear::Format> parse_dit_quant(std::string_view value);

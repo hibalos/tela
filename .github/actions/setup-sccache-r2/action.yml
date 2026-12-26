@@ -1,0 +1,65 @@
+name: Setup sccache (Cloudflare R2)
+description: Install sccache v0.22.0 and configure Cloudflare R2 remote cache with local fallback for fork PRs.
+
+inputs:
+  prefix:
+    description: R2 key prefix isolating this build flavor (e.g. ci-cpu-linux-ubuntu24-gcc13)
+    required: true
+  fallback-size:
+    description: Local disk cache size used when R2 secrets are unavailable (fork PRs)
+    required: false
+    default: "2G"
+  bucket:
+    description: Cloudflare R2 bucket name
+    required: false
+    default: ""
+  endpoint:
+    description: Cloudflare R2 S3-compatible endpoint URL
+    required: false
+    default: ""
+  access-key-id:
+    description: Cloudflare R2 access key ID
+    required: false
+    default: ""
+  secret-access-key:
+    description: Cloudflare R2 secret access key
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@v0.0.11
+      with:
+        version: "v0.22.0"
+        disable_annotations: "true"
+
+    - name: Configure sccache backend
+      shell: bash
+      env:
+        R2_BUCKET: ${{ inputs.bucket }}
+        R2_ENDPOINT: ${{ inputs.endpoint }}
+        R2_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        R2_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+        CACHE_PREFIX: ${{ inputs.prefix }}
+        FALLBACK_SIZE: ${{ inputs.fallback-size }}
+      run: |
+        set -euo pipefail
+        sccache --version
+        echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+        echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+        if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+          echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+          echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+          echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+          echo "SCCACHE_S3_KEY_PREFIX=${CACHE_PREFIX}" >> "$GITHUB_ENV"
+          echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+          echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+          echo "sccache remote: Cloudflare R2 (${R2_BUCKET}/${CACHE_PREFIX})"
+        else
+          echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=${FALLBACK_SIZE}" >> "$GITHUB_ENV"
+          echo "sccache remote: disabled (fork PR or missing secrets), using local ${FALLBACK_SIZE} cache"
+        fi

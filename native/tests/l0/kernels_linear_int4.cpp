@@ -1,10 +1,11 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -82,40 +83,6 @@ void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
     require(p.t_rel < 2.0e-3, "quantize_norm lora_t mismatch");
   }
 
-  for (int grp : grps) {
-    const int n = 32, k = 256;
-    const auto res = test_gpu::rand_f32_g4(rng, sz(n, k));
-    const DeviceBuf<float> res_dev(res);
-    DeviceBuf<std::uint8_t> qw_dev(sz(n, k / 2));
-    DeviceBuf<__half> ws_dev(sz(n, k / grp));
-    linear::int4::quantize_residual_weight(res_dev.ptr, n, k, 0.90f, qw_dev.ptr, ws_dev.ptr, 0, grp);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    const auto qw_h = qw_dev.download();
-
-    int mismatches = 0;
-    std::vector<double> blk(sz(grp));
-    for (int r = 0; r < n; ++r) {
-      for (int g = 0; g < k / grp; ++g) {
-        for (int j = 0; j < grp; ++j) blk[sz(j)] = static_cast<double>(res[sz(r, k) + sz(g * grp + j)]);
-        test_gpu::hadamard_f64(blk.data(), grp);
-        double pm = 0.0, nm = 0.0;
-        for (int j = 0; j < grp; ++j) {
-          pm = std::max(pm, blk[sz(j)]);
-          nm = std::max(nm, -blk[sz(j)]);
-        }
-        const double s = test_gpu::scalar_f64(__float2half_rn(static_cast<float>(std::clamp(std::max(pm / 7.0, nm / 8.0) * 0.90, 1e-7, 65504.0))));
-        for (int j = 0; j < grp; ++j) {
-          const int col = g * grp + j;
-          const int q_ref = static_cast<int>(std::clamp(std::lrint(blk[sz(j)] / s), -8L, 7L));
-          const int q_got = test_gpu::unpack_s4(qw_h[sz(r, k / 2) + sz(col >> 1)], col & 1);
-          if (std::abs(q_ref - q_got) > 1) ++mismatches;
-        }
-      }
-    }
-    std::printf("  [quantize_residual_weight g=%-3d] mismatches=%d\n", grp, mismatches);
-    require(mismatches == 0, "quantize_residual_weight mismatch");
-  }
-
   {
     const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 145, 256, 256, 128, 64, 64, 128, break_swiglu_quant);
     std::printf("  [multiply_swiglu_quantize g=128] q_diffs=%zu s_diffs=%zu lora_t_rel=%.3e fc2_y_rel=%.3e\n",
@@ -174,7 +141,8 @@ void test_gelu_tanh_quantize(Rng& rng) {
 
 void test_real_checkpoint(const std::filesystem::path& ckpt_path, bool break_lora, bool break_nibble) {
   if (!std::filesystem::exists(ckpt_path)) {
-    std::printf("  [real checkpoint] %s not found, skipping real-weight oracle\n", ckpt_path.c_str());
+    std::printf("  [real checkpoint] %s not found, skipping real-weight oracle\n",
+                parse::utf8_from_path(ckpt_path).c_str());
     return;
   }
   Safetensors st(ckpt_path);

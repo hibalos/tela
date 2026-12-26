@@ -227,15 +227,17 @@ OrderedJson item_metadata_json(const Item& item) {
 }
 
 Json read_meta_json(const Safetensors& st, const fs::path& path) {
+  const std::string path_u8 = parse::utf8_from_path(path);
   const auto& hdr = st.metadata();
   for (std::string_view key : {k_meta_key, k_audio_meta_key}) {
     if (const auto it = hdr.find(std::string(key)); it != hdr.end()) {
       const Json parsed = Json::parse(it->second, nullptr, false);
-      if (!parsed.is_object()) fail(path.string() + ": malformed JSON in metadata key '" + std::string(key) + "'");
+      if (!parsed.is_object()) fail(path_u8 + ": malformed JSON in metadata key '" + std::string(key) + "'");
       return parsed;
     }
   }
-  const fs::path sidecar = path.parent_path() / (path.stem().string() + ".json");
+  fs::path sidecar = path;
+  sidecar.replace_extension(".json");
   std::error_code ec;
   if (fs::is_regular_file(sidecar, ec)) {
     std::ifstream in(sidecar);
@@ -244,7 +246,7 @@ Json read_meta_json(const Safetensors& st, const fs::path& path) {
       if (parsed.is_object()) return parsed;
     }
   }
-  fail(path.string() + ": missing RefMod metadata (header '" + std::string(k_meta_key) + "' or sidecar .json)");
+  fail(path_u8 + ": missing RefMod metadata (header '" + std::string(k_meta_key) + "' or sidecar .json)");
 }
 
 void write_tensor_data(SafetensorsStreamWriter& writer, std::span<const float> src, Dtype dtype) {
@@ -619,18 +621,19 @@ fs::path resolve_save_path(std::string_view out_spec, const fs::path& explicit_m
 std::vector<Item> load(const fs::path& path, ComponentFilter filter) {
   const Safetensors st(path);
   const Json meta = read_meta_json(st, path);
-  const std::string fallback_name = path.stem().string();
+  const std::string path_u8 = parse::utf8_from_path(path);
+  const std::string fallback_name = parse::utf8_from_path(path.stem());
   if (str_or(meta, "kind") == "bundle") {
     if (int_or(meta, "_format_version", 0) != 5)
-      fail(path.string() + ": unsupported RefMod bundle _format_version (expected 5)");
+      fail(path_u8 + ": unsupported RefMod bundle _format_version (expected 5)");
     const auto it = meta.find("members");
     if (it == meta.end() || !it->is_array() || it->empty() || it->size() > k_max_bundle_members)
-      fail(path.string() + ": RefMod bundle must contain 1..256 members");
+      fail(path_u8 + ": RefMod bundle must contain 1..256 members");
     std::vector<Item> items;
     items.reserve(it->size());
     for (std::size_t i = 0; i < it->size(); ++i) {
       const Json& member = (*it)[i];
-      if (!member.is_object()) fail(path.string() + ": malformed bundle member " + std::to_string(i));
+      if (!member.is_object()) fail(path_u8 + ": malformed bundle member " + std::to_string(i));
       const std::string tname = "ref_" + std::to_string(i);
       const Kind kind = infer_kind(member, st.at(tname));
       if (!passes_filter(kind, filter)) continue;
@@ -662,7 +665,7 @@ void save(const fs::path& path, std::span<const Item> items, std::string_view bu
             : std::vector<std::int64_t>{1, model::latent_channels, item.t, item.h, item.w};
     specs.push_back({"latent", dtype_str, std::move(shape), item.latent.size() * elem_bytes});
     meta = item_metadata_json(item);
-    if (meta["name"].get<std::string>().empty()) meta["name"] = path.stem().string();
+    if (meta["name"].get<std::string>().empty()) meta["name"] = parse::utf8_from_path(path.stem());
   } else {
     OrderedJson members = OrderedJson::array();
     for (std::size_t i = 0; i < items.size(); ++i) {
@@ -679,7 +682,7 @@ void save(const fs::path& path, std::span<const Item> items, std::string_view bu
     meta = OrderedJson::object();
     meta["_format_version"] = 5;
     meta["kind"] = "bundle";
-    meta["name"] = bundle_name.empty() ? path.stem().string() : std::string(bundle_name);
+    meta["name"] = bundle_name.empty() ? parse::utf8_from_path(path.stem()) : std::string(bundle_name);
     meta["members"] = std::move(members);
   }
 

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "models/common/tokenizer.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/tokens.h"
+#include "text/tokenizer.h"
 
 #include <cuda_runtime.h>
 
@@ -22,15 +22,15 @@ inline constexpr std::string_view k_seconds_tag = "<{:.1f} seconds>";
 
 std::span<const std::pair<std::string_view, std::int32_t>> added_tokens();
 
-text_encoder::Tokens format_sheets(const text_encoder::Tokenizer& tok, std::span<const text_encoder::Picture> sheets,
+text_encoder::Tokens format_sheets(const text::Tokenizer& tok, std::span<const text_encoder::Picture> sheets,
                                    const text_encoder::Config& cfg,
                                    std::string_view picture_label = k_video_picture_label);
 
-text_encoder::Tokens format_sheets(const text_encoder::Tokenizer& tok, const text_encoder::Picture& sheet,
+text_encoder::Tokens format_sheets(const text::Tokenizer& tok, const text_encoder::Picture& sheet,
                                    const text_encoder::Config& cfg,
                                    std::string_view picture_label = k_video_picture_label);
 
-text_encoder::Tokens format_clip(const text_encoder::Tokenizer& tok, const text_encoder::Clip& clip,
+text_encoder::Tokens format_clip(const text::Tokenizer& tok, const text_encoder::Clip& clip,
                                  const text_encoder::Config& cfg, int prefix_rows, float prefix_position);
 
 text_encoder::Batch encode(text_encoder::Encoder& encoder, std::span<const text_encoder::Picture> sheets,

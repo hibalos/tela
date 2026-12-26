@@ -7,10 +7,9 @@
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "kernels/conv/conv3d_bf16.h"
-#include "kernels/linear/blas.h"
-#include "kernels/norm/norm.h"
 #include "models/common/tile.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
 #include "models/ideogram4/kernels/ops.h"
 #include "nn/ctx.h"
 
@@ -26,7 +25,6 @@ namespace {
 
 namespace ideogram_ops = tela::models::ideogram4::kernels;
 
-constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr std::size_t k_weights_estimate_bytes = std::size_t(256) << 20;
 constexpr std::size_t k_scratch_overhead_bytes = std::size_t(256) << 20;
 constexpr int k_tile_px = 1024;
@@ -291,34 +289,6 @@ struct Packer {
   }
 };
 
-void run_conv1x1(nn::Ctx& c, const ConvW& w, const __nv_bfloat16* x, int rows, __nv_bfloat16* out,
-                 const __nv_bfloat16* residual = nullptr) {
-  auto sc = c.scope();
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
-  if (c.is_measuring()) return;
-  if (residual != nullptr && residual != out) {
-    CUDA_CHECK(cudaMemcpyAsync(out, residual, std::size_t(rows) * w.c_out * sizeof(__nv_bfloat16),
-                               cudaMemcpyDeviceToDevice, c.stream));
-  }
-  linear::DenseGemm g{};
-  g.w = w.w;
-  g.x = x;
-  g.y = out;
-  g.bias = w.b_bf16;
-  g.m = rows;
-  g.n = w.c_out;
-  g.k = w.c_in;
-  g.ab_type = CUDA_R_16BF;
-  g.cd_type = CUDA_R_16BF;
-  g.compute = CUBLAS_COMPUTE_32F;
-  g.beta = (residual != nullptr) ? 1.0f : 0.0f;
-  g.trans_w = true;
-  g.trans_x = false;
-  g.workspace = ws.data;
-  g.workspace_bytes = ws.bytes;
-  linear::dense_gemm(g, c.stream);
-}
-
 void run_conv3x3(nn::Ctx& c, const ConvW& w, const __nv_bfloat16* x, int h_in, int w_in, int stride, int pad,
                  bool nearest_up_2x, __nv_bfloat16* out, const __nv_bfloat16* residual = nullptr) {
   const int h_out = nearest_up_2x ? (h_in * 2) : ((stride == 2) ? (h_in / 2) : h_in);
@@ -327,25 +297,10 @@ void run_conv3x3(nn::Ctx& c, const ConvW& w, const __nv_bfloat16* x, int h_in, i
     auto sc = c.scope();
     const int rows = h_out * w_out;
     auto col = c.alloc<__nv_bfloat16>(rows, 9 * w.c_in);
-    auto ws = c.alloc_ws(k_blas_ws_bytes);
-    if (c.is_measuring()) return;
-    conv::im2col_2d(x, col.data, h_in, w_in, w.c_in, stride, pad, pad, h_out, w_out, c.stream);
-    linear::DenseGemm g{};
-    g.w = w.w;
-    g.x = col.data;
-    g.y = out;
-    g.bias = w.b_bf16;
-    g.m = rows;
-    g.n = w.c_out;
-    g.k = 9 * w.c_in;
-    g.ab_type = CUDA_R_16BF;
-    g.cd_type = CUDA_R_16BF;
-    g.compute = CUBLAS_COMPUTE_32F;
-    g.trans_w = true;
-    g.trans_x = false;
-    g.workspace = ws.data;
-    g.workspace_bytes = ws.bytes;
-    linear::dense_gemm(g, c.stream);
+    if (!c.is_measuring()) {
+      conv::im2col_2d(x, col.data, h_in, w_in, w.c_in, stride, pad, pad, h_out, w_out, c.stream);
+    }
+    vae::run_linear_1x1(c, w.w, w.b_bf16, col.data, rows, w.c_out, 9 * w.c_in, out);
     return;
   }
   if (c.is_measuring()) return;
@@ -372,61 +327,30 @@ void run_conv3x3(nn::Ctx& c, const ConvW& w, const __nv_bfloat16* x, int h_in, i
   conv::conv3d_bf16(cp, c.stream);
 }
 
-void run_group_norm(nn::Ctx& c, const Config& cfg, const NormW& w, const __nv_bfloat16* x, __nv_bfloat16* out, int h,
-                    int w_dim, bool silu) {
-  auto sc = c.scope();
-  const int hw = h * w_dim;
-  auto ws = c.alloc_ws(norm::group_norm_workspace_bytes(1, hw, cfg.norm_groups));
-  if (c.is_measuring()) return;
-  norm::group_norm_bf16(x, w.weight, w.bias, out, ws.data, 1, hw, w.channels, cfg.norm_groups, cfg.eps, silu, c.stream);
-}
-
 void run_resnet(nn::Ctx& c, const Config& cfg, const ResnetW& r, __nv_bfloat16* x, __nv_bfloat16* out, int h,
                 int w_dim) {
   auto sc = c.scope();
   const int hw = h * w_dim;
   auto h2 = c.alloc<__nv_bfloat16>(hw, r.norm2.channels);
   if (r.has_shortcut) {
-    run_conv1x1(c, r.shortcut, x, hw, out);
-    run_group_norm(c, cfg, r.norm1, x, x, h, w_dim, true);
+    vae::run_linear_1x1(c, r.shortcut.w, r.shortcut.b_bf16, x, hw, r.shortcut.c_out, r.shortcut.c_in, out);
+    vae::run_group_norm(c, r.norm1.weight, r.norm1.bias, x, x, 1, hw, r.norm1.channels, cfg.norm_groups, cfg.eps, true);
     run_conv3x3(c, r.conv1, x, h, w_dim, 1, 1, false, h2.data);
-    run_group_norm(c, cfg, r.norm2, h2.data, h2.data, h, w_dim, true);
+    vae::run_group_norm(c, r.norm2.weight, r.norm2.bias, h2.data, h2.data, 1, hw, r.norm2.channels, cfg.norm_groups,
+                        cfg.eps, true);
     run_conv3x3(c, r.conv2, h2.data, h, w_dim, 1, 1, false, out, out);
   } else {
     {
       auto sc1 = c.scope();
       auto h1 = c.alloc<__nv_bfloat16>(hw, r.norm1.channels);
-      run_group_norm(c, cfg, r.norm1, x, h1.data, h, w_dim, true);
+      vae::run_group_norm(c, r.norm1.weight, r.norm1.bias, x, h1.data, 1, hw, r.norm1.channels, cfg.norm_groups,
+                          cfg.eps, true);
       run_conv3x3(c, r.conv1, h1.data, h, w_dim, 1, 1, false, h2.data);
     }
-    run_group_norm(c, cfg, r.norm2, h2.data, h2.data, h, w_dim, true);
+    vae::run_group_norm(c, r.norm2.weight, r.norm2.bias, h2.data, h2.data, 1, hw, r.norm2.channels, cfg.norm_groups,
+                        cfg.eps, true);
     run_conv3x3(c, r.conv2, h2.data, h, w_dim, 1, 1, false, out, x);
   }
-}
-
-void run_mid_attn(nn::Ctx& c, const Config& cfg, const MidAttnW& attn, __nv_bfloat16* x, int h, int w_dim) {
-  auto sc = c.scope();
-  const int hw = h * w_dim;
-  const int ch = attn.norm.channels;
-  auto normed = c.alloc<__nv_bfloat16>(hw, ch);
-  run_group_norm(c, cfg, attn.norm, x, normed.data, h, w_dim, false);
-
-  auto q_buf = c.alloc<__nv_bfloat16>(hw, ch);
-  auto k_buf = c.alloc<__nv_bfloat16>(hw, ch);
-  auto v_buf = c.alloc<__nv_bfloat16>(hw, ch);
-  auto ctx_buf = c.alloc<__nv_bfloat16>(hw, ch);
-  if (c.is_measuring()) {
-    run_conv1x1(c, attn.q, nullptr, hw, nullptr);
-    vae::run_mid_attn_core(c, nullptr, nullptr, nullptr, nullptr, hw, ch);
-    run_conv1x1(c, attn.proj_out, nullptr, hw, nullptr, nullptr);
-    return;
-  }
-
-  run_conv1x1(c, attn.q, normed.data, hw, q_buf.data);
-  run_conv1x1(c, attn.k, normed.data, hw, k_buf.data);
-  run_conv1x1(c, attn.v, normed.data, hw, v_buf.data);
-  vae::run_mid_attn_core(c, q_buf.data, k_buf.data, v_buf.data, ctx_buf.data, hw, ch);
-  run_conv1x1(c, attn.proj_out, ctx_buf.data, hw, x, x);
 }
 
 }
@@ -569,13 +493,20 @@ std::vector<float> AutoEncoder::encode_tile(const std::uint8_t* rgb_u8, int heig
 
     run_resnet(c, cfg_, enc_.mid.block1, cur, nxt, ch, cw);
     std::swap(cur, nxt);
-    run_mid_attn(c, cfg_, enc_.mid.attn, cur, ch, cw);
+    vae::run_mid_attn(c,
+                      {enc_.mid.attn.norm.weight, enc_.mid.attn.norm.bias, enc_.mid.attn.q.w, enc_.mid.attn.q.b_bf16,
+                       enc_.mid.attn.k.w, enc_.mid.attn.k.b_bf16, enc_.mid.attn.v.w, enc_.mid.attn.v.b_bf16,
+                       enc_.mid.attn.proj_out.w, enc_.mid.attn.proj_out.b_bf16, enc_.mid.attn.norm.channels,
+                       cfg_.norm_groups, cfg_.eps},
+                      cur, 1, ch * cw);
     run_resnet(c, cfg_, enc_.mid.block2, cur, nxt, ch, cw);
     std::swap(cur, nxt);
 
-    run_group_norm(c, cfg_, enc_.norm_out, cur, cur, ch, cw, true);
+    vae::run_group_norm(c, enc_.norm_out.weight, enc_.norm_out.bias, cur, cur, 1, ch * cw, enc_.norm_out.channels,
+                        cfg_.norm_groups, cfg_.eps, true);
     run_conv3x3(c, enc_.conv_out, cur, ch, cw, 1, 1, false, nxt);
-    run_conv1x1(c, enc_.quant_conv, nxt, ch * cw, cur);
+    vae::run_linear_1x1(c, enc_.quant_conv.w, enc_.quant_conv.b_bf16, nxt, ch * cw, enc_.quant_conv.c_out,
+                        enc_.quant_conv.c_in, cur);
     if (!c.is_measuring()) {
       ideogram_ops::nhwc_bf16_to_nchw_f32_slice(cur, z_out_dev, ch, cw, 2 * cfg_.z_channels, cfg_.z_channels,
                                                 c.stream);
@@ -632,14 +563,20 @@ std::vector<std::uint8_t> AutoEncoder::decode_tile(const float* z_chw, bool is_d
         }
         ideogram_ops::nchw_f32_to_nhwc_bf16(z_src, z_nhwc.data, cfg_.z_channels, latent_h, latent_w, c.stream);
       }
-      run_conv1x1(c, dec_.post_quant_conv, z_nhwc.data, latent_h * latent_w, z_pq.data);
+      vae::run_linear_1x1(c, dec_.post_quant_conv.w, dec_.post_quant_conv.b_bf16, z_nhwc.data, latent_h * latent_w,
+                          dec_.post_quant_conv.c_out, dec_.post_quant_conv.c_in, z_pq.data);
       run_conv3x3(c, dec_.conv_in, z_pq.data, latent_h, latent_w, 1, 1, false, cur);
     }
 
     int ch = latent_h, cw = latent_w;
     run_resnet(c, cfg_, dec_.mid.block1, cur, nxt, ch, cw);
     std::swap(cur, nxt);
-    run_mid_attn(c, cfg_, dec_.mid.attn, cur, ch, cw);
+    vae::run_mid_attn(c,
+                      {dec_.mid.attn.norm.weight, dec_.mid.attn.norm.bias, dec_.mid.attn.q.w, dec_.mid.attn.q.b_bf16,
+                       dec_.mid.attn.k.w, dec_.mid.attn.k.b_bf16, dec_.mid.attn.v.w, dec_.mid.attn.v.b_bf16,
+                       dec_.mid.attn.proj_out.w, dec_.mid.attn.proj_out.b_bf16, dec_.mid.attn.norm.channels,
+                       cfg_.norm_groups, cfg_.eps},
+                      cur, 1, ch * cw);
     run_resnet(c, cfg_, dec_.mid.block2, cur, nxt, ch, cw);
     std::swap(cur, nxt);
 
@@ -657,7 +594,8 @@ std::vector<std::uint8_t> AutoEncoder::decode_tile(const float* z_chw, bool is_d
       }
     }
 
-    run_group_norm(c, cfg_, dec_.norm_out, cur, cur, ch, cw, true);
+    vae::run_group_norm(c, dec_.norm_out.weight, dec_.norm_out.bias, cur, cur, 1, ch * cw, dec_.norm_out.channels,
+                        cfg_.norm_groups, cfg_.eps, true);
     run_conv3x3(c, dec_.conv_out, cur, ch, cw, 1, 1, false, nxt);
     if (!c.is_measuring()) {
       ideogram_ops::nhwc_bf16_to_rgb_u8(nxt, rgb_out_dev, height, width, c.stream);
@@ -707,7 +645,7 @@ std::vector<float> AutoEncoder::encode(const std::uint8_t* rgb_u8, int height, i
   throw_if_cancelled(cancel_flag_);
 
   const std::size_t usable =
-      vram::usable_bytes_or_fallback(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
+      vram::usable_bytes(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
   const std::size_t est_bytes = encode_scratch_estimate(height, width, cfg_.ch);
   const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return encode_tile(rgb_u8, height, width, stream);
@@ -720,8 +658,14 @@ std::vector<float> AutoEncoder::encode(const std::uint8_t* rgb_u8, int height, i
   std::vector<float> wacc(std::size_t(lh) * lw, 0.0f);
   std::vector<std::uint8_t> crop;
 
-  for (const vae::Tile1D& ty : y_tiles) {
-    for (const vae::Tile1D& tx : x_tiles) {
+  for (std::size_t iy = 0; iy < y_tiles.size(); ++iy) {
+    const vae::Tile1D& ty = y_tiles[iy];
+    const int y_ov_lo = iy > 0 ? (y_tiles[iy - 1].start + y_tiles[iy - 1].len - ty.start) / 8 : 0;
+    const int y_ov_hi = iy + 1 < y_tiles.size() ? (ty.start + ty.len - y_tiles[iy + 1].start) / 8 : 0;
+    for (std::size_t ix = 0; ix < x_tiles.size(); ++ix) {
+      const vae::Tile1D& tx = x_tiles[ix];
+      const int x_ov_lo = ix > 0 ? (x_tiles[ix - 1].start + x_tiles[ix - 1].len - tx.start) / 8 : 0;
+      const int x_ov_hi = ix + 1 < x_tiles.size() ? (tx.start + tx.len - x_tiles[ix + 1].start) / 8 : 0;
       throw_if_cancelled(cancel_flag_);
       crop.resize(std::size_t(ty.len) * tx.len * 3);
       for (int y = 0; y < ty.len; ++y) {
@@ -730,8 +674,8 @@ std::vector<float> AutoEncoder::encode(const std::uint8_t* rgb_u8, int height, i
       }
       const std::vector<float> tlat = encode_tile(crop.data(), ty.len, tx.len, stream);
       const int tlh = ty.len / 8, tlw = tx.len / 8, ly0 = ty.start / 8, lx0 = tx.start / 8;
-      const auto wy = vae::ramp_weights(tlh, ty.start > 0, ty.start + ty.len < height, k_tile_overlap_px / 8);
-      const auto wx = vae::ramp_weights(tlw, tx.start > 0, tx.start + tx.len < width, k_tile_overlap_px / 8);
+      const auto wy = vae::ramp_weights(tlh, y_ov_lo, y_ov_hi);
+      const auto wx = vae::ramp_weights(tlw, x_ov_lo, x_ov_hi);
       for (int y = 0; y < tlh; ++y) {
         for (int x = 0; x < tlw; ++x) {
           const float w = wy[static_cast<std::size_t>(y)] * wx[static_cast<std::size_t>(x)];
@@ -762,7 +706,7 @@ std::vector<std::uint8_t> AutoEncoder::decode(const float* z_chw, int latent_h, 
 
   const int height = latent_h * 8, width = latent_w * 8;
   const std::size_t usable =
-      vram::usable_bytes_or_fallback(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
+      vram::usable_bytes(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
   const std::size_t est_bytes = decode_scratch_estimate(height, width, cfg_.ch);
   const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return decode_tile(z_chw, false, latent_h, latent_w, stream);
@@ -776,8 +720,14 @@ std::vector<std::uint8_t> AutoEncoder::decode(const float* z_chw, int latent_h, 
   std::vector<float> wacc(std::size_t(height) * width, 0.0f);
   std::vector<float> z_crop;
 
-  for (const vae::Tile1D& ty : y_tiles) {
-    for (const vae::Tile1D& tx : x_tiles) {
+  for (std::size_t iy = 0; iy < y_tiles.size(); ++iy) {
+    const vae::Tile1D& ty = y_tiles[iy];
+    const int y_ov_lo = iy > 0 ? (y_tiles[iy - 1].start + y_tiles[iy - 1].len - ty.start) * 8 : 0;
+    const int y_ov_hi = iy + 1 < y_tiles.size() ? (ty.start + ty.len - y_tiles[iy + 1].start) * 8 : 0;
+    for (std::size_t ix = 0; ix < x_tiles.size(); ++ix) {
+      const vae::Tile1D& tx = x_tiles[ix];
+      const int x_ov_lo = ix > 0 ? (x_tiles[ix - 1].start + x_tiles[ix - 1].len - tx.start) * 8 : 0;
+      const int x_ov_hi = ix + 1 < x_tiles.size() ? (tx.start + tx.len - x_tiles[ix + 1].start) * 8 : 0;
       throw_if_cancelled(cancel_flag_);
       z_crop.resize(std::size_t(cfg_.z_channels) * ty.len * tx.len);
       for (int c = 0; c < cfg_.z_channels; ++c) {
@@ -789,8 +739,8 @@ std::vector<std::uint8_t> AutoEncoder::decode(const float* z_chw, int latent_h, 
       }
       const std::vector<std::uint8_t> trgb = decode_tile(z_crop.data(), false, ty.len, tx.len, stream);
       const int th = ty.len * 8, tw = tx.len * 8, y0 = ty.start * 8, x0 = tx.start * 8;
-      const auto wy = vae::ramp_weights(th, ty.start > 0, ty.start + ty.len < latent_h, k_tile_overlap_px);
-      const auto wx = vae::ramp_weights(tw, tx.start > 0, tx.start + tx.len < latent_w, k_tile_overlap_px);
+      const auto wy = vae::ramp_weights(th, y_ov_lo, y_ov_hi);
+      const auto wx = vae::ramp_weights(tw, x_ov_lo, x_ov_hi);
       for (int y = 0; y < th; ++y) {
         for (int x = 0; x < tw; ++x) {
           const float w = wy[static_cast<std::size_t>(y)] * wx[static_cast<std::size_t>(x)];
@@ -822,7 +772,7 @@ std::vector<std::uint8_t> AutoEncoder::decode_device(const float* z_chw_dev, int
 
   const int height = latent_h * 8, width = latent_w * 8;
   const std::size_t usable =
-      vram::usable_bytes_or_fallback(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
+      vram::usable_bytes(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
   const std::size_t est_bytes = decode_scratch_estimate(height, width, cfg_.ch);
   const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return decode_tile(z_chw_dev, true, latent_h, latent_w, stream);

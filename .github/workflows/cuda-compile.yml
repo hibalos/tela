@@ -1,0 +1,330 @@
+name: CUDA Compile & Spill Check
+
+on:
+  pull_request:
+    paths:
+      - "native/src/**/*.cu"
+      - "native/src/**/*.cuh"
+      - "native/src/**/*.cpp"
+      - "native/src/**/*.h"
+      - "native/src/**/*.hpp"
+      - "native/include/**"
+      - "native/apps/**"
+      - "native/tests/**"
+      - "native/CMakeLists.txt"
+      - "native/CMakePresets.json"
+      - "scripts/check_spills.py"
+      - "scripts/check_dead_kernels.py"
+      - "scripts/spills_baseline*.json"
+      - "scripts/dead_kernels_allowlist.json"
+      - ".github/actions/**"
+      - ".github/workflows/cuda-compile.yml"
+  push:
+    branches: [main]
+    paths:
+      - "native/src/**/*.cu"
+      - "native/src/**/*.cuh"
+      - "native/src/**/*.cpp"
+      - "native/src/**/*.h"
+      - "native/src/**/*.hpp"
+      - "native/include/**"
+      - "native/apps/**"
+      - "native/tests/**"
+      - "native/CMakeLists.txt"
+      - "native/CMakePresets.json"
+      - "scripts/check_spills.py"
+      - "scripts/check_dead_kernels.py"
+      - "scripts/spills_baseline*.json"
+      - "scripts/dead_kernels_allowlist.json"
+      - ".github/actions/**"
+      - ".github/workflows/cuda-compile.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: cuda-compile-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux-cuda:
+    name: Linux CUDA ${{ matrix.cuda_ver }} (${{ matrix.label }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_pkg: "13-4"
+            label: "sm_86 binaries + strict spills"
+            cache_tag: "sm86"
+            archs: "86"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
+            spill_baseline: "scripts/spills_baseline_cu134.json"
+            check_sm120a: "false"
+            check_dead_kernels: "false"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_pkg: "13-4"
+            label: "sm_89 binaries + all cpu/l0/l1 tests + strict spills"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            spill_baseline: "scripts/spills_baseline_cu134.json"
+            check_sm120a: "false"
+            check_dead_kernels: "false"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_pkg: "13-4"
+            label: "sm_120/120a binaries + strict spills + dead kernels"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
+            spill_baseline: "scripts/spills_baseline_cu134.json"
+            check_sm120a: "true"
+            check_dead_kernels: "true"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_86 binaries + strict spills"
+            cache_tag: "sm86"
+            archs: "86"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
+            spill_baseline: "scripts/spills_baseline.json"
+            check_sm120a: "false"
+            check_dead_kernels: "false"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_89 binaries + all cpu/l0/l1 tests + strict spills"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            spill_baseline: "scripts/spills_baseline.json"
+            check_sm120a: "false"
+            check_dead_kernels: "false"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_120/120a binaries + strict spills + dead kernels"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
+            spill_baseline: "scripts/spills_baseline.json"
+            check_sm120a: "true"
+            check_dead_kernels: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (g++-13, Ninja, CUDA ${{ matrix.cuda_ver }})
+        uses: ./.github/actions/install-apt
+        with:
+          add-toolchain-ppa: "true"
+          cuda-ubuntu-repo: ubuntu2204
+          packages: ninja-build g++-13 gcc-13 cuda-nvcc-${{ matrix.cuda_pkg }} cuda-cuobjdump-${{ matrix.cuda_pkg }} cuda-nvdisasm-${{ matrix.cuda_pkg }} cuda-cudart-dev-${{ matrix.cuda_pkg }} libcublas-dev-${{ matrix.cuda_pkg }} cuda-nvml-dev-${{ matrix.cuda_pkg }}
+
+      - name: Configure Linux CUDA ${{ matrix.cuda_ver }} toolchain env
+        shell: bash
+        run: |
+          set -euo pipefail
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/cuobjdump" --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvdisasm" --version
+          echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
+
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
+        with:
+          prefix: tela-cuda-linux-${{ matrix.cuda_tag }}
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+      - name: Configure CMake (${{ matrix.archs }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --zero-stats || true
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DTELA_WARNINGS_AS_ERRORS=ON \
+            -DTELA_TESTS=${{ matrix.build_tests }}
+          if [[ "${{ matrix.check_sm120a }}" == "true" ]]; then
+            grep -q 'TELA_HAVE_SM120_ARCH' build/compile_commands.json
+            grep -q '_120a\.cu' build/compile_commands.json
+          fi
+
+      - name: Build targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --target ${{ matrix.build_targets }} --parallel
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Static SASS register spill check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/premerge_gate.py --step spills --build build --baseline "${{ matrix.spill_baseline }}"
+
+      - name: Dead kernel production-reachability check
+        if: matrix.check_dead_kernels == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_dead_kernels.py --build build
+
+  windows-cuda:
+    name: Windows MSVC 2022 + CUDA ${{ matrix.cuda_ver }} (${{ matrix.label }})
+    runs-on: windows-2022
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_env_ver: "12_8"
+            installer_url: "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
+            installer_args: "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8"
+            label: "sm_89 binaries + all cpu/l0/l1 tests"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            check_sm120a: "false"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_env_ver: "12_8"
+            installer_url: "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
+            installer_args: "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8"
+            label: "sm_120/120a probe + binaries"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli"
+            check_sm120a: "true"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_env_ver: "13_4"
+            installer_url: "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe"
+            installer_args: "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4"
+            label: "sm_89 binaries + all cpu/l0/l1 tests"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            check_sm120a: "false"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_env_ver: "13_4"
+            installer_url: "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe"
+            installer_args: "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4"
+            label: "sm_120/120a probe + binaries"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli"
+            check_sm120a: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Windows fast build environment
+        uses: ./.github/actions/setup-windows-fast
+        with:
+          include-cuda: "true"
+
+      - name: Install Windows CUDA ${{ matrix.cuda_ver }} Toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = "$env:RUNNER_TEMP\cuda_${{ matrix.cuda_tag }}_windows_network.exe"
+          curl.exe -fsSL "${{ matrix.installer_url }}" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "${{ matrix.installer_args }}" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA ${{ matrix.cuda_ver }} installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v${{ matrix.cuda_ver }}"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
+          & "$cudaPath\bin\nvcc.exe" --version
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V${{ matrix.cuda_env_ver }}=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          if (Test-Path "$cudaPath\bin\x64") {
+            "$cudaPath\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
+        with:
+          prefix: tela-cuda-win-${{ matrix.cuda_tag }}
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+      - name: Setup MSVC 2022 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (MSVC + ${{ matrix.archs }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --zero-stats || true
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=cl \
+            -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
+            -DTELA_WARNINGS_AS_ERRORS=ON \
+            -DTELA_TESTS=${{ matrix.build_tests }}
+          if [[ "${{ matrix.check_sm120a }}" == "true" ]]; then
+            grep -q 'TELA_HAVE_SM120_ARCH' build/compile_commands.json
+            grep -q '_120a\.cu' build/compile_commands.json
+          fi
+
+      - name: Build targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --target ${{ matrix.build_targets }} --parallel
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true

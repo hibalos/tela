@@ -439,9 +439,15 @@ class TelaAdvancedOptions:
                 "knots": ("STRING", {"default": ""}),
                 "spark": (["", "on", "off"], {"default": ""}),
                 "spark_topk": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.95, "step": 0.05}),
-                "step_cache": (["", "off", "reuse", "tea", "taylor", "reuse+tea", "reuse+taylor"], {"default": ""}),
+                "spark_warmup": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 1.0, "step": 0.05}),
+                "step_cache": (
+                    ["", "off", "reuse", "tea", "taylor", "reuse+tea", "reuse+taylor", "liteca"],
+                    {"default": ""},
+                ),
                 "ref_tokens": (["", "full", "codec", "pcrg"], {"default": ""}),
                 "ref_cache": (["", "auto", "off", "dna"], {"default": ""}),
+                "latent_upscaler": ("STRING", {"default": ""}),
+                "controlnet": ("STRING", {"default": ""}),
                 "extra_options": ("STRING", {"multiline": True, "default": ""}),
             },
         }
@@ -458,9 +464,12 @@ class TelaAdvancedOptions:
         knots="",
         spark="",
         spark_topk=0.0,
+        spark_warmup=-1.0,
         step_cache="",
         ref_tokens="",
         ref_cache="",
+        latent_upscaler="",
+        controlnet="",
         extra_options="",
     ):
         opts = {}
@@ -472,11 +481,15 @@ class TelaAdvancedOptions:
             ("step-cache", step_cache),
             ("ref-tokens", ref_tokens),
             ("ref-cache", ref_cache),
+            ("latent-upscaler", latent_upscaler),
+            ("controlnet", controlnet),
         ):
             if isinstance(v, str) and v.strip():
                 opts[k] = v.strip()
         if spark_topk > 0.0:
             opts["spark-topk"] = float(spark_topk)
+        if spark_warmup >= 0.0:
+            opts["spark-warmup"] = float(spark_warmup)
         extras = [ln.strip() for ln in extra_options.splitlines() if ln.strip()]
         if extras:
             opts["extra_options"] = extras
@@ -657,6 +670,8 @@ class TelaVideoRender:
                 "seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 120.0, "step": 0.5}),
                 "first_frame": ("IMAGE",),
                 "last_frame": ("IMAGE",),
+                "control_image": ("IMAGE",),
+                "control_video_path": ("STRING", {"default": ""}),
                 "server": ("TELA_SERVER",),
                 "refs": ("TELA_REFS",),
                 "inpaint": ("TELA_INPAINT",),
@@ -699,6 +714,8 @@ class TelaVideoRender:
         seconds=0.0,
         first_frame=None,
         last_frame=None,
+        control_image=None,
+        control_video_path="",
         server=None,
         refs=None,
         inpaint=None,
@@ -735,6 +752,10 @@ class TelaVideoRender:
             payload["first-frame"] = _tensor_to_data_uri(first_frame)
         if last_frame is not None:
             payload["last-frame"] = _tensor_to_data_uri(last_frame)
+        if control_video_path.strip():
+            payload["control"] = _file_to_data_uri(control_video_path, "video/mp4")
+        elif control_image is not None:
+            payload["control"] = _tensor_to_data_uri(control_image)
         if remake:
             payload["remake"] = True
         if pins.strip():

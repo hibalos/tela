@@ -113,7 +113,7 @@ int run(const std::vector<std::string>& args) {
   if (req.output.empty()) throw std::runtime_error("refmod: -o <name|path> is missing");
 
   const engine::RefModSummary s = engine::build_refmod(req);
-  std::printf("saved %s (v%d, %d item%s, %d tokens, %.1f ms)\n", s.path.string().c_str(),
+  std::printf("saved %s (v%d, %d item%s, %d tokens, %.1f ms)\n", parse::utf8_from_path(s.path).c_str(),
               s.format_version, s.item_count, s.item_count == 1 ? "" : "s", s.token_count, s.elapsed_ms);
   return 0;
 }

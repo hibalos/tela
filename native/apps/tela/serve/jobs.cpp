@@ -42,7 +42,7 @@ std::string format_seconds_str(double sec) {
   return std::abs(sec - rounded) < 0.05 ? std::to_string(static_cast<long long>(rounded)) : std::format("{:.2f}", sec);
 }
 
-nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = false) {
+nlohmann::json format_video_job(const VideoRecord& rec, Clock::time_point now_tp, bool force_cancelled = false) {
   const VideoJobStatus eff_status = force_cancelled ? VideoJobStatus::failed : rec.status;
   const double fps = rec.fps > 0.0 ? rec.fps : double(k_default_video_fps);
   int planned_frames = rec.spec.frames;
@@ -66,7 +66,7 @@ nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = f
           ? (std::to_string(rec.result->width) + "x" + std::to_string(rec.result->height))
           : (!rec.size_label.empty() ? rec.size_label : std::string(k_default_video_size));
   const double elapsed =
-      !rec.has_started ? 0.0 : std::chrono::duration<double>((rec.has_ended ? rec.ended_tp : Clock::now()) - rec.started_tp).count();
+      !rec.has_started ? 0.0 : std::chrono::duration<double>((rec.has_ended ? rec.ended_tp : now_tp) - rec.started_tp).count();
   const nlohmann::json err_json =
       rec.error ? nlohmann::json({{"code", "server_error"}, {"message", *rec.error}})
                 : (force_cancelled ? nlohmann::json({{"code", "server_error"}, {"message", "cancelled"}}) : nlohmann::json(nullptr));
@@ -107,7 +107,7 @@ bool evict_one_finished_locked(ServerCore& core) {
 }
 
 void reap_expired_locked(ServerCore& core) {
-  const std::int64_t now = unix_now();
+  const std::int64_t now = core.now_unix();
   for (auto it = core.job_order.begin(); it != core.job_order.end();) {
     const auto jt = core.jobs.find(*it);
     if (jt != core.jobs.end() && (jt->second->status == VideoJobStatus::completed || jt->second->status == VideoJobStatus::failed) &&
@@ -160,7 +160,7 @@ void serve_detail::ServerCore::end_sync_render(const RenderTicket& ticket, bool 
                render_start_epoch == ticket.start_epoch) {
       vram_loaded = false;
     }
-    if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
+    if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = steady_now();
   }
   jobs_cv.notify_all();
 }
@@ -181,7 +181,7 @@ std::pair<std::uint64_t, std::uint64_t> serve_detail::ServerCore::free_vram_now(
       unload_in_progress = false;
       if (freed && active_sync_renders == 0 && active_video_renders == 0 && render_start_epoch == ep) {
         vram_loaded = false;
-        last_idle_tp = Clock::now();
+        last_idle_tp = steady_now();
       }
     }
     idle_cv.notify_all();
@@ -202,7 +202,7 @@ void serve_detail::ServerCore::on_ready_changed(bool is_ready) {
     std::lock_guard<std::mutex> lk(jobs_mu);
     ready.store(is_ready, std::memory_order_release);
     if (is_ready && active_sync_renders == 0 && active_video_renders == 0 && queue.empty())
-      last_idle_tp = Clock::now();
+      last_idle_tp = steady_now();
   }
   jobs_cv.notify_all();
 }
@@ -215,7 +215,7 @@ std::optional<nlohmann::json> serve_detail::ServerCore::enqueue_video(const std:
     while (jobs.size() >= backend.max_video_jobs) {
       if (!evict_one_finished_locked(*this)) return std::nullopt;
     }
-    reply = format_video_job(*rec);
+    reply = format_video_job(*rec, steady_now());
     jobs.emplace(rec->id, rec);
     job_order.push_back(rec->id);
     queue.push_back(rec->id);
@@ -228,12 +228,13 @@ std::vector<nlohmann::json> serve_detail::ServerCore::list_videos(bool asc) {
   std::vector<nlohmann::json> ordered;
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
+  const Clock::time_point now_tp = steady_now();
   if (asc) {
     for (const std::string& id : job_order)
-      if (const auto it = jobs.find(id); it != jobs.end()) ordered.push_back(format_video_job(*it->second));
+      if (const auto it = jobs.find(id); it != jobs.end()) ordered.push_back(format_video_job(*it->second, now_tp));
   } else {
     for (auto it = job_order.rbegin(); it != job_order.rend(); ++it)
-      if (const auto jt = jobs.find(*it); jt != jobs.end()) ordered.push_back(format_video_job(*jt->second));
+      if (const auto jt = jobs.find(*it); jt != jobs.end()) ordered.push_back(format_video_job(*jt->second, now_tp));
   }
   return ordered;
 }
@@ -243,7 +244,7 @@ std::optional<nlohmann::json> serve_detail::ServerCore::get_video_json(const std
   reap_expired_locked(*this);
   const auto it = jobs.find(id);
   if (it == jobs.end()) return std::nullopt;
-  return format_video_job(*it->second);
+  return format_video_job(*it->second, steady_now());
 }
 
 ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id) {
@@ -302,7 +303,7 @@ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
     jobs.erase(it);
     queue.erase(std::remove(queue.begin(), queue.end(), id), queue.end());
     job_order.erase(std::remove(job_order.begin(), job_order.end(), id), job_order.end());
-    if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
+    if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = steady_now();
   }
   if (trigger_cancel) backend.cancel();
   jobs_cv.notify_all();
@@ -337,12 +338,12 @@ void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::
       });
       if (worker_stop) { sink.done(); return true; }
       if (rec->cancelled && rec->status != VideoJobStatus::completed && rec->status != VideoJobStatus::failed) {
-        payload = "event: failed\ndata: " + format_video_job(*rec, true).dump() + "\n\n";
+        payload = "event: failed\ndata: " + format_video_job(*rec, steady_now(), true).dump() + "\n\n";
         done = true;
       } else if (rec->version != *last_ver || rec->status == VideoJobStatus::completed || rec->status == VideoJobStatus::failed) {
         *last_ver = rec->version;
         const char* ev = rec->status == VideoJobStatus::completed ? "completed" : rec->status == VideoJobStatus::failed ? "failed" : "progress";
-        payload = "event: " + std::string(ev) + "\ndata: " + format_video_job(*rec).dump() + "\n\n";
+        payload = "event: " + std::string(ev) + "\ndata: " + format_video_job(*rec, steady_now()).dump() + "\n\n";
         done = (rec->status == VideoJobStatus::completed || rec->status == VideoJobStatus::failed);
       }
     }
@@ -386,13 +387,18 @@ void serve_detail::ServerCore::run_video_worker() {
                ready.load(std::memory_order_acquire) && !draining.load(std::memory_order_acquire) &&
                active_sync_renders == 0 && active_video_renders == 0 && queue.empty();
       };
+      const std::uint64_t seen_tick = clock_tick;
       const bool armed = can_idle_unload();
       const auto wake_pred = [&] {
-        return worker_stop || (!unload_in_progress && (!queue.empty() || (!armed && can_idle_unload())));
+        return worker_stop || clock_tick != seen_tick ||
+               (!unload_in_progress && (!queue.empty() || (!armed && can_idle_unload())));
       };
-      if (armed) {
+      if (backend.clock.is_virtual) {
+        const bool due = armed && steady_now() >= last_idle_tp + std::chrono::milliseconds(backend.idle_unload_ms);
+        if (!due) jobs_cv.wait(lk, wake_pred);
+      } else if (armed) {
         const auto deadline = last_idle_tp + std::chrono::milliseconds(backend.idle_unload_ms);
-        const auto now = Clock::now();
+        const auto now = steady_now();
         if (now < deadline) {
           jobs_cv.wait_until(lk, std::min(deadline, now + std::chrono::seconds(5)), wake_pred);
         }
@@ -403,7 +409,7 @@ void serve_detail::ServerCore::run_video_worker() {
       if (worker_stop) return;
       if (unload_in_progress) continue;
       if (queue.empty()) {
-        if (can_idle_unload() && Clock::now() >= last_idle_tp + std::chrono::milliseconds(backend.idle_unload_ms)) {
+        if (can_idle_unload() && steady_now() >= last_idle_tp + std::chrono::milliseconds(backend.idle_unload_ms)) {
           unload_in_progress = true;
           run_idle_unload = true;
         } else {
@@ -414,12 +420,12 @@ void serve_detail::ServerCore::run_video_worker() {
         queue.pop_front();
         const auto it = jobs.find(id);
         if (it == jobs.end()) {
-          if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
+          if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = steady_now();
           continue;
         }
         rec = it->second;
         rec->status = VideoJobStatus::in_progress, rec->progress = 1, ++rec->version;
-        rec->started_tp = Clock::now(), rec->has_started = true;
+        rec->started_tp = steady_now(), rec->has_started = true;
         ++active_video_renders;
         ticket = serve_detail::RenderTicket{vram_loaded, ++render_start_epoch};
       }
@@ -433,7 +439,7 @@ void serve_detail::ServerCore::run_video_worker() {
           if (freed) {
             vram_loaded = false;
           } else {
-            last_idle_tp = Clock::now();
+            last_idle_tp = steady_now();
           }
         }
         idle_cv.notify_all();
@@ -462,7 +468,7 @@ void serve_detail::ServerCore::run_video_worker() {
                    render_start_epoch == ticket.start_epoch) {
           vram_loaded = false;
         }
-        if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
+        if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = steady_now();
       }
       jobs_cv.notify_all();
     }};
@@ -487,7 +493,7 @@ void serve_detail::ServerCore::run_video_worker() {
       bool remove_output = false;
       {
         std::lock_guard<std::mutex> lk(jobs_mu);
-        const std::int64_t now = unix_now();
+        const std::int64_t now = now_unix();
         rec->preview = {};
         if (err || rec->cancelled) {
           rec->status = VideoJobStatus::failed;
@@ -499,7 +505,7 @@ void serve_detail::ServerCore::run_video_worker() {
           rec->completed_at = now;
         }
         if (backend.job_ttl_s > 0) rec->expires_at = now + backend.job_ttl_s;
-        rec->ended_tp = Clock::now(), rec->has_ended = true, ++rec->version;
+        rec->ended_tp = steady_now(), rec->has_ended = true, ++rec->version;
       }
       if (remove_output) { std::error_code ec; fs::remove(rec->output_path, ec); }
       events_cv.notify_all();
@@ -507,7 +513,7 @@ void serve_detail::ServerCore::run_video_worker() {
     auto log_job_error = [&](std::string_view job_id, std::string_view msg) {
       if (backend.log_format == "json") {
         const std::string line =
-            nlohmann::json{{"ts", unix_now()}, {"event", "video_job_failed"}, {"job_id", job_id}, {"error", msg}}
+            nlohmann::json{{"ts", now_unix()}, {"event", "video_job_failed"}, {"job_id", job_id}, {"error", msg}}
                 .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
             "\n";
         write_stderr_locked(line);
@@ -530,11 +536,11 @@ void serve_detail::ServerCore::run_video_worker() {
         ShotConcatFn concat_cb;
         if (backend.concat_clips) {
           concat_cb = [&](std::span<const fs::path> clips, const ShotRunStats&) {
-            backend.concat_clips(clips, rec->output_path, rec->spec.video_encode, {});
+            backend.concat_clips(clips, rec->output_path, {});
           };
         }
         const ShotRunStats st = execute_shots(
-            rec->spec, base_refs, rec->shots, rec->fps, rec->output_path, rec->spec.video_encode, {}, rec->family,
+            rec->spec, base_refs, rec->shots, rec->fps, rec->output_path, {}, rec->family,
             on_progress,
             [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
               {

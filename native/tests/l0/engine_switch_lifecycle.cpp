@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include "core/arena.h"
 #include "core/check.h"

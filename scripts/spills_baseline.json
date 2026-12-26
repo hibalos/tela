@@ -169,30 +169,6 @@
       "local": 0,
       "regs": 56,
       "max_regs": 56
-    },
-    {
-      "arch": "sm_86",
-      "source": "src/kernels/linear/int4_swiglu.cu",
-      "name": "tela::linear::int4::gemm_swiglu_quant128_kernel",
-      "mangled_stem": "_ZN4tela6linear4int427gemm_swiglu_quant128_kernelENS1_6detail15SwiGLUQuantArgsIhEE",
-      "stl": 2,
-      "ldl": 2,
-      "stack": 8,
-      "local": 0,
-      "regs": 255,
-      "max_regs": 255
-    },
-    {
-      "arch": "sm_89",
-      "source": "src/kernels/linear/int4_swiglu.cu",
-      "name": "tela::linear::int4::gemm_swiglu_quant128_kernel",
-      "mangled_stem": "_ZN4tela6linear4int427gemm_swiglu_quant128_kernelENS1_6detail15SwiGLUQuantArgsIhEE",
-      "stl": 2,
-      "ldl": 2,
-      "stack": 8,
-      "local": 0,
-      "regs": 255,
-      "max_regs": 255
     }
   ]
 }

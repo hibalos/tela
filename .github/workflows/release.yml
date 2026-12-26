@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      warm_cache_only:
+        description: "Build and populate release compiler caches without packaging or uploading release artifacts"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -47,10 +52,6 @@ jobs:
     needs: check-ci
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
     strategy:
       fail-fast: false
       matrix:
@@ -94,36 +95,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Windows fast build environment
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/setup-windows-fast
+        with:
+          include-cuda: "true"
+
       - name: Install Linux toolchain (g++-13, Ninja, CMake, CUDA ${{ matrix.cuda_ver }})
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/install-apt
+        with:
+          add-toolchain-ppa: "true"
+          cuda-ubuntu-repo: ubuntu2204
+          packages: ninja-build ffmpeg make patch bzip2 g++-13 gcc-13 cuda-nvcc-${{ matrix.cuda_pkg }} cuda-cuobjdump-${{ matrix.cuda_pkg }} cuda-nvdisasm-${{ matrix.cuda_pkg }} cuda-cudart-dev-${{ matrix.cuda_pkg }} libcublas-dev-${{ matrix.cuda_pkg }} cuda-nvml-dev-${{ matrix.cuda_pkg }}
+
+      - name: Configure Linux CUDA ${{ matrix.cuda_ver }} toolchain env
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
-          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
-          sudo dpkg -i /tmp/cuda-keyring.deb
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-              ninja-build ffmpeg make patch bzip2 xz-utils \
-              g++-13 gcc-13 \
-              "cuda-nvcc-${{ matrix.cuda_pkg }}" \
-              "cuda-cuobjdump-${{ matrix.cuda_pkg }}" \
-              "cuda-nvdisasm-${{ matrix.cuda_pkg }}" \
-              "cuda-cudart-dev-${{ matrix.cuda_pkg }}" \
-              "libcublas-dev-${{ matrix.cuda_pkg }}" \
-              "cuda-nvml-dev-${{ matrix.cuda_pkg }}" && break
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "apt failed after 5 attempts" >&2
-              exit 1
-            fi
-            echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
-            sleep 15
-          done
           command -v g++-13 >/dev/null
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
-          ccache --version
           "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
           echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
@@ -181,11 +172,15 @@ jobs:
         with:
           arch: x64
 
-      - name: Restore ccache (${{ matrix.os_label }} · ${{ matrix.cuda_tag }})
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          key: release-${{ matrix.os_label }}-${{ matrix.cuda_tag }}-sm86-89-120
-          max-size: 4G
+          prefix: tela-cuda-${{ runner.os == 'Linux' && 'linux' || 'win' }}-${{ matrix.cuda_tag }}
+          fallback-size: 6G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
         id: cache-codec-gazer
@@ -218,6 +213,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           BUILD_TESTS="ON"
           if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" ]]; then
             BUILD_TESTS="OFF"
@@ -238,9 +234,9 @@ jobs:
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS="$BUILD_TESTS" \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
@@ -251,11 +247,17 @@ jobs:
           set -euo pipefail
           if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" ]]; then
             echo "Exact SHA ${{ github.sha }} already passed CI; building shipped targets only (skipping 90 test binaries)."
-            cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench
+            cmake --build build --parallel 4 --target tela tela_w4a4 tela-cli tela-validate tela-bench
           else
-            mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')
-            cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
+            cmake --build build --parallel 4 --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
           fi
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Static SASS register spill audit (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'
@@ -278,7 +280,7 @@ jobs:
           "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
 
       - name: Install and verify portable Linux artifacts (${{ matrix.cuda_tag }})
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && inputs.warm_cache_only != true }}
         shell: bash
         run: |
           set -euo pipefail
@@ -333,7 +335,7 @@ jobs:
           tar -czf "dist/tela-linux-x86_64-${{ matrix.cuda_tag }}.tar.gz" -C stage bin lib assets presets include LICENSE THIRD_PARTY_NOTICES.txt LICENSE.LGPL-2.1
 
       - name: Install and verify portable Windows artifacts (${{ matrix.cuda_tag }})
-        if: runner.os == 'Windows'
+        if: ${{ runner.os == 'Windows' && inputs.warm_cache_only != true }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -369,6 +371,7 @@ jobs:
           Compress-Archive -Path stage\bin, stage\lib, stage\assets, stage\presets, stage\include, stage\LICENSE, stage\THIRD_PARTY_NOTICES.txt, stage\LICENSE.LGPL-2.1 -DestinationPath "dist\tela-windows-x86_64-${{ matrix.cuda_tag }}.zip" -Force
 
       - name: Upload build artifacts
+        if: ${{ inputs.warm_cache_only != true }}
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.os_label }}-${{ matrix.cuda_tag }}
@@ -378,6 +381,7 @@ jobs:
   release:
     name: Package SHA256SUMS & Publish Release
     needs: build
+    if: ${{ inputs.warm_cache_only != true }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:

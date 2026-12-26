@@ -1,11 +1,12 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
 #include "core/heap.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/spill_file.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
 
 #include <cuda_runtime.h>
 
@@ -297,18 +298,11 @@ void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, tela:
   tela::SpillSession session(spill_root, k_file_bytes * 2);
   const tela::SpillRange r = session.write_host(payload.data(), payload.size());
 
-  const std::string prev_pin = os::env_var("H3_HOST_PIN_LIMIT_MB");
-  struct PinEnvGuard {
-    std::string prev;
-    ~PinEnvGuard() noexcept {
-      if (prev.empty()) os::unset_env("H3_HOST_PIN_LIMIT_MB");
-      else os::set_env("H3_HOST_PIN_LIMIT_MB", prev.c_str());
-    }
-  } pin_guard{prev_pin};
+  check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
 
   for (int mode = 0; mode < 2; ++mode) {
-    if (mode == 1) os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
-    else os::unset_env("H3_HOST_PIN_LIMIT_MB");
+    if (mode == 1) os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
+    else os::unset_env("TELA_HOST_PIN_LIMIT_MB");
 
     tela::PinnedUploader up("l0_unaligned", std::size_t(256) << 10, 2);
     for (std::size_t sub_off : {std::size_t(256), std::size_t(4608)}) {
@@ -334,7 +328,7 @@ void test_vram_usable_bytes_l0() {
   constexpr std::size_t k_gib = std::size_t(1) << 30;
   constexpr std::size_t k_mib = std::size_t(1) << 20;
   const std::size_t u3 = tela::vram::usable_bytes(0, 0, 3 * k_gib, 0);
-  require(u3 > 0 && u3 <= 3 * k_gib - tela::vram::k_ctx_overhead_bytes, "usable_bytes(3 GiB) bounded by cap - ctx");
+  require(u3 > 0 && u3 <= 3 * k_gib - tela::vram::k_min_safety_bytes, "usable_bytes(3 GiB) bounded by cap - floor");
   require(tela::vram::usable_bytes(0, 0, 3 * k_gib, 100 * k_gib) == 0, "usable_bytes saturates to 0 on large fixed");
   require(tela::vram::usable_bytes(0, 0, 128 * k_mib, 0) == 0, "usable_bytes clamps tiny cap to 0");
   const std::size_t u0 = tela::vram::usable_bytes(0, 0, 0, 0);
@@ -404,7 +398,7 @@ void test_heap_spill_and_shadow_telemetry_park_restore_park(const fs::path& spil
     require(ram_heap.spill_bytes() == 0 && ram_heap.host_shadow_bytes() == 0,
             "RAM restore clears host_shadow_bytes to 0");
   }
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
 }
 
 void run_test() {
@@ -418,7 +412,7 @@ void run_test() {
   struct BudgetGuard {
     ~BudgetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
   } budget_guard;
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
 
   {
     tela::gpu::Stream stream = tela::gpu::Stream::create();

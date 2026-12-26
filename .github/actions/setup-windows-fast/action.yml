@@ -1,0 +1,38 @@
+name: Setup Windows Fast Build Environment
+description: Move TEMP/TMP to runner temp SSD and add Windows Defender exclusions for MSVC/Ninja/sccache/CUDA.
+
+inputs:
+  include-cuda:
+    description: Include NVIDIA CUDA toolkit path and compiler process exclusions
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Configure Windows Defender exclusions and D-drive temp
+      shell: pwsh
+      env:
+        INCLUDE_CUDA: ${{ inputs.include-cuda }}
+      run: |
+        $ErrorActionPreference = "Stop"
+        $fastTmp = "$env:RUNNER_TEMP\tmp"
+        New-Item -ItemType Directory -Force -Path $fastTmp | Out-Null
+        "TEMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        "TMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        try {
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\Program Files\Microsoft Visual Studio")
+          $procs = @("cl.exe", "link.exe", "lib.exe", "ninja.exe", "sccache.exe")
+          if ($env:INCLUDE_CUDA -eq "true") {
+            $paths += "C:\Program Files\NVIDIA GPU Computing Toolkit"
+            $procs += @("nvcc.exe", "cicc.exe", "ptxas.exe", "cudafe++.exe", "fatbinary.exe")
+          }
+          foreach ($p in $paths) {
+            if ($p) { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }
+          }
+          foreach ($proc in $procs) {
+            Add-MpPreference -ExclusionProcess $proc -ErrorAction SilentlyContinue
+          }
+        } catch {
+          Write-Warning "Skipping Windows Defender exclusions: $_"
+        }

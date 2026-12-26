@@ -18,6 +18,14 @@
       }
     },
     {
+      "name": "sm80",
+      "inherits": "dev",
+      "displayName": "A100 only (sm_80)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "80"
+      }
+    },
+    {
       "name": "sm86",
       "inherits": "dev",
       "displayName": "RTX 3090 only (fast inner loop)",
@@ -58,17 +66,26 @@
       }
     },
     {
+      "name": "cpu-tests",
+      "displayName": "CPU test suite (Release, single sm_86 arch)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "TELA_TESTS": "ON"
+      }
+    },
+    {
       "name": "cpu-asan",
-      "displayName": "CPU tests with ASan + UBSan",
+      "displayName": "CPU tests with ASan + LSan + UBSan",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_CUDA_ARCHITECTURES": "86",
         "TELA_TESTS": "ON",
-        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
-        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined"
+        "TELA_SANITIZER": "asan"
       }
     },
     {
@@ -80,9 +97,7 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_CUDA_ARCHITECTURES": "86",
         "TELA_TESTS": "ON",
-        "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
-        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
-        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
+        "TELA_SANITIZER": "tsan"
       }
     }
   ],
@@ -90,6 +105,10 @@
     {
       "name": "dev",
       "configurePreset": "dev"
+    },
+    {
+      "name": "sm80",
+      "configurePreset": "sm80"
     },
     {
       "name": "sm86",
@@ -112,37 +131,24 @@
       "configurePreset": "release"
     },
     {
+      "name": "cpu-tests",
+      "configurePreset": "cpu-tests",
+      "targets": [
+        "tela_cpu_tests"
+      ]
+    },
+    {
       "name": "cpu-asan",
       "configurePreset": "cpu-asan",
       "targets": [
-        "test_core_os",
-        "test_core_arena",
-        "test_core_duty",
-        "test_core_oom_report",
-        "test_core_ring_pin",
-        "test_core_safetensors",
-        "test_core_safetensors_sharded",
-        "test_vram_pick",
-        "test_spill_file_lifecycle_and_stale_sweep",
-        "test_os_cgroup_mem_info",
-        "test_concurrency"
+        "tela_cpu_tests"
       ]
     },
     {
       "name": "cpu-tsan",
       "configurePreset": "cpu-tsan",
       "targets": [
-        "test_core_os",
-        "test_core_arena",
-        "test_core_duty",
-        "test_core_oom_report",
-        "test_core_ring_pin",
-        "test_core_safetensors",
-        "test_core_safetensors_sharded",
-        "test_vram_pick",
-        "test_spill_file_lifecycle_and_stale_sweep",
-        "test_os_cgroup_mem_info",
-        "test_concurrency"
+        "tela_cpu_tests"
       ]
     }
   ],
@@ -150,8 +156,14 @@
     {
       "name": "dev",
       "configurePreset": "dev",
+      "execution": {
+        "jobs": 4
+      },
       "output": {
         "outputOnFailure": true
+      },
+      "environment": {
+        "CUDA_VISIBLE_DEVICES": ""
       },
       "displayName": "CPU tests only: GPU tests (l0, l1) run inside a hold, through gpu-run or flock",
       "filter": {
@@ -161,26 +173,60 @@
       }
     },
     {
-      "name": "cpu-asan",
-      "configurePreset": "cpu-asan",
+      "name": "cpu-tests",
+      "configurePreset": "cpu-tests",
+      "execution": {
+        "jobs": 4
+      },
       "output": {
         "outputOnFailure": true
       },
+      "environment": {
+        "CUDA_VISIBLE_DEVICES": ""
+      },
       "filter": {
         "include": {
-          "name": "^(core_os|core_arena|core_duty|core_oom_report|core_ring_pin|core_safetensors|core_safetensors_sharded|vram_pick|spill_file_lifecycle_and_stale_sweep|os_cgroup_mem_info|concurrency)$"
+          "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "cpu-asan",
+      "configurePreset": "cpu-asan",
+      "execution": {
+        "jobs": 4
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "CUDA_VISIBLE_DEVICES": "",
+        "ASAN_OPTIONS": "detect_leaks=1:protect_shadow_gap=0:detect_stack_use_after_return=1:strict_string_checks=1:halt_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+        "LSAN_OPTIONS": "suppressions=${sourceDir}/../scripts/lsan.supp"
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
         }
       }
     },
     {
       "name": "cpu-tsan",
       "configurePreset": "cpu-tsan",
+      "execution": {
+        "jobs": 4
+      },
       "output": {
         "outputOnFailure": true
       },
+      "environment": {
+        "CUDA_VISIBLE_DEVICES": "",
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
+      },
       "filter": {
         "include": {
-          "name": "^(core_os|core_arena|core_duty|core_oom_report|core_ring_pin|core_safetensors|core_safetensors_sharded|vram_pick|spill_file_lifecycle_and_stale_sweep|os_cgroup_mem_info|concurrency)$"
+          "label": "cpu"
         }
       }
     }
@@ -200,6 +246,57 @@
         {
           "type": "test",
           "name": "dev"
+        }
+      ]
+    },
+    {
+      "name": "cpu-tests",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "cpu-tests"
+        },
+        {
+          "type": "build",
+          "name": "cpu-tests"
+        },
+        {
+          "type": "test",
+          "name": "cpu-tests"
+        }
+      ]
+    },
+    {
+      "name": "cpu-asan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "cpu-asan"
+        },
+        {
+          "type": "build",
+          "name": "cpu-asan"
+        },
+        {
+          "type": "test",
+          "name": "cpu-asan"
+        }
+      ]
+    },
+    {
+      "name": "cpu-tsan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "cpu-tsan"
+        },
+        {
+          "type": "build",
+          "name": "cpu-tsan"
+        },
+        {
+          "type": "test",
+          "name": "cpu-tsan"
         }
       ]
     }

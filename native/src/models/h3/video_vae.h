@@ -72,6 +72,8 @@ enum class DecodePrecision : std::uint8_t {
 
 class Decoder {
  public:
+  using FrameCallback = void (*)(void* ctx, const std::uint8_t* rgb, int frame_index);
+
   static std::unique_ptr<Decoder> load(const std::filesystem::path& checkpoint,
                                        DecodePrecision precision = DecodePrecision::int8, int threads = 0,
                                        const std::atomic<bool>* cancel = nullptr,
@@ -81,6 +83,7 @@ class Decoder {
   Decoder& operator=(const Decoder&) = delete;
 
   static int output_frames(int latent_t);
+  static std::size_t chunk_host_bytes(int latent_t, int h_lat, int w_lat) noexcept;
   static bool is_float_checkpoint(const Safetensors& st) noexcept;
   static bool is_fast_checkpoint(const Safetensors& st) noexcept;
   static std::size_t host_bytes(DecodePrecision precision) noexcept;
@@ -98,6 +101,9 @@ class Decoder {
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w,
                                    void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
                                    std::vector<float>* frames_f32 = nullptr) const;
+  void decode(const float* latent, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
+              cudaStream_t stream, FrameCallback on_frame, void* ctx,
+              const std::atomic<bool>* cancel = nullptr) const;
 
   DecodeTap decode_tile(const float* post_quant_z, int t, int h, int w,
                         void* scratch, std::size_t scratch_bytes, cudaStream_t stream) const;

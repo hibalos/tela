@@ -1,0 +1,11 @@
+# 1:1 byte-identical files copied from sfumato-ai/seppia.
+# Verify with: python3 scripts/verify_seppia_sync.py [--seppia-dir /path/to/seppia]
+# Format: <sha256>  <tela-path>  <seppia-path>
+3b510150d34f248a221bb88e1d811238d6c6c18b51231822c42974c39bb07256  native/third_party/utf8proc/LICENSE.md  third_party/utf8proc/LICENSE.md
+edf80118fd34796bcabef4567cc684adebc7058f2afe8cfdc11b7a78e383ed84  native/third_party/utf8proc/utf8proc.c  third_party/utf8proc/utf8proc.c
+a4e498b7392c383cf3b22e662da21e0b48f1264806235d87b5d8bd166232f658  native/third_party/utf8proc/utf8proc.h  third_party/utf8proc/utf8proc.h
+950e549dbfc853c4304425f3af1875e72fa9fc9697c273c763400c2da4e380a7  native/third_party/utf8proc/utf8proc_data.c  third_party/utf8proc/utf8proc_data.c
+2379e968dbffcf2fd4c60145506ecc9f5e636e7b3c5ad7e6e4654eb0892466b7  native/third_party/seppia_text/text/unicode.h  src/text/unicode.h
+a7cf4870d83a9b667767a245b78fec76b8cdd12f6e05445001cb8477044dd127  native/third_party/seppia_text/text/unicode.cpp  src/text/unicode.cpp
+a38a4862f81426760674d1c861ccf47f616eb258b849f39f9a0cf43ed7abb50c  native/third_party/seppia_text/text/pretokenize.h  src/text/pretokenize.h
+b74207cdae1f89e72b8410370071d31aaa3c68b5767327684e33e2fe5f70eb0f  native/third_party/seppia_text/text/pretokenize.cpp  src/text/pretokenize.cpp

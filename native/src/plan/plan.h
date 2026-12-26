@@ -169,6 +169,7 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 }
 
 std::vector<std::int32_t> spark_samples(const Settings& settings, const plan::Layout& layout, int blocks);
+bool check_spark_eligible(const Settings& settings, const plan::Layout& layout);
 bool wants_reblock_cache(const Settings& settings) noexcept;
 bool is_dense_step(const Settings& settings, const Position& at);
 std::size_t dense_state_bytes(const plan::Layout& layout, int heads);

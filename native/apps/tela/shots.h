@@ -103,8 +103,7 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
                             const engine::ModelSpec* model_spec = nullptr);
 
 ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,
-                           double default_fps, const std::filesystem::path& output_mp4,
-                           const engine::VideoEncodeOptions& encode, std::string_view metadata_json,
+                           double default_fps, const std::filesystem::path& output_mp4, std::string_view metadata_json,
                            const engine::Family* family, const std::function<void(int)>& on_progress,
                            const std::function<ShotRenderOutput(const ShotRenderContext&)>& render_shot,
                            const std::filesystem::path& work_root = {}, const ShotConcatFn& concat_fn = {});

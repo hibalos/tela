@@ -345,20 +345,6 @@ __global__ void frob_diff_sq_kernel(const T* __restrict__ a, const T* __restrict
   if (threadIdx.x == 0) atomicAdd(out, total);
 }
 
-__global__ void frob_diff_eye_sq_f64_kernel(const double* __restrict__ a, int k, double* __restrict__ out) {
-  const std::size_t total = std::size_t(k) * k;
-  double acc = 0.0;
-  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
-       i += std::size_t(gridDim.x) * blockDim.x) {
-    const int r = static_cast<int>(i / std::size_t(k));
-    const int c = static_cast<int>(i % std::size_t(k));
-    const double d = a[i] - (r == c ? 1.0 : 0.0);
-    acc += d * d;
-  }
-  const double block_total = calib::block_sum_256_f64(acc);
-  if (threadIdx.x == 0) atomicAdd(out, block_total);
-}
-
 __global__ void geom_mean_xw_kernel(const __nv_bfloat16* __restrict__ x_rms, const float* __restrict__ w_rms, int k,
                                     double* __restrict__ out_pair) {
   double acc_x = 0.0;
@@ -488,18 +474,6 @@ void launch_hadamard_rows(T* mat, int rows, int cols, int group_size, cudaStream
   else
     TELA_CHECK(false, "hessian_gptq: unsupported hadamard group_size");
   CUDA_CHECK(cudaGetLastError());
-}
-
-__global__ void symmetrize_f64_kernel(double* __restrict__ a, int k) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(k) * k) return;
-  const int r = static_cast<int>(idx / std::size_t(k));
-  const int c = static_cast<int>(idx % std::size_t(k));
-  if (r < c) {
-    const double v = 0.5 * (a[std::size_t(r) * k + c] + a[std::size_t(c) * k + r]);
-    a[std::size_t(r) * k + c] = v;
-    a[std::size_t(c) * k + r] = v;
-  }
 }
 
 __global__ void smooth_copy_w_f32_kernel(const float* __restrict__ w, const __nv_bfloat16* __restrict__ smooth_bf16,
@@ -1291,25 +1265,6 @@ bool Engine::factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, floa
   return true;
 }
 
-void Engine::invert_spd_f64(const double* h_dev, double* hinv_dev, double* l_out, int k, double base_damping,
-                            CholeskyResult& info, cudaStream_t stream) {
-  TELA_CHECK(h_dev && hinv_dev && k > 0 && k <= max_k_, "hessian_gptq::invert_spd_f64: invalid arguments");
-  info = cholesky_lower_f64(h_dev, d_mat0_f64_, k, base_damping, stream);
-  if (l_out) {
-    CUDA_CHECK(cudaMemcpyAsync(l_out, d_mat0_f64_, std::size_t(k) * k * sizeof(double), cudaMemcpyDeviceToDevice, stream));
-  }
-  const dim3 blk(16, 16);
-  const dim3 grd(div_up(k, 16), div_up(k, 16));
-  transpose_kernel<double><<<grd, blk, 0, stream>>>(d_mat0_f64_, d_mat1_f64_, k, k);
-  CUDA_CHECK(cudaGetLastError());
-  trtri_upper_f64(d_mat1_f64_, k, stream);
-  transpose_kernel<double><<<grd, blk, 0, stream>>>(d_mat1_f64_, d_mat0_f64_, k, k);
-  CUDA_CHECK(cudaGetLastError());
-  ozaki_gemm_f64(d_mat1_f64_, k, d_mat0_f64_, k, hinv_dev, k, k, k, k, 1.0, 0.0, true, false, stream);
-  symmetrize_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(hinv_dev, k);
-  CUDA_CHECK(cudaGetLastError());
-}
-
 double Engine::residual_cholesky_lower_f64(const double* h_damped_dev, const double* l_dev, int k,
                                            cudaStream_t stream) {
   TELA_CHECK(l_dev != d_mat0_f64_ && l_dev != d_mat1_f64_,
@@ -1329,18 +1284,6 @@ double Engine::residual_cholesky_lower_f64(const double* h_damped_dev, const dou
   CUDA_CHECK(cudaMemcpyAsync(h_vals, d_scalar_f64_, sizeof(h_vals), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
   return std::sqrt(h_vals[0]) / std::max(std::sqrt(h_vals[1]), 1e-30);
-}
-
-double Engine::residual_inverse_f64(const double* h_damped_dev, const double* hinv_dev, int k, cudaStream_t stream) {
-  ozaki_gemm_f64(h_damped_dev, k, hinv_dev, k, d_mat0_f64_, k, k, k, k, 1.0, 0.0, false, false, stream);
-  const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(k) * k, k_threads)));
-  CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
-  frob_diff_eye_sq_f64_kernel<<<red_blocks, k_threads, 0, stream>>>(d_mat0_f64_, k, d_scalar_f64_);
-  CUDA_CHECK(cudaGetLastError());
-  double sq = 0.0;
-  CUDA_CHECK(cudaMemcpyAsync(&sq, d_scalar_f64_, sizeof(double), cudaMemcpyDeviceToHost, stream));
-  gpu::sync_download(stream);
-  return std::sqrt(sq) / std::sqrt(double(k));
 }
 
 void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const float* hinv_f32, int n, int k, int rank,

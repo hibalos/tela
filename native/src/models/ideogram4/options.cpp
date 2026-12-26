@@ -1,5 +1,6 @@
 #include "models/ideogram4/options.h"
 
+#include "core/bf16.h"
 #include "core/check.h"
 #include "core/log.h"
 #include "core/os.h"
@@ -26,14 +27,6 @@ using parse::ascii_lower;
 using parse::fail;
 using parse::split_pair;
 using parse::toggle;
-
-std::optional<std::string> detect_prefix(const Safetensors& st) {
-  for (const char* pfx : {"", "model.diffusion_model.", "diffusion_model."}) {
-    const std::string p(pfx);
-    if (st.has(p + "embed_image_indicator.weight") && st.has(p + "input_proj.weight")) return p;
-  }
-  return std::nullopt;
-}
 
 [[noreturn]] void bad_ckpt(const Safetensors& st, const std::string& msg) {
   throw parse::ValidationError(st.path().string() + ": " + msg, "checkpoint");
@@ -77,7 +70,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
 }
 
 std::optional<ArchConfig> probe_arch(const Safetensors& st) {
-  const std::optional<std::string> pfx_opt = detect_prefix(st);
+  static constexpr std::string_view k_req[] = {"embed_image_indicator.weight", "input_proj.weight"};
+  const std::optional<std::string> pfx_opt = quant::detect_safetensors_prefix(st, k_req);
   if (!pfx_opt) return std::nullopt;
   const std::string& pfx = *pfx_opt;
 
@@ -163,14 +157,12 @@ std::optional<ArchConfig> probe_arch(const Safetensors& st) {
   return cfg;
 }
 
-std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
-  const auto arch = probe_arch(st);
-  if (!arch) return std::nullopt;
+engine::ModelSpec probe_model_spec(const ArchConfig& arch) noexcept {
   engine::ModelSpec ms{};
   ms.family = "ideogram4";
-  ms.total_blocks = arch->num_layers;
+  ms.total_blocks = arch.num_layers;
   ms.spatial_multiple = k_spatial_multiple;
-  ms.latent_channels = arch->ae_channels();
+  ms.latent_channels = arch.in_channels > 0 ? arch.ae_channels() : 32;
   ms.default_fps = 0.f;
   ms.supports_video = false;
   ms.supports_audio = false;
@@ -181,6 +173,12 @@ std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
   ms.supports_dials = false;
   ms.min_vram_bytes = k_min_vram_bytes;
   return ms;
+}
+
+std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
+  const auto arch = probe_arch(st);
+  if (!arch) return std::nullopt;
+  return probe_model_spec(*arch);
 }
 
 Options parse(const engine::Options& base) {
@@ -444,15 +442,7 @@ std::vector<float> logit_normal_schedule(int height, int width, int steps, doubl
   return ts;
 }
 
-float bf16_round_f32(float x) noexcept {
-  std::uint32_t u = 0;
-  std::memcpy(&u, &x, sizeof(u));
-  if ((u & 0x7fffffffu) <= 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
-  u &= 0xffff0000u;
-  float out = 0.0f;
-  std::memcpy(&out, &u, sizeof(out));
-  return out;
-}
+float bf16_round_f32(float x) noexcept { return bf16::to_f32(bf16::from_f32(x)); }
 
 std::vector<__nv_bfloat16> build_sinusoidal_embeddings(std::span<const float> t_values, int emb_dim) {
   if (emb_dim <= 0 || (emb_dim % 2) != 0) {

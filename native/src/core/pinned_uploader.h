@@ -30,7 +30,6 @@ class PinnedUploader {
   static constexpr std::size_t k_default_slot_bytes = std::size_t(64) << 20;
   static constexpr std::size_t k_min_chunk_bytes = std::size_t(256) << 10;
   static constexpr std::size_t k_parallel_min_bytes = std::size_t(4) << 20;
-  static constexpr std::size_t k_headroom_bytes = std::size_t(512) << 20;
   static constexpr std::size_t k_direct_align_bytes = 4096;
   static constexpr std::size_t k_coalesce_gap_bytes = std::size_t(64) << 10;
   static constexpr std::size_t k_host_bounce_bytes = std::size_t(16) << 20;
@@ -94,6 +93,7 @@ class PinnedUploader {
 
   static FilePlan plan_read(const os::MappedFile* file, std::size_t file_off, std::size_t bytes) noexcept;
   bool ensure_gpu();
+  std::size_t host_bounce_limit() const noexcept;
   std::byte* ensure_host_bounce();
   std::byte* acquire_slot();
   void submit_slot(cudaStream_t stream);
@@ -127,8 +127,8 @@ class PinnedUploader {
   int slot_ = 0;
   bool gpu_init_attempted_ = false;
   std::atomic<bool> ready_{false};
-  std::byte* host_bounce_ = nullptr;
-  std::size_t host_bounce_alloc_bytes_ = 0;
+  std::unique_ptr<Pinned> host_bounce_;
+  std::size_t host_bounce_payload_bytes_ = 0;
   std::vector<std::thread> workers_;
   std::mutex op_mu_;
   std::mutex mu_;

@@ -29,14 +29,14 @@ std::pair<int, int> smart_resize(int height, int width, int patch, int merge) {
   return {h_bar, w_bar};
 }
 
-void append_text(Tokens& out, const Tokenizer& tokenizer, std::string_view text) {
+void append_text(Tokens& out, const text::Tokenizer& tokenizer, std::string_view text) {
   if (text.empty()) return;
   const std::vector<std::int32_t> ids = tokenizer.encode(text);
   out.ids.insert(out.ids.end(), ids.begin(), ids.end());
   out.tags.insert(out.tags.end(), ids.size(), 1);
 }
 
-void append_vision(Tokens& out, const Tokenizer& tokenizer, int height, int width, int patch, int merge,
+void append_vision(Tokens& out, const text::Tokenizer& tokenizer, int height, int width, int patch, int merge,
                    std::vector<std::pair<int, int>>& spans) {
   const auto [hb, wb] = smart_resize(height, width, patch, merge);
   const Grid grid{hb / patch, wb / patch};

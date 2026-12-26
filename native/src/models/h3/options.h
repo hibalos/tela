@@ -56,6 +56,7 @@ struct LatentUpscalerSpec {
   int width = 0, height = 0;
   bool same_size = false;
   std::optional<Sampler> stage2_sampler;
+  std::optional<float> stage2_spark_warmup;
   bool has_checkpoint() const noexcept { return !checkpoint.empty(); }
   bool active() const noexcept { return has_checkpoint() || same_size; }
   int refvsr_steps() const noexcept { return refine_steps > 0 ? refine_steps : 2; }
@@ -229,6 +230,7 @@ Options parse(std::span<const std::string_view> pairs, Options options = {});
 
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio);
 std::string low_step_no_lora_warning(const Options& options, const StepHead& head);
+std::string video_only_lora_audio_warning(const Options& options, bool has_audio);
 std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, std::span<const parse::ModelRoot> roots,
                                           bool allow_download, bool emit_log = true);
 void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae,

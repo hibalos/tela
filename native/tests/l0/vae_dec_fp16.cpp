@@ -1,12 +1,12 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/safetensors.h"
-#include "int8_oracle.h"
+#include "common/int8_oracle.h"
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/video_vae.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

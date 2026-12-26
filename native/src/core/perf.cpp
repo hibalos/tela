@@ -2,6 +2,7 @@
 
 #include "core/duty.h"
 #include "core/log.h"
+#include "core/os.h"
 #include "core/parse.h"
 
 #include <format>
@@ -122,6 +123,14 @@ std::string Snapshot::note_reason(std::string_view tag) const {
 }
 
 State& state() { static State s; return s; }
+
+namespace {
+struct PerfNoteSinkRegistrar {
+  PerfNoteSinkRegistrar() noexcept {
+    os::set_perf_note_sink([](const char* tag, const char* reason) { state().note(tag, reason); });
+  }
+} const g_perf_note_sink_registrar;
+}
 
 void State::reset() noexcept {
   pdl.reset();

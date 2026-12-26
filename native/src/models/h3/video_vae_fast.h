@@ -67,6 +67,7 @@ FastConfig parse_fast_config(const std::vector<std::string>& keys,
                              const std::unordered_map<std::string, std::string>& metadata,
                              bool probe_is_int8);
 
+// dead-wiring-ok: test-hook
 std::size_t measure_fast_scratch(const FastConfig& cfg, int t, int h, int w, bool resident,
                                  bool need_f32 = false);
 
@@ -93,11 +94,13 @@ class FastDecoder {
   std::size_t host_bytes() const noexcept;
   std::size_t scratch_bytes(int t, int h, int w) const;
   std::string label() const;
-  const FastConfig& config() const noexcept;
 
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w, void* scratch,
                                    std::size_t scratch_bytes, cudaStream_t stream,
                                    std::vector<float>* frames_f32 = nullptr) const;
+  void decode(const float* latent, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
+              cudaStream_t stream, Decoder::FrameCallback on_frame, void* ctx,
+              const std::atomic<bool>* cancel = nullptr) const;
 
  private:
   struct Impl;

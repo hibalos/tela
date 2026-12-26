@@ -945,38 +945,6 @@ f16_to_bf16_inplace_scalar_kernel(std::uint16_t* data, std::size_t count) {
   data[i] = *reinterpret_cast<const std::uint16_t*>(&b);
 }
 
-__global__ void __launch_bounds__(block_threads)
-add_bias_bf16_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ bias, int rows, int cols) {
-  const int row = static_cast<int>(blockIdx.x);
-  if (row >= rows) return;
-  __nv_bfloat16* yr = y + std::size_t(row) * cols;
-  for (int c = static_cast<int>(blockIdx.y) * block_threads + static_cast<int>(threadIdx.x);
-       c < cols; c += static_cast<int>(gridDim.y) * block_threads) {
-    yr[c] = __float2bfloat16_rn(__bfloat162float(yr[c]) + __bfloat162float(bias[c]));
-  }
-}
-
-__global__ void __launch_bounds__(block_threads)
-geglu_tanh_split_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* __restrict__ up, __nv_bfloat16* out,
-                        std::size_t count) {
-  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
-  if (i >= count) return;
-  const float g = apply_act<ActKind::gelu_tanh, false>(__bfloat162float(gate[i]));
-  out[i] = __float2bfloat16_rn(g * __bfloat162float(up[i]));
-}
-
-__global__ void __launch_bounds__(block_threads)
-swiglu_packed_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out, int rows, int cols) {
-  const std::size_t total = std::size_t(rows) * std::size_t(cols);
-  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
-  if (i >= total) return;
-  const std::size_t r = i / std::size_t(cols);
-  const std::size_t c = i % std::size_t(cols);
-  const __nv_bfloat16* row_ptr = gate_up + r * (std::size_t(cols) * 2u);
-  const float g = apply_act<ActKind::silu, false>(__bfloat162float(row_ptr[c]));
-  out[i] = __float2bfloat16_rn(g * __bfloat162float(row_ptr[std::size_t(cols) + c]));
-}
-
 }  // namespace
 
 void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cudaStream_t stream) {
@@ -1011,43 +979,6 @@ void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream) {
     f16_to_bf16_inplace_scalar_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(
         static_cast<std::uint16_t*>(data), count);
   }
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream) {
-  TELA_CHECK(rows >= 0 && cols >= 0, "norm::add_bias: negative rows or cols");
-  if (rows == 0 || cols == 0 || bias == nullptr) return;
-  TELA_CHECK(y != nullptr, "norm::add_bias: null y");
-  const std::size_t y_bytes = std::size_t(rows) * std::size_t(cols) * sizeof(__nv_bfloat16);
-  const std::size_t b_bytes = std::size_t(cols) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!tela::overlaps(y, y_bytes, bias, b_bytes), "norm::add_bias: y overlaps bias");
-  const unsigned grid_y = blocks_for(static_cast<std::size_t>(cols), block_threads);
-  TELA_CHECK(grid_y <= 65535u, "norm::add_bias: grid.y exceeds 65535");
-  const dim3 grid(static_cast<unsigned>(rows), grid_y);
-  add_bias_bf16_kernel<<<grid, block_threads, 0, stream>>>(y, bias, rows, cols);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void geglu_tanh(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, std::size_t count,
-                cudaStream_t stream) {
-  if (count == 0) return;
-  TELA_CHECK(gate != nullptr && up != nullptr && out != nullptr, "norm::geglu_tanh: null pointer");
-  const std::size_t bytes = count * sizeof(__nv_bfloat16);
-  TELA_CHECK(!tela::overlaps(up, bytes, out, bytes) && (gate == out || !tela::overlaps(gate, bytes, out, bytes)),
-           "norm::geglu_tanh: overlapping buffers");
-  geglu_tanh_split_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(gate, up, out, count);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void swiglu(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream) {
-  TELA_CHECK(rows >= 0 && cols >= 0, "norm::swiglu: negative rows or cols");
-  if (rows == 0 || cols == 0) return;
-  TELA_CHECK(gate_up != nullptr && out != nullptr, "norm::swiglu: null pointer");
-  const std::size_t total = std::size_t(rows) * std::size_t(cols);
-  const std::size_t out_bytes = total * sizeof(__nv_bfloat16);
-  TELA_CHECK(!tela::overlaps(gate_up, out_bytes * 2u, out, out_bytes), "norm::swiglu: gate_up overlaps out");
-  swiglu_packed_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
-      gate_up, out, rows, cols);
   CUDA_CHECK(cudaGetLastError());
 }
 

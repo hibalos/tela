@@ -1,7 +1,8 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
+#include "core/parse.h"
 #include "kernels/conv/conv.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <nlohmann/json.hpp>
 
@@ -271,7 +272,7 @@ std::unordered_map<std::string, double> load_reference_errors() {
     for (const auto& [k, v] : rows.items()) {
       if (v.contains("rel_l2")) out[k] = v.at("rel_l2").get<double>();
     }
-    std::printf("reference errors: read %zu entries from %s\n", out.size(), p.c_str());
+    std::printf("reference errors: read %zu entries from %s\n", out.size(), parse::utf8_from_path(p).c_str());
     return out;
   }
   std::printf("reference errors: none yet (using FP64 rounding floor * %.2f)\n", floor_margin);

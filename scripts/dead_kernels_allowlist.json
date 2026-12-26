@@ -1,0 +1,20 @@
+{
+  "note": "Pre-existing uncalled CUDA kernels in libtela_kernels.a / libtela_qwen3vl.a / tela_w4a4 (shrinking ratchet: new dead kernels fail CI, and wired/removed kernels must be pruned).",
+  "allow": {
+    "libtela_kernels.a:gqa_prefill.cu.o:dense_tc_kernel": "pre-existing LLM/GQA prefill kernel",
+    "libtela_kernels.a:int8_groupwise.cu.o:grouped_gemm_16x64_kernel": "pre-existing MoE/groupwise INT8 kernel",
+    "libtela_kernels.a:int8_groupwise.cu.o:grouped_gemm_k64_kernel": "pre-existing MoE/groupwise INT8 kernel",
+    "libtela_kernels.a:int8_groupwise.cu.o:quantize_groups_kernel": "pre-existing MoE/groupwise INT8 kernel",
+    "libtela_kernels.a:rope.cu.o:neox_rope_bf16_kernel": "pre-existing NeoX RoPE kernel",
+    "libtela_kernels.a:route.cu.o:combine_scalar_kernel": "pre-existing MoE route kernel",
+    "libtela_kernels.a:route.cu.o:combine_vec_kernel": "pre-existing MoE route kernel",
+    "libtela_kernels.a:route.cu.o:generic_scatter_kernel": "pre-existing MoE route kernel",
+    "libtela_kernels.a:route.cu.o:sigmoid_topk_kernel": "pre-existing MoE route kernel",
+    "libtela_kernels.a:route.cu.o:smem_scatter_kernel": "pre-existing MoE route kernel",
+    "libtela_kernels.a:w4a8_signmag.cu.o:quantize_rows_kernel": "pre-existing W4A8 sign-magnitude kernel",
+    "libtela_kernels.a:w4a8_signmag.cu.o:signmag_gemm_kernel": "pre-existing W4A8 sign-magnitude kernel",
+    "libtela_kernels.a:wgemm.cu.o:bf16_grouped_kernel": "pre-existing MoE grouped GEMM kernel",
+    "libtela_kernels.a:wgemm.cu.o:quantize_grouped_tile_kernel": "pre-existing MoE grouped GEMM kernel",
+    "libtela_kernels.a:wgemm.cu.o:signmag_grouped_kernel": "pre-existing MoE grouped GEMM kernel"
+  }
+}

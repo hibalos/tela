@@ -1,11 +1,11 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "gpu/profile.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_prefill.h"
 #include "kernels/attn/phases.h"
 #include "kernels/flash/flash.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -425,7 +425,12 @@ void run_sage_case(const gpu::Facts& facts, int q_rows, int kv_rows, int heads, 
 
   for (int pi = 0; pi < 4; ++pi) {
     const attn::Path path = paths[pi];
-    if (!gpu::supported(path, facts)) continue;
+    const bool expect_supported = (path == attn::Path::mma_fp8) ? (facts.cc >= 89)
+                                : (path == attn::Path::mma_fp4) ? (facts.cc == 120 || facts.cc == 121)
+                                                                : true;
+    require(gpu::supported(path, facts) == expect_supported,
+            std::string("unexpected support for ") + names[pi]);
+    if (!expect_supported) continue;
     const std::size_t ws_bytes = attn::workspace_bytes(path, q_rows, heads, kv_rows);
     DeviceBuf<char> dws(ws_bytes);
     dout.fill_byte(0);
@@ -454,7 +459,10 @@ void run_sage_case(const gpu::Facts& facts, int q_rows, int kv_rows, int heads, 
     verify_sage(names[pi], path == attn::Path::mma_fp4 ? 8e-3 : 5e-3);
   }
 
-  if (gpu::supported(attn::Path::mma_fp4, facts)) {
+  const bool expect_supported = (facts.cc == 120 || facts.cc == 121);
+  require(gpu::supported(attn::Path::mma_fp4, facts) == expect_supported,
+          "mma_fp4(fp8_pv) support must match Blackwell SM capability");
+  if (expect_supported) {
     const std::size_t ws_bytes = attn::dense_bytes(attn::Path::mma_fp4, kv_rows, heads);
     DeviceBuf<char> dws(ws_bytes);
     dout.fill_byte(0);

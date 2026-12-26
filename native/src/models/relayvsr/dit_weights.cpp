@@ -8,7 +8,8 @@
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "models/common/quantize.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
 #include "models/relayvsr/schedule.h"
 
 #include <algorithm>
@@ -266,7 +267,7 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
       (vram_budget_bytes > 0 && vram_budget_bytes <= (std::size_t(4) << 30)) ? (std::size_t(850) << 20)
                                                                              : (std::size_t(750) << 20);
   const std::size_t est_work_bytes = std::max(base_work, quant_stage_overhead + (std::size_t(256) << 20));
-  const std::size_t avail = vram::usable_bytes_or_fallback(
+  const std::size_t avail = vram::usable_bytes(
       device_, 0, vram_budget_bytes, fixed_arena_.capacity() + step_arena_.capacity() + est_work_bytes);
   const vram::RingPlan rp = vram::pick_ring_plan(avail, blk_sizes, max_blk_bytes, 24.0, 4.0);
   resident_blocks_ = std::clamp(rp.resident_layers, 0, arch_.depth);
@@ -343,32 +344,12 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
         populate_block_unmapped(st_owner, arch_, bp, blk, heap_);
       }
     }
-    small.append_copies(copies);
-    if (!copies.empty()) {
-      PinnedUploader uploader("relayvsr_dit_upload");
-      PinnedUploader::DrainGuard drain(uploader);
-      uploader.upload_batch(copies, stream);
-    }
-    for (int i = 0; i < resident_blocks_; ++i) {
-      BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-      if (!blk.f16_ranges.empty()) {
-        std::byte* dst_dev = reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset;
-        quant::cast_f16_ranges(blk.f16_ranges, dst_dev, stream);
-        blk.f16_ranges.clear();
-      }
-    }
+    quant::flush_resident_blocks("relayvsr_dit_upload", heap_, std::span<BlockLayout>(blocks_), resident_blocks_, small,
+                                 copies, stream);
   }
 
-  if (resident_blocks_ < arch_.depth) {
-    const std::size_t tail_off = blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset;
-    heap_.pin_host_tail(tail_off);
-    host_pin_degraded_ = (!heap_.host_is_pinned() && heap_.borrowed_bytes() == 0);
-    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
-    ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
-  } else {
-    ring_pieces_ = {};
-    ring_arena_.release();
-  }
+  host_pin_degraded_ = quant::finalize_block_ring(heap_, ring_arena_, std::span<const BlockLayout>(blocks_),
+                                                  resident_blocks_, ring_slots_, ring_pieces_);
 
   weights_hash_ = hash_relay_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                      heap_.base_address(), resident_blocks_);
@@ -380,41 +361,10 @@ void RelayDit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
   if (!loaded_) return;
   gpu::DeviceGuard dg(device_);
   clear_graph_cache();
-
-  std::vector<std::size_t> blk_sizes(blocks_.size());
-  for (std::size_t i = 0; i < blocks_.size(); ++i) blk_sizes[i] = blocks_[i].bytes;
-  const std::size_t max_blk = *std::max_element(blk_sizes.begin(), blk_sizes.end());
-  const std::size_t owned = heap_.mapped_bytes() + ring_arena_.capacity() + scratch_.capacity();
-  const std::size_t est_work = std::size_t(800) << 20;
-  const std::size_t avail = vram::usable_bytes_or_fallback(device_, owned, vram_budget_bytes, est_work);
-  const vram::RingPlan rp = vram::pick_ring_plan(avail, blk_sizes, max_blk, 24.0, 4.0);
-  const int target_res = std::clamp(rp.resident_layers, 0, arch_.depth);
-  const int target_slots = (target_res < arch_.depth) ? std::max(1, rp.ring_slots) : 0;
-  const bool was_parked = parked_ || (resident_blocks_ > 0 && heap_.is_parked());
-  if (target_res == resident_blocks_ && target_slots == ring_slots_ && !was_parked) return;
-
-  const int restore_from = was_parked ? 0 : resident_blocks_;
-  const std::size_t keep_bytes =
-      (target_res < arch_.depth) ? blocks_[static_cast<std::size_t>(target_res)].heap_offset : heap_.used_bytes();
-  ring_arena_.release();
-  heap_.set_resident(keep_bytes, stream, target_res < arch_.depth ? HostPin::tail : HostPin::unpinned);
-  if (target_res == 0 && target_res < arch_.depth) heap_.pin_host_tail(0);
-
-  for (int i = restore_from; i < target_res; ++i) {
-    BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-    if (!blk.f16_ranges.empty()) {
-      quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
-    }
-  }
-  resident_blocks_ = target_res;
-  ring_slots_ = target_slots;
-  if (resident_blocks_ < arch_.depth) {
-    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
-    ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
-  } else {
-    ring_pieces_ = {};
-  }
-  parked_ = false;
+  if (!quant::rebudget_block_heap(device_, heap_, ring_arena_, scratch_.capacity(),
+                                  std::span<const BlockLayout>(blocks_), resident_blocks_, ring_slots_, parked_,
+                                  ring_pieces_, vram_budget_bytes, std::size_t(800) << 20, stream))
+    return;
   weights_hash_ = hash_relay_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                      heap_.base_address(), resident_blocks_);
 }

@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-#include "test_gpu_utils.h"
-#include "embed_test.h"
+#include "common/gpu_support.h"
+#include "common/embed_test.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "models/h3/kernels/dit_embed.h"

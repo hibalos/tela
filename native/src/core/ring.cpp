@@ -1,12 +1,13 @@
 #include "core/ring.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
 
 #include <algorithm>
-#include <atomic>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -24,11 +25,77 @@ std::size_t align_page_checked(std::size_t bytes) {
   return (bytes + page - 1) / page * page;
 }
 
+void note_pin_exhausted(const char* perf_key, const admission::Exhausted& e) {
+  if (perf_key)
+    perf::state().note(perf_key, e.resource.kind == admission::ResourceKind::pin ? "cudaHostRegister_fallback" : "low_host_ram");
+}
+
+struct PinRegisterFailed {};
+
+void register_host_range(std::byte* base, std::size_t span, std::vector<cuda::PinSlice>& slices) {
+  slices.clear();
+  if (cudaHostRegister(base, span, cudaHostRegisterPortable) == cudaSuccess) return;
+  (void)cudaGetLastError();
+  if (span > cuda::k_pin_slice_bytes &&
+      cuda::SlicedPinnedHost::register_slices(base, span,
+                                              cudaHostRegisterPortable | cudaHostRegisterMapped, slices))
+    return;
+  throw PinRegisterFailed{};
+}
+
+void note_pin_rollback_failed() noexcept {
+  static std::once_flag once;
+  std::call_once(once, [] { perf::state().note("host_pin_rollback_failed", "previous_pin_lost"); });
+}
+
+std::size_t uncovered_bytes(const std::vector<std::pair<std::size_t, std::size_t>>& ranges, std::size_t a, std::size_t b) noexcept {
+  std::size_t total = b > a ? b - a : 0;
+  for (const auto& [lo, hi] : ranges)
+    if (hi > a && lo < b) total -= std::min(b, hi) - std::max(a, lo);
+  return total;
+}
+
+void merge_range_inplace(std::vector<std::pair<std::size_t, std::size_t>>& ranges, std::size_t a, std::size_t b) noexcept {
+  if (a >= b) return;
+  std::size_t i = 0;
+  while (i < ranges.size() && ranges[i].second < a) ++i;
+  std::size_t j = i;
+  for (; j < ranges.size() && ranges[j].first <= b; ++j) { a = std::min(a, ranges[j].first); b = std::max(b, ranges[j].second); }
+  if (i == j) ranges.insert(ranges.begin() + static_cast<std::ptrdiff_t>(i), {a, b});
+  else { ranges[i] = {a, b}; ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i + 1), ranges.begin() + static_cast<std::ptrdiff_t>(j)); }
+}
+
+std::size_t subtract_range_inplace(std::vector<std::pair<std::size_t, std::size_t>>& ranges, std::size_t a, std::size_t b,
+                                   bool& split_oom) noexcept {
+  split_oom = false;
+  if (a >= b || ranges.empty()) return 0;
+  std::size_t removed = 0;
+  for (std::size_t i = 0; i < ranges.size();) {
+    auto& [lo, hi] = ranges[i];
+    if (hi <= a) { ++i; continue; }
+    if (lo >= b) break;
+    if (lo < a && hi > b) {
+      if (ranges.size() == ranges.capacity()) { try { ranges.reserve(ranges.size() + 1); } catch (...) { split_oom = true; return 0; } }
+      const std::size_t right_hi = ranges[i].second;
+      ranges[i].second = a;
+      ranges.insert(ranges.begin() + static_cast<std::ptrdiff_t>(i + 1), {b, right_hi});
+      return b - a;
+    }
+    removed += std::min(hi, b) - std::max(lo, a);
+    if (lo < a) { hi = a; ++i; } else if (hi > b) { lo = b; ++i; } else ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
+  }
+  return removed;
+}
+
 }
 
 Pinned::Pinned(std::size_t bytes, UnpinnedTag) {
   size_ = align_page_checked(bytes);
-  data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::alloc_host(size_));
+  committed_ranges_.reserve(1);
+  auto alloc = [&] { data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::alloc_host(size_)); };
+  try { admission::Ledger::Grant g = cuda::reserve_host_ram(size_); g.back(alloc); commit_grant_ = std::move(g); }
+  catch (const admission::Exhausted&) { alloc(); }
+  committed_ranges_.emplace_back(0, size_);
 }
 
 Pinned::Pinned(std::size_t bytes, ReservedTag) : is_reserved_(true) {
@@ -50,64 +117,48 @@ std::unique_ptr<Pinned> Pinned::reserved(std::size_t bytes) {
 
 std::size_t Pinned::total_pinned_bytes() noexcept { return os::currently_pinned_bytes(); }
 
-PinPlan check_pin_budget(const PinBudget& b) noexcept {
-  const auto fits = [&](std::size_t need, std::size_t avail) noexcept {
-    return need <= avail && b.headroom_bytes <= avail - need;
-  };
-  const std::size_t need_phys = b.span_bytes - std::min(b.span_bytes, b.residency.resident_bytes);
-  const std::size_t need_commit = b.is_reserved ? b.span_bytes - std::min(b.span_bytes, b.residency.committed_bytes) : 0;
-  if (b.mem.total_bytes > 0 &&
-      (!fits(need_phys, b.mem.available_bytes) || (b.is_reserved && !fits(need_commit, b.mem.commit_available_bytes))))
-    return PinPlan::low_host_ram;
-  if (b.span_bytes > b.pin_limit_bytes || b.pinned_bytes > b.pin_limit_bytes - b.span_bytes)
-    return PinPlan::pin_limit;
-  const std::size_t raw_phys =
-      b.mem.available_bytes >= b.mem.reclaimable_ws_bytes ? b.mem.available_bytes - b.mem.reclaimable_ws_bytes : 0;
-  if (b.mem.reclaimable_ws_bytes > 0 && !fits(need_phys, raw_phys)) return PinPlan::trim_ws;
-  return PinPlan::ok;
-}
-
-PinPlan reserve_pin_budget(std::atomic<std::size_t>& total_pinned, PinBudget b) noexcept {
-  b.pinned_bytes = total_pinned.load(std::memory_order_relaxed);
-  for (;;) {
-    const PinPlan plan = check_pin_budget(b);
-    if (plan == PinPlan::low_host_ram || plan == PinPlan::pin_limit) return plan;
-    if (total_pinned.compare_exchange_weak(b.pinned_bytes, b.pinned_bytes + b.span_bytes,
-                                           std::memory_order_acq_rel, std::memory_order_relaxed))
-      return plan;
-  }
-}
-
-void release_pin_budget(std::atomic<std::size_t>& total_pinned, std::size_t span_bytes) noexcept {
-  if (span_bytes > 0) total_pinned.fetch_sub(span_bytes, std::memory_order_acq_rel);
-}
-
-Pinned::Pinned(std::size_t bytes, std::size_t headroom_bytes) : Pinned(bytes, UnpinnedTag{}) {
-  (void)pin(0, size_, headroom_bytes, "host_pin_pageable");
+Pinned::Pinned(std::size_t bytes, std::size_t headroom_bytes, const char* perf_key)
+    : Pinned(bytes, UnpinnedTag{}) {
+  (void)pin(0, size_, headroom_bytes, perf_key);
 }
 
 void Pinned::commit(std::size_t offset_bytes, std::size_t bytes) {
   if (!data_ || !is_reserved_ || bytes == 0 || offset_bytes >= size_) return;
-  os::commit_host(data_, offset_bytes, std::min(bytes, size_ - offset_bytes));
+  const std::size_t clamped = std::min(bytes, size_ - offset_bytes);
+  const std::size_t page = os::page_size_bytes();
+  const std::size_t start = (offset_bytes / page) * page;
+  const std::size_t end = std::min(size_, checked::round_up(checked::add(offset_bytes, clamped), page));
+  const std::size_t delta = uncovered_bytes(committed_ranges_, start, end);
+  if (delta == 0) return;
+  committed_ranges_.reserve(committed_ranges_.size() + 2);
+  admission::Ledger::Grant grant = cuda::reserve_host_ram(delta);
+  grant.back([&] { os::commit_host(data_, start, end - start); });
+  commit_grant_.absorb(std::move(grant));
+  merge_range_inplace(committed_ranges_, start, end);
 }
 
 void Pinned::decommit(std::size_t offset_bytes, std::size_t bytes) noexcept {
   if (!data_ || !is_reserved_ || bytes == 0 || offset_bytes >= size_) return;
+  const std::size_t page = os::page_size_bytes();
   const std::size_t req_end = offset_bytes + std::min(bytes, size_ - offset_bytes);
+  if (offset_bytes > std::numeric_limits<std::size_t>::max() - (page - 1)) return;
+  const std::size_t begin = ((offset_bytes + page - 1) / page) * page;
+  const std::size_t end = (req_end / page) * page;
+  if (begin >= end) return;
+  auto decommit_span = [&](std::size_t lo, std::size_t hi) noexcept {
+    if (lo >= hi) return;
+    bool split_oom = false;
+    const std::size_t freed = subtract_range_inplace(committed_ranges_, lo, hi, split_oom);
+    if (!split_oom) commit_grant_.teardown_bytes(freed, [&] { os::decommit_host(data_, lo, hi - lo); });
+  };
   if (!is_pinned_ || !pinned_base_ || pinned_bytes_ == 0) {
-    os::decommit_host(data_, offset_bytes, req_end - offset_bytes);
+    decommit_span(begin, end);
     return;
   }
   const std::size_t pin_start = static_cast<std::size_t>(pinned_base_ - data_);
   const std::size_t pin_end = pin_start + pinned_bytes_;
-  if (offset_bytes < pin_start) {
-    const std::size_t lo_end = std::min(req_end, pin_start);
-    os::decommit_host(data_, offset_bytes, lo_end - offset_bytes);
-  }
-  if (req_end > pin_end) {
-    const std::size_t hi_start = std::max(offset_bytes, pin_end);
-    os::decommit_host(data_, hi_start, req_end - hi_start);
-  }
+  if (begin < pin_start) decommit_span(begin, std::min(end, pin_start));
+  if (end > pin_end) decommit_span(std::max(begin, pin_end), end);
 }
 
 bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes, const char* perf_key) {
@@ -126,62 +177,148 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   }
   if (is_pinned_ && pinned_base_ == data_ + start && pinned_bytes_ == span) return true;
 
-  unpin();
-  auto& pinned_counter = os::detail::pinned_bytes_counter();
-  const os::HostMemInfo mem = os::host_mem_info();
-  const std::size_t pinned_now = pinned_counter.load(std::memory_order_relaxed);
-  PinBudget budget{
-      .span_bytes = span,
-      .headroom_bytes = headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes(),
-      .pinned_bytes = pinned_now,
-      .pin_limit_bytes = os::host_pin_ceiling_bytes(mem, pinned_now),
-      .mem = mem,
-      .residency = os::host_range_residency(data_ + start, span),
-      .is_reserved = is_reserved_,
-  };
-  const PinPlan plan = reserve_pin_budget(pinned_counter, budget);
-  if (plan == PinPlan::low_host_ram || plan == PinPlan::pin_limit) {
-    if (perf_key)
-      perf::state().note(perf_key, plan == PinPlan::low_host_ram ? "low_host_ram" : "cudaHostRegister_fallback");
+  if (is_reserved_) {
+    try { commit(start, span); }
+    catch (const admission::Exhausted& e) { note_pin_exhausted(perf_key, e); return false; }
+  } else if (!commit_grant_) {
+    if (perf_key) perf::state().note(perf_key, "low_host_ram");
     return false;
   }
-  if (plan == PinPlan::trim_ws) os::trim_working_set(std::size_t(256) << 20);
-  if (is_reserved_) {
+
+  const bool had_pin = is_pinned_ && pinned_base_ != nullptr;
+  std::byte* const old_base = had_pin ? pinned_base_ : nullptr;
+  const std::size_t old_bytes = had_pin ? pinned_bytes_ : 0;
+  const bool old_sliced = had_pin && !pinned_slices_.empty();
+  if (had_pin) {
+    const std::size_t delta = span > old_bytes ? span - old_bytes : 0;
     try {
-      os::commit_host(data_, start, span);
-    } catch (...) {
-      release_pin_budget(pinned_counter, span);
-      throw;
+      const admission::Ledger::Grant pre_check = cuda::reserve_host_pin(delta, headroom_bytes);
+      (void)pre_check;
+    } catch (const admission::Exhausted& e) {
+      note_pin_exhausted(perf_key, e);
+      return false;
     }
   }
-  const cudaError_t error = cudaHostRegister(data_ + start, span, cudaHostRegisterPortable);
-  if (error == cudaSuccess) {
-    pinned_base_ = data_ + start;
-    pinned_bytes_ = span;
-    is_pinned_ = true;
-    return true;
+
+  auto rollback_old = [&]() noexcept {
+    if (!had_pin) return;
+    try {
+      admission::Ledger::Grant rb_grant = cuda::reserve_host_pin(old_bytes, 0);
+      std::vector<cuda::PinSlice> rb_slices;
+      rb_grant.back([&] {
+        if (old_sliced) {
+          if (!cuda::SlicedPinnedHost::register_slices(
+                  old_base, old_bytes, cudaHostRegisterPortable | cudaHostRegisterMapped, rb_slices))
+            throw PinRegisterFailed{};
+        } else {
+          register_host_range(old_base, old_bytes, rb_slices);
+        }
+      });
+      pin_grant_ = std::move(rb_grant);
+      pinned_base_ = old_base;
+      pinned_bytes_ = old_bytes;
+      pinned_slices_ = std::move(rb_slices);
+      is_pinned_ = true;
+    } catch (...) {
+      pinned_slices_.clear();
+      pinned_base_ = nullptr;
+      pinned_bytes_ = 0;
+      is_pinned_ = false;
+      note_pin_rollback_failed();
+    }
+  };
+
+  unpin();
+  admission::Ledger::Grant pin_grant;
+  try { pin_grant = cuda::reserve_host_pin(span, headroom_bytes); }
+  catch (const admission::Exhausted& e) {
+    note_pin_exhausted(perf_key, e);
+    rollback_old();
+    return false;
   }
-  release_pin_budget(pinned_counter, span);
-  (void)cudaGetLastError();
-  if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
-  return false;
+  std::vector<cuda::PinSlice> new_slices;
+  try {
+    pin_grant.back([&] { register_host_range(data_ + start, span, new_slices); });
+  } catch (const PinRegisterFailed&) {
+    if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+    rollback_old();
+    return false;
+  }
+  pin_grant_ = std::move(pin_grant);
+  pinned_slices_ = std::move(new_slices);
+  pinned_base_ = data_ + start; pinned_bytes_ = span; is_pinned_ = true;
+  return true;
 }
 
 void Pinned::unpin() noexcept {
   if (is_pinned_ && pinned_base_) {
-    (void)cudaHostUnregister(pinned_base_);
-    release_pin_budget(os::detail::pinned_bytes_counter(), pinned_bytes_);
+    pin_grant_.teardown([&] {
+      if (!pinned_slices_.empty()) cuda::SlicedPinnedHost::unregister_slices(pinned_base_, pinned_slices_);
+      else (void)cudaHostUnregister(pinned_base_);
+    });
   }
+  pinned_slices_.clear();
   pinned_base_ = nullptr;
   pinned_bytes_ = 0;
   is_pinned_ = false;
 }
 
+namespace cuda {
+
+std::vector<PinSlice> plan_pin_slices(std::size_t total_bytes, std::size_t page_bytes, std::size_t slice_bytes,
+                                      std::size_t max_slices) {
+  if (total_bytes == 0 || page_bytes == 0 || slice_bytes == 0 || max_slices == 0) return {};
+  const std::size_t aligned = checked::round_up(std::max(slice_bytes, page_bytes), page_bytes);
+  const std::size_t count = checked::ceil_div(total_bytes, aligned);
+  if (count > max_slices) return {};
+  std::vector<PinSlice> out;
+  out.reserve(count);
+  for (std::size_t off = 0; off < total_bytes;) {
+    const std::size_t len = std::min(aligned, total_bytes - off);
+    out.push_back({off, len});
+    off += len;
+  }
+  return out;
+}
+
+bool SlicedPinnedHost::register_slices(std::byte* base, std::size_t span_bytes, unsigned flags,
+                                       std::vector<PinSlice>& out_slices, std::vector<void*>* out_dev_ptrs) noexcept {
+  out_slices.clear();
+  if (out_dev_ptrs) out_dev_ptrs->clear();
+  if (!base || span_bytes == 0) return false;
+  auto rollback = [&]() noexcept { unregister_slices(base, out_slices); if (out_dev_ptrs) out_dev_ptrs->clear(); return false; };
+  try {
+    auto planned = plan_pin_slices(span_bytes, os::page_size_bytes());
+    if (planned.empty()) return false;
+    out_slices.reserve(planned.size());
+    if (out_dev_ptrs) out_dev_ptrs->reserve(planned.size());
+    for (const PinSlice& s : planned) {
+      if (cudaHostRegister(base + s.offset_bytes, s.bytes, flags) != cudaSuccess) { (void)cudaGetLastError(); return rollback(); }
+      if (out_dev_ptrs) {
+        void* dev = nullptr;
+        if (cudaHostGetDevicePointer(&dev, base + s.offset_bytes, 0) != cudaSuccess) { (void)cudaGetLastError(); dev = nullptr; }
+        out_dev_ptrs->push_back(dev);
+      }
+      out_slices.push_back(s);
+    }
+    return true;
+  } catch (...) { return rollback(); }
+}
+
+void SlicedPinnedHost::unregister_slices(std::byte* base, std::vector<PinSlice>& slices) noexcept {
+  for (std::size_t i = slices.size(); i > 0; --i) (void)cudaHostUnregister(base + slices[i - 1].offset_bytes);
+  slices.clear();
+}
+
+}  // namespace cuda
+
 Pinned::~Pinned() noexcept {
   unpin();
   if (data_) {
-    if (is_reserved_) os::release_host(data_, size_);
-    else os::free_host(data_, size_);
+    std::byte* ptr = std::exchange(data_, nullptr);
+    const std::size_t sz = std::exchange(size_, 0);
+    const bool res = is_reserved_;
+    commit_grant_.teardown([ptr, sz, res] { if (res) os::release_host(ptr, sz); else os::free_host(ptr, sz); });
   }
 }
 
@@ -190,7 +327,8 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
       uploader_(uploader),
       window_{static_cast<int>(pieces.copies.size()), slots, 0, 0},
       device_(device),
-      compute_(compute) {
+      compute_(compute),
+      pending_release_(pieces.copies.size(), 0) {
   if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0)
     throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
   for (const auto& copies : pieces.copies)
@@ -209,8 +347,8 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
   const gpu::Event start = gpu::Event::create();
   start.record(compute_);
   start.wait_on(copy_);
+  CUDA_CHECK(cudaGetDevice(&dev_));
   if (uploader_) {
-    CUDA_CHECK(cudaGetDevice(&dev_));
     feeder_ = std::make_unique<RingFeeder>(
         window_.count, window_.slots,
         [this, dev_set = false](int piece) mutable {
@@ -230,14 +368,22 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
 Ring::~Ring() noexcept {
   if (feeder_) {
     feeder_->stop();
-    if (feeder_->had_activity()) {
+    if (feeder_->had_activity() || copy_dirty_) {
       int prev_dev = -1;
       const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_);
       if (switched) (void)cudaSetDevice(dev_);
       gpu::drain_teardown(copy_);
+      copy_dirty_ = false;
       if (uploader_) uploader_->drain();
       if (switched) (void)cudaSetDevice(prev_dev);
     }
+  } else if (window_.issued > window_.released || copy_dirty_) {
+    int prev_dev = -1;
+    const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_);
+    if (switched) (void)cudaSetDevice(dev_);
+    gpu::drain_teardown(copy_);
+    copy_dirty_ = false;
+    if (switched) (void)cudaSetDevice(prev_dev);
   }
 }
 
@@ -261,7 +407,10 @@ void Ring::upload_piece(int piece) {
   } else {
     for (const Copy& copy : copies) {
       if (copy.file) uploader_->upload_streamed(dst + copy.offset, copy, copy_);
-      else CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
+      else {
+        if (!copy.host && copy.bytes > 0) throw std::invalid_argument("Ring: null host copy pointer");
+        CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
+      }
     }
   }
   copied_[static_cast<std::size_t>(piece)].record(copy_);
@@ -278,12 +427,14 @@ void Ring::prefetch() {
 void Ring::issue() try {
   if (issue_error_) std::rethrow_exception(issue_error_);
   while (window_.can_issue()) {
+    copy_dirty_ = true;
     upload_piece(window_.issued);
     window_.next_issue();
   }
 } catch (...) {
   if (uploader_) {
     gpu::drain_teardown(copy_);
+    copy_dirty_ = false;
     uploader_->release_staging();
   }
   throw;
@@ -310,6 +461,10 @@ void Ring::release(int piece) {
   window_.check_release(piece);
   freed_[static_cast<std::size_t>(piece)].record(compute_);
   ++window_.released;
+  while (window_.released < window_.count && pending_release_[static_cast<std::size_t>(window_.released)]) {
+    pending_release_[static_cast<std::size_t>(window_.released)] = 0;
+    ++window_.released;
+  }
   if (!feeder_) {
     issue();
     return;
@@ -318,12 +473,21 @@ void Ring::release(int piece) {
 }
 
 void Ring::release_nothrow(int piece) noexcept {
-  if (piece != window_.released) return;
-  if (cudaEventRecord(freed_[static_cast<std::size_t>(piece)], compute_) != cudaSuccess) {
+  if (piece < window_.released || piece >= window_.count) return;
+  const auto idx = static_cast<std::size_t>(piece);
+  if (pending_release_[idx]) return;
+  if (cudaEventRecord(freed_[idx], compute_) != cudaSuccess) {
     (void)cudaGetLastError();
     return;
   }
-  ++window_.released;
+  pending_release_[idx] = 1;
+  bool advanced = false;
+  while (window_.released < window_.count && pending_release_[static_cast<std::size_t>(window_.released)]) {
+    pending_release_[static_cast<std::size_t>(window_.released)] = 0;
+    ++window_.released;
+    advanced = true;
+  }
+  if (!advanced) return;
   if (!feeder_) {
     try { issue(); } catch (...) { issue_error_ = std::current_exception(); }
     return;

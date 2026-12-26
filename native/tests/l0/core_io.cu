@@ -1,11 +1,10 @@
-#include "check.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_runtime.h>
 
@@ -31,22 +30,7 @@ namespace os = tela::os;
 
 namespace {
 
-struct EnvRestore {
-  std::string key;
-  std::string prev;
-  bool had = false;
-  explicit EnvRestore(const char* k) : key(k) {
-    const std::string v = os::env_var(k);
-    if (!v.empty()) {
-      prev = v;
-      had = true;
-    }
-  }
-  ~EnvRestore() {
-    if (had) os::set_env(key.c_str(), prev.c_str());
-    else os::unset_env(key.c_str());
-  }
-};
+using EnvRestore = check::EnvGuard;
 
 fs::path io_scratch_dir() {
 #ifndef _WIN32
@@ -187,8 +171,8 @@ void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) 
   require(std::memcmp(good_dst.data(), ref.data() + 4096, good_dst.size()) == 0,
           "uploader remains usable after worker exception");
 
-  EnvRestore guard("H3_HOST_RAM_MB");
-  os::set_env("H3_HOST_RAM_MB", "1");
+  EnvRestore guard("TELA_RAM_BUDGET");
+  os::set_env("TELA_RAM_BUDGET", "1mb");
   tela::PinnedUploader low_ram_loader("test_core_io_lowram");
   tela::Arena dev_buf;
   dev_buf.resize(std::size_t(1) << 20);
@@ -220,8 +204,8 @@ void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8
   tela::Arena dev;
   dev.resize(len);
   const auto baseline = tela::Pinned::total_pinned_bytes();
-  EnvRestore limit("H3_HOST_PIN_LIMIT_MB");
-  os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
+  EnvRestore limit("TELA_HOST_PIN_LIMIT_MB");
+  os::set_env("TELA_HOST_PIN_LIMIT_MB", "256");
   auto prime = [&] { up->upload_streamed(dev.at(0), {file->data() + off, 0, 1, file.get()}, stream.get()); };
   prime();
   if (!up->ready()) throw check::Skip{"two pinned staging slots unavailable"};
@@ -289,8 +273,8 @@ void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref
     require(bool(replacement), "replace test pathname");
   }
 
-  EnvRestore guard("H3_HOST_RAM_MB");
-  os::set_env("H3_HOST_RAM_MB", "1");
+  EnvRestore guard("TELA_RAM_BUDGET");
+  os::set_env("TELA_RAM_BUDGET", "1mb");
   tela::PinnedUploader up("test_streamed_pageable");
   auto stream = tela::gpu::Stream::create();
   constexpr std::size_t off = 137;

@@ -407,6 +407,28 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(work_dir, ignore_errors=True)
 
     fp = ctrls - ctrls_ok
+    # Unit checks for parse_mib_spec, resolve_vram_leave_mib, --vram-balloon, and OOMPolicy=continue.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("profile_mem", Path(__file__).resolve().parent / "profile_mem.py")
+    assert spec and spec.loader
+    pm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pm)
+    assert pm.parse_mib_spec("12288") == 12288
+    assert pm.parse_mib_spec("12G") == 12288
+    assert pm.parse_mib_spec("12.5GiB") == 12800
+    assert pm.parse_mib_spec("2048MB") == 2048
+    p = pm.build_parser()
+    ns = p.parse_args(["--vram-balloon", "12G", "--", "/bin/true"])
+    assert pm.resolve_vram_leave_mib(ns) == 12288
+    ns_conflict = p.parse_args(["--vram-balloon", "12G", "--vram-leave-mib", "8192", "--", "/bin/true"])
+    try:
+        pm.resolve_vram_leave_mib(ns_conflict)
+        raise AssertionError("expected ValueError on conflicting --vram-balloon and --vram-leave-mib")
+    except ValueError:
+        pass
+    wrapped, _ = pm.wrap_ram_cap(["/bin/true"], "16G", "user", "test.scope", Path("/tmp/snap"))
+    assert "OOMPolicy=continue" in wrapped, wrapped
+
     print(f"\nSummary: {bugs_ok}/{bugs} real bugs detected, {ctrls_ok}/{ctrls} clean controls passed ({fp} false positives) in {time.monotonic() - t_all:.2f}s")
     return 0 if (bugs_ok == bugs and fp == 0) else 1
 

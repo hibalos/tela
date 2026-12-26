@@ -17,7 +17,7 @@
 struct tela_engine {
   tela::engine::Options options;
   const tela::engine::Family* family = nullptr;
-  std::unique_ptr<tela::engine::Pipeline> pipeline;
+  std::shared_ptr<tela::engine::Pipeline> pipeline;
   tela::gpu::Profile profile{};
   cudaStream_t stream = nullptr;
   std::string gpu_name;
@@ -27,6 +27,7 @@ struct tela_engine {
   tela::engine::RenderResult last_result;
   tela::engine::RenderMeta last_meta;
   tela_output_spec last_spec{};
+  tela::engine::PreviewMode cached_preview = tela::engine::PreviewMode::auto_;
   const tela::engine::Family* upscaler_family = nullptr;
   tela::engine::ModelSpec upscaler_spec{};
   tela::engine::Options upscaler_options;
@@ -36,6 +37,8 @@ struct tela_engine {
   bool standalone_upscaler = false;
   std::atomic<bool> cancelled{false};
   tela::engine::ProgressBandTracker progress_bands;
+  mutable std::mutex api_mu;
+  mutable std::mutex meta_mu;
   mutable std::mutex status_mu;
   tela::engine::ResidencyStatus cached_status{};
 
@@ -43,9 +46,12 @@ struct tela_engine {
   tela_engine(const tela_engine&) = delete;
   tela_engine& operator=(const tela_engine&) = delete;
   ~tela_engine() {
-    if (cudaSetDevice(options.device) != cudaSuccess) (void)cudaGetLastError();
-    if (pipeline && stream) pipeline->release_vram(stream);
-    if (stream) tela::gpu::drain_teardown(stream);
+    if (!pipeline && !stream) return;
+    if (stream) {
+      if (cudaSetDevice(options.device) != cudaSuccess) (void)cudaGetLastError();
+      if (pipeline) pipeline->release_vram(stream);
+      tela::gpu::drain_teardown(stream);
+    }
     pipeline.reset();
     if (stream) {
       (void)cudaStreamDestroy(stream);

@@ -1,8 +1,9 @@
-#include "check.h"
+#include "common/test_support.h"
+#include "core/check.h"
 #include "core/arena.h"
 #include "core/cuda_raii.h"
 #include "models/h3/tae.h"
-#include "synth_safetensors.h"
+#include "common/synth_safetensors.h"
 
 #include <algorithm>
 #include <array>

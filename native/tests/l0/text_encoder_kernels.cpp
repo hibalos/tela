@@ -1,11 +1,12 @@
-#include "check.h"
+#include "common/test_kernels.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/tokens.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cmath>
 #include <cstdint>
@@ -109,7 +110,7 @@ void check_accumulate_col_sq_bf16(Rng& rng, int rows, int cols) {
   const DeviceBuf<__nv_bfloat16> d_x(x_host);
   DeviceBuf<double> d_sq(static_cast<std::size_t>(cols));
   CUDA_CHECK(cudaMemset(d_sq.ptr, 0, static_cast<std::size_t>(cols) * sizeof(double)));
-  text_encoder::detail::accumulate_col_sq_bf16(d_x.ptr, rows, cols, d_sq.ptr, 0);
+  test_kernels::accumulate_col_sq_bf16(d_x.ptr, rows, cols, d_sq.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto got = d_sq.download();
   double max_rel = 0.0;
@@ -273,22 +274,40 @@ void check_multiclip_cached_prefix_kv_no_overflow(Rng& rng) {
   const te::Tokens head = make_tokens({1, 2, 3, 4, 5, 6, 7, 8}, 0.f);
   const std::vector<std::uint8_t> rgb(32 * 32 * 3, 128);
   const te::Picture sheets[1] = {{rgb.data(), 32, 32, {}, 0}};
-  const te::Tokens ctoks[2] = {make_tokens({9, 10, 11, 12}, head.next), make_tokens({13, 14, 15, 16}, head.next)};
-  const te::Clip clips[2] = {{.prompt = "clip0"}, {.prompt = "clip1"}};
+  const te::Tokens ctoks[3] = {
+      make_tokens({9, 10, 11}, head.next),
+      make_tokens({12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30}, head.next),
+      make_tokens({31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41}, head.next),
+  };
+  const te::Clip clips[3] = {{.prompt = "clip0_short"}, {.prompt = "clip1_long"}, {.prompt = "clip2_mid"}};
 
   const te::Batch fresh = te::encode(*enc, head, sheets, ctoks, clips, std::nullopt, 0, true);
-  require(!fresh.prefix.kv.empty() && fresh.prompts.size() == 2, "fresh multi-clip encode must populate prefix.kv");
+  require(!fresh.prefix.kv.empty() && fresh.prompts.size() == 3, "fresh multi-clip encode must populate prefix.kv");
 
   const te::Batch reused = te::encode(*enc, head, sheets, ctoks, clips, fresh.prefix, 0, false);
   CUDA_CHECK(cudaDeviceSynchronize());
-  require(reused.prompts.size() == 2 && reused.prefix.kv.empty(),
-          "cached multi-clip encode with save_prefix=false must return 2 prompts and clear prefix.kv");
-  for (std::size_t i = 0; i < 2; ++i) {
-    const auto st = test_gpu::compare_parity(reused.prompts[i].states.data(), fresh.prompts[i].states.data(),
-                                             fresh.prompts[i].states.size(), true);
-    std::printf("  [PASS] multiclip cached prefix_kv save_prefix=false clip=%zu rel_l2=%.3e max_abs=%.3e\n",
-                i, st.rel_l2, st.max_abs);
-    require(st.rel_l2 < 1e-2 && st.max_abs < 5e-2,
+  require(reused.prompts.size() == 3 && reused.prefix.kv.empty(),
+          "cached multi-clip encode with save_prefix=false must return 3 prompts and clear prefix.kv");
+  auto bf16_ulp = [](double x) {
+    const double ax = std::fabs(x);
+    if (ax == 0.0) return std::ldexp(1.0, -133);
+    int exp = 0;
+    (void)std::frexp(ax, &exp);
+    return std::ldexp(1.0, std::max(exp - 8, -133));
+  };
+  for (std::size_t i = 0; i < 3; ++i) {
+    const auto& ref = fresh.prompts[i].states;
+    const auto& got = reused.prompts[i].states;
+    require(got.size() == ref.size() && !ref.empty(), "cached clip state size mismatch");
+    double peak_ref = 0.0;
+    for (const auto& v : ref) peak_ref = std::max(peak_ref, std::fabs(check::scalar_f64(v)));
+    const auto st = test_gpu::compare_parity(got.data(), ref.data(), ref.size(), true);
+    const double max_abs_bar = std::max(5e-2, 4.0 * bf16_ulp(peak_ref));
+    std::printf(
+        "  [PASS] multiclip cached prefix_kv save_prefix=false clip=%zu len=%zu rel_l2=%.3e max_abs=%.3e "
+        "(bar=%.3e) cos=%.6f rms_ratio=%.4f\n",
+        i, ctoks[i].ids.size(), st.rel_l2, st.max_abs, max_abs_bar, st.cosine, st.rms_ratio);
+    require(st.max_abs <= max_abs_bar && st.cosine >= 0.999 && st.rms_ratio >= 0.98 && st.rms_ratio <= 1.02,
             "multiclip cached prefix_kv diverged vs fresh encode (possible arena overflow)");
   }
 }

@@ -1,12 +1,12 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "models/common/blob_store.h"
 #include "models/common/resample.h"
-#include "models/common/tokenizer.h"
 #include "models/h3/audio_vae.h"
 #include "models/h3/refmod.h"
 #include "serve.h"
+#include "text/tokenizer.h"
 
 #include <httplib.h>
 
@@ -104,7 +104,7 @@ void fuzz_tokenizer_corpus(const fs::path& dir) {
   const auto seeds = list_seeds(dir);
   for (const fs::path& seed : seeds) {
     if (seed.filename().string().starts_with("valid_")) {
-      const text_encoder::Tokenizer tok(seed);
+      const text::Tokenizer tok(seed);
       const std::vector<std::string> adversarial = {
           "",
           std::string("\x00\x01\x02\xFF\xFE\x80", 6),
@@ -119,7 +119,7 @@ void fuzz_tokenizer_corpus(const fs::path& dir) {
       }
     } else {
       const std::string err = check::error_of([&] {
-        const text_encoder::Tokenizer tok(seed);
+        const text::Tokenizer tok(seed);
         (void)tok.encode("hello");
       });
       require(!err.empty(), "corrupt tokenizer seed must throw cleanly: " + seed.filename().string());

@@ -1,6 +1,6 @@
 ---
 name: tela
-version: 0.5.26
+version: 0.6.0
 description: Run bare-metal multi-model video, audio, high-resolution image generation, multi-ref image editing, and 2D/3D upscaling with sfumato-ai/tela. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (image-edit, upscale, low-vram-ram, serve, quantize).
 ---
 
@@ -50,9 +50,9 @@ Universal `tela render` flags:
 | `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load LoRA (repeatable); `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters; duplicate `--lora` files are automatically deduplicated (last wins) with a warning — raise `:<strength>` (e.g. `--lora <file>:2.0`) instead of passing the same file twice |
 | `-i` / `--input` / `--ref <path[:size\|:match\|:max][:w<spec>][:prompt]>` | Repeatable image, video, or audio input/reference (`-i`/`--input` aliases `--ref`); image-only `:match`/`:max` cap area/short edge without upscaling; `:w<spec>` scopes to 0-based windows; `:prompt` sends image/video to Qwen3-VL only (skipping VAE + DiT rows) |
 | `--dial <name\|path>[:strength[:hold]]` | Training-free steering vector (`dials/` then `loras/dials/`; `:hold` orthogonalizes other dials; `none` clears) |
-| `--controlnet <file[:strength[:start[:end]]]\|off\|none>` / `--control <image\|video\|off\|none>` | Model-agnostic ControlNet weights (`model_patches/`, defaults `1.0:0.0:1.0`) and guide media (video or still; supported models only, currently MiniMax-H3 video INT8/BF16) |
+| `--controlnet <file[:strength[:start[:end]]]\|off\|none>` / `--control <image\|video\|off\|none>` | Model-agnostic ControlNet weights (`model_patches/`, defaults `1.0:0.0:1.0`) and guide media (video or still; MiniMax-H3 video INT8/BF16, auto-streams non-resident blocks via disjoint `Ring` on 8–24 GiB GPUs) |
 | `--upscaler <name\|path\|off>[:x<f>][:quant=auto\|int8\|bf16\|fp16][:vae=<p>][:<k>=<v>]` | Standalone or chained 2D/3D upscaler (`relayvsr`, `relayvsr-x2`, `relayvsr-x4`, `seedvr2`, `seedvr2-7b`); standalone omits `--checkpoint`/`--prompt` and preserves native FPS + audio |
-| `--latent-upscaler <name\|path\|none>[:<S1>+<S2>\|:denoise=<d>][:steps=<n>][:sampler=<name>][:size=<WxH>\|:x<f>]` | Two-stage H3 latent upscaler (`latent_upscale_models/`), same-size `none:denoise=<d>` refine, or auto-detected TaoMate-RefVSR 2K upsampler |
+| `--latent-upscaler <name\|path\|none>[:<S1>+<S2>\|:denoise=<d>][:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>][:size=<WxH>\|:x<f>]` | Two-stage H3 latent upscaler (`latent_upscale_models/`), same-size `none:denoise=<d>` refine, optional stage-2 `:spark-warmup=<0..1>`, or auto-detected TaoMate-RefVSR 2K upsampler |
 | `--spectral [off\|on\|speed][:<delta>[:<min_scale>]\|:<schedule>]` | Coarse-to-fine DCT diffusion (`speed` also shrinks dense refs on coarse steps when `>= 10%` of tokens) |
 | `--prompt <text\|@file>` | Prompt text or `@/abs/prompt.txt` (CLI only; HTTP endpoints take literal strings) |
 | `--size <WxH\|Xmp>` / `--frames <N>` | Output resolution (multiples of 32 on H3, multiples of 16 on Ideogram 4.6) and frame count (`1` for stills) |
@@ -70,6 +70,7 @@ Universal `tela render` flags:
 | `-o <path>` / `--name <tmpl>` / `--seed <N\|-1\|random>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to random (`0`, `-1`, or `random` pick a random 32-bit seed; pass `>= 1` for deterministic) |
 | `--video-codec <libx264\|h264_nvenc\|auto>` / `--video-preset <preset>` | H.264 encoder and speed preset for `.mp4` output; defaults to bit-exact `libx264`. For fast GPU encoding, use `--video-codec h264_nvenc --video-preset p4` at `47.23 dB` PSNR vs `libx264`, or `auto` for NVENC with `libx264` fallback |
 | `--metadata <embed\|sidecar\|none>` / `--from <file>` | Control replayable `RenderSpec` metadata (`embed` default inside PNG/MP4/safetensors, `sidecar` `<out>.json`, or `none` for clean uploads); `--from <file>` recreates a render 1:1 with any explicit CLI flags overriding loaded fields |
+| `--residency <keep\|park>` / `--one-shot [on\|off]` / `--reset` / `--prompt-refs <csv\|none>` | Override DiT stage residency (`keep`/`park`), toggle single-render weight release (`--one-shot`), clear earlier preset/CLI flags (`--reset`), or scope prompt-only ref indices (`s<idx>`/`g<idx>`) |
 
 ## Model roots & direct URL downloads
 
@@ -108,4 +109,4 @@ Environment variables (CLI flags always override env):
 
 - `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `HF_HUB_CACHE` / `HF_HOME` (`~/.cache/huggingface/hub`, `off` disables), `TELA_CACHE` (`~/.cache/tela`)
 - `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME` (`%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`), `TELA_OVERWRITE` (`0`)
-- `TELA_CRF` (`16`, `0..51`), `TELA_VIDEO_CODEC` (`libx264`, `h264_nvenc`, or `auto`), `TELA_VIDEO_PRESET` (`p1..p7` or `x264` preset), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR` (`$TELA_CACHE/spill`), `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`; `on` in `serve`), `TELA_STRICT_FASTPATH` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `TELA_OFFLINE` (`0`, disable URL downloads), `HF_ENDPOINT` (`https://huggingface.co`), `TELA_RECIPES` (`presets/recipes.json`), `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` / `CIVITAI_TOKEN` (optional gated URL auth), `NO_COLOR`
+- `TELA_CRF` (`16`, `0..51`), `TELA_VIDEO_CODEC` (`libx264`, `h264_nvenc`, or `auto`), `TELA_VIDEO_PRESET` (`p1..p7` or `x264` preset), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_HOST_PIN_LIMIT_MB` (OS pin limit; legacy `H3_HOST_PIN_LIMIT_MB`), `TELA_SPILL_DIR` (`$TELA_CACHE/spill`), `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`; `on` in `serve`), `TELA_STRICT_FASTPATH` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `TELA_OFFLINE` (`0`, disable URL downloads), `HF_ENDPOINT` (`https://huggingface.co`), `TELA_RECIPES` (`presets/recipes.json`), `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` / `CIVITAI_TOKEN` (optional gated URL auth), `NO_COLOR`

@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
@@ -8,7 +8,7 @@
 #include "models/common/horizon_basis.h"
 #include "models/h3/config.h"
 #include "models/h3/step_head.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

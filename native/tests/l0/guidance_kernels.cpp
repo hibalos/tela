@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"

@@ -2,6 +2,7 @@
 #include "models/h3/dit_weights_internal.h"
 #include "tela/engine.h"
 
+#include "core/capacity.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
@@ -137,6 +138,7 @@ struct LayerPayload {
   std::span<const std::byte> weight, scale, scale2, smooth, lora_up, lora_down;
   int rank = 0;
   int group_size = 0;
+  std::vector<float> int8_scales;
 };
 
 struct StagingBufs {
@@ -247,9 +249,16 @@ std::optional<std::string_view> detect_h3_quant_prefix(const Safetensors& file, 
 
 LayerPayload inspect_int8_layer(const Safetensors& file, const std::string& pfx, const quant::LinearSpec& sp) {
   const TensorView& w = expect_tensor(file, pfx + ".weight", Dtype::i8, {sp.rows, sp.cols});
-  const TensorView& ws = expect_tensor(file, pfx + ".weight_scale", Dtype::f32, {sp.rows, 1});
+  const TensorView& ws = quant::check_int8_row_scales(file, pfx, sp.rows);
   quant::verify_convrot_256(file, pfx, sp.cols);
-  return {linear::Format::int8, view_bytes(w), view_bytes(ws), {}, {}, {}, {}, 0, 256};
+  const bool direct_row_f32 = ws.dtype == Dtype::f32 && ws.bytes == std::size_t(sp.rows) * sizeof(float);
+  LayerPayload out{linear::Format::int8, view_bytes(w), direct_row_f32 ? view_bytes(ws) : std::span<const std::byte>{},
+                   {}, {}, {}, {}, 0, 256};
+  if (!direct_row_f32) {
+    out.int8_scales.resize(static_cast<std::size_t>(sp.rows));
+    quant::read_int8_row_scales(file, pfx, sp.rows, out.int8_scales.data());
+  }
+  return out;
 }
 
 LayerPayload inspect_w4a4_layer(const Safetensors& file, const std::filesystem::path& path, const std::string& pfx,
@@ -380,7 +389,14 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
   if (p.format == linear::Format::int8) {
     linear::Weight out = detail::wrap_weight(out_mem, linear::Format::int8, sp.rows, sp.cols);
     enqueue_codes(out.codes);
-    if (!borrow.scale) batch.push_back({out.scale, slice(p.scale)});
+    if (!borrow.scale) {
+      const ByteSource sc_src =
+          !p.int8_scales.empty()
+              ? ByteSource{reinterpret_cast<const std::byte*>(p.int8_scales.data()),
+                           p.int8_scales.size() * sizeof(float), nullptr, 0}
+              : slice(p.scale);
+      batch.push_back({out.scale, sc_src});
+    }
     detail::upload_batch(l, batch);
     return out;
   }
@@ -663,8 +679,14 @@ struct CalibSession {
       const detail::ResolvedTensor rw = detail::resolve_tensor(l, rel + ".weight");
       const detail::ResolvedTensor rs = detail::resolve_tensor(l, rel + ".weight_scale");
       if (!rw.swap_row_halves && !rs.swap_row_halves) {
-        const LayerPayload payload{linear::Format::int8, view_bytes(rw.file->at(rw.name)),
-                                   view_bytes(rs.file->at(rs.name)), {}, {}, {}, {}, 0, 256};
+        const std::string stem = rs.name.ends_with(".weight_scale")
+                                     ? rs.name.substr(0, rs.name.size() - std::string_view(".weight_scale").size())
+                                     : rel;
+        std::vector<float> expanded;
+        const std::span<const std::byte> sc_bytes =
+            quant::read_int8_row_scale_bytes(*rs.file, stem, sp.rows, expanded);
+        const LayerPayload payload{linear::Format::int8, view_bytes(rw.file->at(rw.name)), sc_bytes, {}, {}, {}, {}, 0,
+                                   256};
         return emit_host(l, sp, payload, out_mem, writer);
       }
     }
@@ -890,7 +912,7 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
       false, false, expected_branch_bytes, branch_non_block_bytes);
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);
-  if (os::plan_host_tier(src_owner->total_bytes(), 0, vram::probe_host_budget(model.heap.device())) ==
+  if (os::plan_host_tier(src_owner->total_bytes(), 0, cuda::probe_host_budget(model.heap.device())) ==
       os::HostTier::disk) {
     src_owner->advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);
@@ -1227,10 +1249,6 @@ std::pair<std::vector<float>, std::vector<__nv_bfloat16>> HessianSource::load_la
   for (int c = 0; c < expected_dim; ++c)
     scales[std::size_t(c)] = __float2bfloat16_rn(static_cast<float>(std::sqrt(std::max(diag_v[std::size_t(c)], 1e-12))));
   return {std::move(v_tri), std::move(scales)};
-}
-
-std::vector<float> HessianSource::load_tri(std::string_view layer_prefix, int expected_dim, float av_lambda) const {
-  return load_layer(layer_prefix, expected_dim, av_lambda).first;
 }
 
 std::vector<__nv_bfloat16> HessianSource::load_av_act_scales(std::string_view layer_prefix, int expected_dim,

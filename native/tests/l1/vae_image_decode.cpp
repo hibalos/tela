@@ -1,5 +1,6 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "models/h3/image_vae.h"
@@ -89,7 +90,8 @@ int main() {
       auto dec = vae::ImageDecoder::load(ms.path);
       const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
       require(dec->num_layers() == 24 && dec->dim() == 1024, "unexpected ImageDecoder arch");
-      std::printf("\n=== %s (%s, 24L x 1024d, loaded in %.1f ms) ===\n", ms.tag, ms.path.filename().c_str(), load_ms);
+      std::printf("\n=== %s (%s, 24L x 1024d, loaded in %.1f ms) ===\n", ms.tag,
+                  parse::utf8_from_path(ms.path.filename()).c_str(), load_ms);
 
       for (const Case& c : k_cases) {
         const Safetensors st(ab_dir / c.latent_file);

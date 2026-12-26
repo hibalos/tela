@@ -1,11 +1,10 @@
-#include "check.h"
 #include "core/check.h"
-#include "int8_oracle.h"
+#include "common/int8_oracle.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
-#include "nvfp4_oracle.h"
-#include "test_gpu_utils.h"
+#include "common/nvfp4_oracle.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 

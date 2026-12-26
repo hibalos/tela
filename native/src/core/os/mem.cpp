@@ -1,21 +1,27 @@
 #include "core/os.h"
 
+#include "core/checked.h"
+#include "core/parse.h"
+
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <format>
 #include <fstream>
 #include <limits>
 #include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #  include <immintrin.h>
@@ -32,6 +38,7 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <dxgi1_4.h>
 #else
 #  include <sys/mman.h>
 #  include <unistd.h>
@@ -57,18 +64,12 @@ std::optional<std::size_t> parse_env_mb_bytes(const char* name) noexcept {
   return static_cast<std::size_t>(mb) << 20;
 }
 
-constexpr std::size_t k_ram_budget_unset = std::numeric_limits<std::size_t>::max();
-std::atomic<std::size_t> g_host_ram_budget_bytes{k_ram_budget_unset};
-
 std::optional<std::size_t> parse_budget_env_str(std::string_view raw) noexcept {
-  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
-  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+  raw = parse::trim(raw);
   if (raw.empty()) return std::nullopt;
-  std::string low(raw);
-  for (char& c : low)
-    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  const std::string low = parse::ascii_lower(raw);
   if (low == "auto") return std::size_t(0);
-  std::size_t mult = std::size_t(1) << 30;
+  std::size_t mult = 0;
   std::string_view num = low;
   if (num.ends_with("gib")) { mult = std::size_t(1) << 30; num.remove_suffix(3); }
   else if (num.ends_with("gb")) { mult = std::size_t(1) << 30; num.remove_suffix(2); }
@@ -78,19 +79,13 @@ std::optional<std::size_t> parse_budget_env_str(std::string_view raw) noexcept {
   else if (num.ends_with("m")) { mult = std::size_t(1) << 20; num.remove_suffix(1); }
   else return std::nullopt;
   if (num.empty()) return std::nullopt;
+  const std::string num_s(num);
   char* end = nullptr;
-  const std::string buf(num);
-  const double v = std::strtod(buf.c_str(), &end);
-  if (!end || *end != '\0' || !(v > 0.0) || !std::isfinite(v)) return std::nullopt;
+  const double v = std::strtod(num_s.c_str(), &end);
+  if (!end || end == num_s.c_str() || *end != '\0' || !(v > 0.0) || !std::isfinite(v)) return std::nullopt;
   const double bytes = v * static_cast<double>(mult);
-  if (bytes >= static_cast<double>(std::numeric_limits<std::size_t>::max())) return std::numeric_limits<std::size_t>::max();
-  return static_cast<std::size_t>(bytes);
-}
-
-std::size_t host_mem_override_bytes() noexcept {
-  const std::size_t explicit_bytes = g_host_ram_budget_bytes.load(std::memory_order_acquire);
-  if (explicit_bytes != k_ram_budget_unset) return explicit_bytes;
-  return host_ram_env_bytes();
+  constexpr double k_lim = static_cast<double>(std::numeric_limits<std::size_t>::max() / 2 + 1) * 2.0;
+  return bytes >= k_lim ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(bytes);
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -184,47 +179,61 @@ void copy_nt_sse2(std::byte* d, const std::byte* s, std::size_t n) noexcept {
 }
 #endif
 
+std::optional<std::size_t> parse_u64(std::string_view sv) noexcept {
+  sv = parse::trim(sv);
+  if (sv.empty() || sv.front() < '0' || sv.front() > '9') return std::nullopt;
+  std::size_t val = 0;
+  const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+  return (ec == std::errc{} && ptr == sv.data() + sv.size()) ? std::optional<std::size_t>(val) : std::nullopt;
+}
+
 std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
   try {
     std::ifstream in(path);
-    std::string tok;
-    if (!(in >> tok) || tok == "max") return std::nullopt;
-    char* end = nullptr;
-    const unsigned long long val = std::strtoull(tok.c_str(), &end, 10);
-    if (end == tok.c_str() || *end != 0) return std::nullopt;
-    return static_cast<std::size_t>(val);
-  } catch (...) {
-    return std::nullopt;
-  }
+    std::string line, extra;
+    if (!std::getline(in, line)) return std::nullopt;
+    while (std::getline(in, extra)) if (!parse::trim(extra).empty()) return std::nullopt;
+    return parse_u64(line);
+  } catch (...) { return std::nullopt; }
 }
 
-std::size_t read_cgroup_stat_field(const fs::path& path, const char* field) noexcept {
+std::size_t read_cgroup_reclaimable_file(const fs::path& path, bool is_v2) noexcept {
   try {
     std::ifstream in(path);
-    std::string key;
-    unsigned long long val = 0;
-    while (in >> key >> val) {
-      if (key == field) return static_cast<std::size_t>(val);
+    std::optional<std::size_t> ti, ta, td, tw;
+    std::size_t li = 0, la = 0, ld = 0, lw = 0;
+    for (std::string line; std::getline(in, line);) {
+      const std::string_view sv = parse::trim(line);
+      const std::size_t sp = sv.find_first_of(" \t");
+      if (sp == std::string_view::npos) continue;
+      const std::string_view k = sv.substr(0, sp);
+      const std::size_t v = parse_u64(sv.substr(sp + 1)).value_or(0);
+      if (!is_v2 && k == "total_inactive_file") ti = v; else if (!is_v2 && k == "total_active_file") ta = v;
+      else if (!is_v2 && k == "total_dirty") td = v; else if (!is_v2 && k == "total_writeback") tw = v;
+      else if (k == "inactive_file") li = v; else if (k == "active_file") la = v;
+      else if (k == (is_v2 ? "file_dirty" : "dirty")) ld = v;
+      else if (k == (is_v2 ? "file_writeback" : "writeback")) lw = v;
     }
-  } catch (...) {
-  }
-  return 0;
+    return vram::sat_sub(vram::sat_add(ti.value_or(li), ta.value_or(la)),
+                         vram::sat_add(td.value_or(ld), tw.value_or(lw)));
+  } catch (...) { return 0; }
 }
 
-std::size_t read_cgroup_v1_inactive_file(const fs::path& path) noexcept {
-  try {
-    std::ifstream in(path);
-    std::string key;
-    unsigned long long val = 0;
-    std::size_t fallback = 0;
-    while (in >> key >> val) {
-      if (key == "total_inactive_file") return static_cast<std::size_t>(val);
-      if (key == "inactive_file") fallback = static_cast<std::size_t>(val);
+bool cgroup_chain(const fs::path& root, std::string_view rel, std::vector<fs::path>& dirs) {
+  while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n' || rel.back() == '/')) rel.remove_suffix(1);
+  dirs.clear();
+  dirs.push_back(root);
+  for (std::size_t pos = 0; pos < rel.size();) {
+    const std::size_t slash = rel.find('/', pos);
+    const std::string_view part = slash == std::string_view::npos ? rel.substr(pos) : rel.substr(pos, slash - pos);
+    if (!part.empty() && part != ".") {
+      if (part == ".." || dirs.size() >= 64) return false;
+      dirs.push_back(dirs.back() / part);
     }
-    return fallback;
-  } catch (...) {
+    if (slash == std::string_view::npos) break;
+    pos = slash + 1;
   }
-  return 0;
+  return true;
 }
 
 bool cgroup_controllers_has_memory(std::string_view controllers) noexcept {
@@ -251,21 +260,30 @@ std::size_t round_up_page_checked(std::size_t bytes) {
 }
 
 struct LinuxMemInfo {
-  std::size_t total = 0;
-  std::size_t available = 0;
+  std::size_t total = 0, available = 0, cma_total = 0, cma_free = 0;
+  bool has_cma_total = false;
+  std::optional<std::size_t> commit_limit, committed;
 };
 
 LinuxMemInfo read_proc_meminfo() noexcept {
   LinuxMemInfo info;
   try {
     std::ifstream in("/proc/meminfo");
+    std::size_t mem_free = 0;
+    bool has_avail = false;
     for (std::string line; std::getline(in, line);) {
       if (line.rfind("MemTotal:", 0) == 0) info.total = std::strtoull(line.c_str() + 9, nullptr, 10) * 1024ULL;
-      else if (line.rfind("MemAvailable:", 0) == 0) info.available = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-      if (info.total > 0 && info.available > 0) break;
+      else if (line.rfind("MemAvailable:", 0) == 0) { info.available = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL; has_avail = true; }
+      else if (line.rfind("MemFree:", 0) == 0) mem_free = std::strtoull(line.c_str() + 8, nullptr, 10) * 1024ULL;
+      else if (line.rfind("CmaTotal:", 0) == 0) {
+        const detail::CmaMemInfo cma = detail::parse_proc_meminfo_cma_bytes(line);
+        if (cma.has_total) { info.cma_total = cma.total_bytes; info.has_cma_total = true; }
+      } else if (line.rfind("CmaFree:", 0) == 0) info.cma_free = detail::parse_proc_meminfo_cma_bytes(line).free_bytes;
+      else if (line.rfind("CommitLimit:", 0) == 0) info.commit_limit = std::strtoull(line.c_str() + 12, nullptr, 10) * 1024ULL;
+      else if (line.rfind("Committed_AS:", 0) == 0) info.committed = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
     }
-  } catch (...) {
-  }
+    if (!has_avail) info.available = mem_free;
+  } catch (...) {}
   return info;
 }
 
@@ -386,6 +404,67 @@ std::size_t query_reclaimable_ws_bytes() noexcept {
   return shared > k_dll_allowance_bytes ? (shared - k_dll_allowance_bytes) : 0;
 }
 
+// NT SystemPageFileInformationEx (144) SYSTEM_PAGEFILE_INFORMATION_EX ABI layout (x64 sizeof == 40).
+struct PagefileInfoEx {
+  ULONG next_entry_offset, total_size;
+  ULONG total_in_use;         // dead-wiring-ok: nt-abi-layout
+  ULONG peak_usage;           // dead-wiring-ok: nt-abi-layout
+  USHORT name_length;
+  USHORT name_maximum_length; // dead-wiring-ok: nt-abi-layout
+  PWSTR name_buffer;
+  ULONG minimum_size;         // dead-wiring-ok: nt-abi-layout
+  ULONG maximum_size;
+};
+#  ifdef _WIN64
+static_assert(sizeof(PagefileInfoEx) == 40 && offsetof(PagefileInfoEx, name_buffer) == 24 &&
+              offsetof(PagefileInfoEx, maximum_size) == 36);
+#  endif
+
+bool job_limits_memory() noexcept {
+  BOOL in_job = FALSE;
+  if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) return true;
+  if (!in_job) return false;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr))
+    return true;
+  return (limits.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY)) != 0;
+}
+
+std::optional<detail::Pagefile> parse_pagefile(const PagefileInfoEx& e, const std::byte* buf, std::size_t n) noexcept {
+  const auto at = reinterpret_cast<std::uintptr_t>(e.name_buffer), base = reinterpret_cast<std::uintptr_t>(buf);
+  if (at < base || at - base > n || e.name_length > n - (at - base)) return std::nullopt;
+  const auto drive = detail::pagefile_drive(std::wstring_view(e.name_buffer, e.name_length / sizeof(wchar_t)));
+  if (!drive) return std::nullopt;
+  const wchar_t root[] = {*drive, L':', L'\\', L'\0'};
+  ULARGE_INTEGER free_b{};
+  if (!GetDiskFreeSpaceExW(root, nullptr, nullptr, &free_b)) return std::nullopt;
+  const std::size_t pg = page_size_bytes();
+  return detail::Pagefile{std::size_t(e.total_size) * pg, std::size_t(e.maximum_size) * pg, std::size_t(free_b.QuadPart), *drive};
+}
+
+std::size_t query_pagefile_growth_bytes() noexcept {
+  if (job_limits_memory()) return 0;
+  using Fn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+  static const Fn nt_query = []() noexcept -> Fn {
+    HMODULE m = GetModuleHandleW(L"ntdll.dll");
+    return m ? reinterpret_cast<Fn>(GetProcAddress(m, "NtQuerySystemInformation")) : nullptr;
+  }();
+  if (!nt_query) return 0;
+  alignas(8) std::byte buf[4096];
+  ULONG ret = 0;
+  if (nt_query(144UL, buf, sizeof(buf), &ret) < 0 || ret > sizeof(buf)) return 0;
+  std::array<detail::Pagefile, 16> files{};
+  std::size_t count = 0;
+  for (std::size_t off = 0; count < files.size() && off + sizeof(PagefileInfoEx) <= ret;) {
+    PagefileInfoEx e{};
+    std::memcpy(&e, buf + off, sizeof(e));
+    if (const auto f = parse_pagefile(e, buf, ret)) files[count++] = *f;
+    if (e.next_entry_offset == 0) break;
+    off += e.next_entry_offset;
+  }
+  return detail::pagefile_growth_bytes(std::span(files.data(), count));
+}
+
 std::string win_alloc_error(const char* fn, std::size_t bytes) {
   const DWORD err = GetLastError();
   MEMORYSTATUSEX st{};
@@ -431,9 +510,10 @@ void* alloc_host_huge(std::size_t bytes) {
   if (base + span > start + mapped)
     ::munmap(reinterpret_cast<void*>(start + mapped), (base + span) - (start + mapped));
   void* ptr = reinterpret_cast<void*>(start);
-  // Gate MADV_HUGEPAGE on free >=2 MiB buddy blocks so THP defrag=[madvise] never stalls.
+  // Gate MADV_HUGEPAGE on a translating GPU IOMMU + free >=2 MiB buddy blocks so THP defrag=[madvise] never stalls.
   constexpr std::size_t k_buddy_headroom_bytes = std::size_t(512) << 20;
   const bool use_huge =
+      has_translating_gpu_iommu() &&
       mapped <= std::numeric_limits<std::size_t>::max() - k_buddy_headroom_bytes &&
       free_huge_buddy_bytes() >= mapped + k_buddy_headroom_bytes;
 #ifdef MADV_NOHUGEPAGE
@@ -565,67 +645,67 @@ std::size_t process_private_rss_bytes() noexcept {
 #endif
 }
 
-std::size_t currently_pinned_bytes() noexcept {
-  return detail::pinned_bytes_counter().load(std::memory_order_relaxed);
-}
+namespace {
 
-HostBudget probe_host_budget(bool allow_pin) noexcept {
-  const HostMemInfo mem = host_mem_info();
-  const auto explicit_limit = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB");
-  const std::size_t pinned = currently_pinned_bytes();
-  const std::size_t static_limit = explicit_limit.value_or(host_pin_limit_for_total(mem.total_bytes, k_is_windows));
-  return {
-      .total_bytes = mem.total_bytes,
-      .avail_bytes = mem.effective_available_bytes(),
-      .pin_free_bytes = host_pin_free_bytes(mem, pinned, explicit_limit, k_is_windows),
-      .allow_pin = allow_pin && (static_limit > 0),
-  };
-}
-
-HostMemInfo host_mem_info() noexcept {
+HostCapacity read_host_capacity(bool live) noexcept {
   HostMemInfo info{};
+  detail::CgroupMemCap cg;
+  std::size_t cma_total_bytes = 0;
 #ifdef _WIN32
-  MEMORYSTATUSEX st{};
-  st.dwLength = sizeof(st);
+  MEMORYSTATUSEX st{sizeof(st)};
   if (GlobalMemoryStatusEx(&st)) {
-    info.total_bytes = static_cast<std::size_t>(st.ullTotalPhys);
-    info.commit_available_bytes = static_cast<std::size_t>(st.ullAvailPageFile);
-    const std::size_t raw_avail = static_cast<std::size_t>(st.ullAvailPhys);
-    const std::size_t reclaim = query_reclaimable_ws_bytes();
-    const std::size_t capped_reclaim =
-        info.total_bytes > raw_avail ? std::min(reclaim, info.total_bytes - raw_avail) : 0;
-    info.reclaimable_ws_bytes = capped_reclaim;
-    info.available_bytes = raw_avail + capped_reclaim;
+    info.total_bytes = std::size_t(st.ullTotalPhys);
+    info.commit_available_bytes = detail::windows_commit_available_bytes(
+        std::size_t(st.ullAvailPageFile), query_pagefile_growth_bytes());
+    const std::size_t raw = std::size_t(st.ullAvailPhys);
+    const std::size_t reclaim = live ? 0 : query_reclaimable_ws_bytes();
+    info.reclaimable_ws_bytes = info.total_bytes > raw ? std::min(reclaim, info.total_bytes - raw) : 0;
+    info.available_bytes = raw + info.reclaimable_ws_bytes;
   }
 #else
   const LinuxMemInfo lm = read_proc_meminfo();
-  info.total_bytes = lm.total;
-  info.available_bytes = lm.available;
-  info.commit_available_bytes = lm.available;
-  info.reclaimable_ws_bytes = 0;
+  cma_total_bytes = lm.cma_total;
+  const std::size_t avail_adj = detail::apply_linux_cma_free_adjustment(
+      lm.available, detail::CmaMemInfo{lm.cma_total, lm.cma_free, lm.has_cma_total});
+  info = {lm.total, avail_adj, avail_adj, 0};
 #ifdef __linux__
-  detail::CgroupMemCap cg = detail::read_cgroup_v2_mem_at("/proc/self/cgroup", "/sys/fs/cgroup");
-  if (cg.limit == std::numeric_limits<std::size_t>::max()) {
-    const std::size_t host_total = info.total_bytes > 0 ? info.total_bytes : std::numeric_limits<std::size_t>::max();
-    cg = detail::read_cgroup_v1_mem_at("/proc/self/cgroup", "/sys/fs/cgroup", host_total);
+  if (live && read_cgroup_u64("/proc/sys/vm/overcommit_memory") == 2) {
+    if (!lm.commit_limit || !lm.committed) return {};
+    info.commit_available_bytes = vram::sat_sub(*lm.commit_limit, *lm.committed);
   }
-  if (cg.limit < std::numeric_limits<std::size_t>::max()) {
-    info.total_bytes = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit) : cg.limit;
-    info.available_bytes = std::min(info.available_bytes, cg.available);
-    info.commit_available_bytes = std::min(info.commit_available_bytes, cg.available);
-  }
+  cg = detail::read_cgroup_v2_mem_at("/proc/self/cgroup", "/sys/fs/cgroup");
+  if (cg.limit == std::numeric_limits<std::size_t>::max())
+    cg = detail::read_cgroup_v1_mem_at("/proc/self/cgroup", "/sys/fs/cgroup",
+                                       info.total_bytes > 0 ? info.total_bytes : std::numeric_limits<std::size_t>::max());
 #endif
 #endif
-  if (const std::size_t over = host_mem_override_bytes(); over > 0) {
-    const std::size_t priv_rss = process_private_rss_bytes();
-    const std::size_t cap_avail = over > priv_rss ? (over - priv_rss) : 0;
-    info.total_bytes = over;
-    info.available_bytes = info.available_bytes > 0 ? std::min(info.available_bytes, cap_avail) : cap_avail;
-    info.commit_available_bytes =
-        info.commit_available_bytes > 0 ? std::min(info.commit_available_bytes, cap_avail) : cap_avail;
-    info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
-  }
-  return info;
+  return detail::finalize_host_capacity(info, cg, cma_total_bytes, host_ram_budget_bytes(),
+                                        process_private_rss_bytes(), parse_env_mb_bytes("TELA_HOST_PIN_LIMIT_MB"),
+                                        live, is_wddm_host());
+}
+
+}  // namespace
+
+HostCapacity host_capacity() noexcept { return read_host_capacity(true); }
+HostMemInfo host_mem_info() noexcept { return read_host_capacity(false).memory; }
+
+HostBudget probe_host_budget(bool allow_pin, std::optional<std::size_t> dxgi_non_local_budget_bytes) noexcept {
+  const HostCapacity cap = read_host_capacity(false);
+  const auto explicit_limit = parse_env_mb_bytes("TELA_HOST_PIN_LIMIT_MB");
+  const std::size_t pinned = currently_pinned_bytes();
+  HostMemInfo pin_mem = cap.memory;
+  if (cap.budget_cap_bytes > 0 && pin_mem.total_bytes > 0)
+    pin_mem.total_bytes = std::min(pin_mem.total_bytes, cap.budget_cap_bytes);
+  std::size_t pin_free =
+      host_pin_free_bytes(pin_mem, pinned, explicit_limit, k_is_windows, is_wsl(), dxgi_non_local_budget_bytes);
+  if (!explicit_limit.has_value()) pin_free = std::min(pin_free, vram::sat_sub(cap.pin_limit_bytes, pinned));
+  return {
+      .total_bytes = cap.memory.total_bytes,
+      .avail_bytes = cap.memory.effective_available_bytes(),
+      .pin_free_bytes = pin_free,
+      .allow_pin = allow_pin && (explicit_limit.value_or(cap.pin_limit_bytes) > 0),
+      .budget_cap_bytes = cap.budget_cap_bytes,
+  };
 }
 
 HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noexcept {
@@ -690,79 +770,19 @@ HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noex
   return out;
 }
 
-std::size_t host_mem_total_bytes() noexcept { return host_mem_info().total_bytes; }
-
-std::size_t host_mem_available_bytes() noexcept { return host_mem_info().available_bytes; }
-
-std::size_t host_ram_env_bytes() noexcept {
-  if (const auto b = parse_budget_env_str(env_var("TELA_RAM_BUDGET"))) return *b;
-  const auto parsed = parse_env_mb_bytes("H3_HOST_RAM_MB");
-  return parsed && *parsed > 0 ? *parsed : 0;
-}
-
-std::size_t host_ram_budget_bytes() noexcept { return host_mem_override_bytes(); }
-
-std::optional<std::size_t> explicit_host_ram_budget_bytes() noexcept {
-  const std::size_t v = g_host_ram_budget_bytes.load(std::memory_order_acquire);
-  return v == k_ram_budget_unset ? std::nullopt : std::optional<std::size_t>(v);
-}
-
-void set_host_ram_budget_bytes(std::size_t bytes) noexcept {
-  g_host_ram_budget_bytes.store(bytes, std::memory_order_release);
-}
-
-void clear_host_ram_budget_bytes() noexcept {
-  g_host_ram_budget_bytes.store(k_ram_budget_unset, std::memory_order_release);
-}
-
+std::size_t host_ram_env_bytes() noexcept { return parse_budget_env_str(env_var("TELA_RAM_BUDGET")).value_or(0); }
 std::size_t checked_rgb_bytes(int frames, int height, int width) {
-  if (frames <= 0 || height <= 0 || width <= 0)
-    throw std::invalid_argument("checked_rgb_bytes: dimensions must be positive");
-  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
-  const std::size_t f = static_cast<std::size_t>(frames);
-  const std::size_t h = static_cast<std::size_t>(height);
-  const std::size_t w = static_cast<std::size_t>(width);
-  if (h > k_max / w) throw std::overflow_error("checked_rgb_bytes: pixel count overflows size_t");
-  const std::size_t pixels = h * w;
-  if (pixels > k_max / 3u) throw std::overflow_error("checked_rgb_bytes: frame bytes overflow size_t");
-  const std::size_t frame_bytes = pixels * 3u;
-  if (f > k_max / frame_bytes) throw std::overflow_error("checked_rgb_bytes: clip bytes overflow size_t");
-  return f * frame_bytes;
+  if (frames <= 0 || height <= 0 || width <= 0) throw std::invalid_argument("checked_rgb_bytes: dimensions must be positive");
+  return checked::mul(frames, checked::mul(checked::mul(height, width), 3u));
 }
 
-void require_host_ram(std::size_t need_bytes, std::string_view label, const HostMemInfo* mem_override) {
-  if (need_bytes == 0) return;
-  const HostMemInfo mem = mem_override ? *mem_override : host_mem_info();
-  const std::size_t headroom = host_alloc_headroom_bytes(mem);
-  if (need_bytes <= headroom) return;
-  constexpr double k_gib = double(std::size_t(1) << 30);
-  const std::size_t reserve = host_reserve_bytes(mem.total_bytes);
-  const std::size_t eff_avail = mem.effective_available_bytes();
-  std::string msg = std::format(
-      "{}: needs {:.2f} GiB host RAM, but only {:.2f} GiB headroom is available "
-      "(available={:.2f} GiB",
-      label.empty() ? std::string_view("host allocation") : label, double(need_bytes) / k_gib,
-      double(headroom) / k_gib, double(mem.available_bytes) / k_gib);
-  if (mem.commit_available_bytes < mem.available_bytes) {
-    msg += std::format(", commit_available={:.2f} GiB, effective={:.2f} GiB",
-                       double(mem.commit_available_bytes) / k_gib, double(eff_avail) / k_gib);
-  }
-  msg += std::format(", reserve={:.2f} GiB, total={:.2f} GiB", double(reserve) / k_gib,
-                     double(mem.total_bytes) / k_gib);
-  if (const std::size_t budget = host_ram_budget_bytes(); budget > 0) {
-    msg += std::format(", --ram-budget={:.2f} GiB", double(budget) / k_gib);
-  }
-  msg += "); shorten the clip, lower resolution, use a streaming upscaler, or raise --ram-budget";
-  throw std::runtime_error(msg);
-}
-
-bool prefers_nvme_spill(std::size_t need_bytes) noexcept {
-  return plan_host_tier(need_bytes, 0, probe_host_budget(false)) == HostTier::disk;
-}
-
-bool prefers_parallel_direct() noexcept {
-#ifdef _WIN32
-  return true;
+bool prefers_nvme_spill(std::size_t need_bytes) noexcept { return plan_host_tier(need_bytes, 0, probe_host_budget(false)) == HostTier::disk; }
+bool prefers_parallel_direct() noexcept { return k_is_windows; }
+bool supports_vmm_ram_parking() noexcept { return detail::supports_vmm_ram_parking(k_is_linux, is_wsl()); }
+bool has_translating_gpu_iommu() noexcept {
+#if defined(__linux__)
+  static const bool has_translating = detail::sysfs_gpu_iommu_is_translating("/sys/bus/pci/devices");
+  return has_translating;
 #else
   return false;
 #endif
@@ -770,115 +790,193 @@ bool prefers_parallel_direct() noexcept {
 
 namespace detail {
 
-std::atomic<std::size_t>& pinned_bytes_counter() noexcept {
-  static std::atomic<std::size_t> g_pinned_bytes{0};
-  return g_pinned_bytes;
+HostCapacity finalize_host_capacity(HostMemInfo info, const CgroupMemCap& cg, std::size_t cma_total_bytes,
+                                    std::size_t budget_cap_bytes, std::size_t process_rss_bytes,
+                                    std::optional<std::size_t> pin_limit_override_bytes, bool live,
+                                    bool wddm_host) noexcept {
+  HostCapacity host{};
+  const std::size_t host_raw_total = info.total_bytes;
+  if (cg.limit < std::numeric_limits<std::size_t>::max()) {
+    host.cgroup_available_bytes = cg.available;
+    if (!live) {
+      info.total_bytes = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit) : cg.limit;
+      const std::size_t max_avail = std::min(info.total_bytes, cg.available);
+      info.available_bytes = std::min(info.available_bytes, max_avail);
+      info.commit_available_bytes = std::min(info.commit_available_bytes, max_avail);
+      info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
+    }
+  }
+  if (budget_cap_bytes > 0) {
+    host.budget_cap_bytes = budget_cap_bytes;
+    if (!live) apply_ram_budget_cap(info, vram::sat_sub(budget_cap_bytes, process_rss_bytes));
+  }
+  const std::size_t cg_tot = info.total_bytes > 0
+                                 ? std::min(info.total_bytes, cg.limit)
+                                 : (cg.limit < std::numeric_limits<std::size_t>::max() ? cg.limit : 0);
+  const std::size_t eff_tot =
+      (host.budget_cap_bytes > 0 && cg_tot > 0) ? std::min(cg_tot, host.budget_cap_bytes) : cg_tot;
+  const bool host_total_known = host_raw_total > 0 || cg_tot > 0;
+  const std::size_t non_cma_host = host_raw_total > 0 ? pin_limit_base_bytes(host_raw_total, cma_total_bytes) : eff_tot;
+  const std::size_t pin_base = host_total_known ? std::min(non_cma_host, eff_tot) : 0;
+  if (pin_limit_override_bytes.has_value()) {
+    host.pin_limit_bytes = *pin_limit_override_bytes;
+  } else if (!host_total_known) {
+    host.pin_limit_bytes = std::numeric_limits<std::size_t>::max();
+  } else {
+    host.pin_limit_bytes = pin_base == 0 ? 0 : host_pin_limit_for_total(pin_base, wddm_host);
+  }
+  host.pin_headroom_bytes = host_reserve_bytes(eff_tot);
+  host.memory = info;
+  return host;
+}
+
+CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept {
+  constexpr std::size_t k_max_kib = std::numeric_limits<std::size_t>::max() / 1024u;
+  auto parse_kib = [&](std::string_view rest) noexcept -> std::optional<std::size_t> {
+    const std::string_view trimmed = parse::trim(rest);
+    const std::size_t sp = trimmed.find_first_of(" \t");
+    if (const auto kib = parse_u64(sp == std::string_view::npos ? trimmed : trimmed.substr(0, sp))) {
+      return *kib > k_max_kib ? std::numeric_limits<std::size_t>::max() : (*kib * 1024u);
+    }
+    return std::nullopt;
+  };
+  CmaMemInfo out{};
+  for (std::size_t pos = 0; pos < meminfo.size();) {
+    const std::size_t nl = meminfo.find('\n', pos);
+    std::string_view line = meminfo.substr(pos, (nl == std::string_view::npos ? meminfo.size() : nl) - pos);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.starts_with("CmaTotal:")) {
+      if (const auto bytes = parse_kib(line.substr(9))) {
+        out.total_bytes = *bytes;
+        out.has_total = true;
+      }
+    } else if (line.starts_with("CmaFree:")) {
+      if (const auto bytes = parse_kib(line.substr(8))) out.free_bytes = *bytes;
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+  }
+  return out;
+}
+
+std::optional<wchar_t> pagefile_drive(std::wstring_view nt_path) noexcept {
+  const std::size_t c = nt_path.find(L":\\");
+  if (c == std::wstring_view::npos || c == 0 || (c >= 2 && nt_path[c - 2] != L'\\')) return std::nullopt;
+  const wchar_t ch = nt_path[c - 1];
+  if (ch >= L'a' && ch <= L'z') return static_cast<wchar_t>(ch - L'a' + L'A');
+  return (ch >= L'A' && ch <= L'Z') ? std::optional<wchar_t>(ch) : std::nullopt;
+}
+
+std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept {
+  std::size_t growth = 0;
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    const wchar_t drv = files[i].drive;
+    auto same = [drv](const Pagefile& f) noexcept { return f.drive == drv; };
+    if (std::any_of(files.begin(), files.begin() + std::ptrdiff_t(i), same)) continue;
+    std::size_t room = 0;
+    for (const Pagefile& f : files.subspan(i)) if (same(f)) room = vram::sat_add(room, vram::sat_sub(f.max_bytes, f.size_bytes));
+    growth = vram::sat_add(growth, std::min(room, vram::sat_sub(files[i].drive_free_bytes, k_pagefile_reserve_bytes)));
+  }
+  return growth;
 }
 
 CgroupMemCap read_cgroup_v2_mem_at(const fs::path& proc_cgroup_path, const fs::path& cgroup_root) noexcept {
   CgroupMemCap cap;
   try {
     std::ifstream cg(proc_cgroup_path);
-    if (!cg) return cap;
     std::string rel;
     bool found = false;
     for (std::string line; std::getline(cg, line);) {
-      if (line.rfind("0::", 0) == 0) {
-        rel = line.substr(3);
-        found = true;
-        break;
-      }
+      if (line.rfind("0::", 0) == 0) { rel = line.substr(3); found = true; break; }
     }
-    if (!found) return cap;
-    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
-    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
-    fs::path dir = rel.empty() ? cgroup_root : (cgroup_root / rel);
-    for (int depth = 0; depth < 64; ++depth) {
-      if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
-        cap.limit = std::min(cap.limit, *lim);
-        const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
-        const std::size_t inactive_file = read_cgroup_stat_field(dir / "memory.stat", "inactive_file");
-        const std::size_t free_part = *lim > cur ? *lim - cur : std::size_t(0);
-        const std::size_t avail =
-            inactive_file >= *lim - free_part ? *lim : (free_part + inactive_file);
-        cap.available = std::min(cap.available, avail);
-      }
-      if (dir == cgroup_root) break;
-      const fs::path parent = dir.parent_path();
-      if (parent.empty() || parent == dir) break;
-      dir = parent;
+    std::vector<fs::path> dirs;
+    if (!found || !cgroup_chain(cgroup_root, rel, dirs)) return cap;
+    for (std::size_t i = dirs.size(); i > 0; --i) {
+      const fs::path& dir = dirs[i - 1];
+      auto lim = read_cgroup_u64(dir / "memory.max");
+      if (const auto high = read_cgroup_u64(dir / "memory.high")) lim = lim ? std::min(*lim, *high) : high;
+      if (!lim) continue;
+      cap.limit = std::min(cap.limit, *lim);
+      const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
+      const std::size_t reclaim = read_cgroup_reclaimable_file(dir / "memory.stat", true);
+      cap.available = std::min(cap.available, vram::sat_sub(*lim, vram::sat_sub(cur, reclaim)));
     }
-  } catch (...) {
-  }
+  } catch (...) {}
   return cap;
 }
 
 CgroupMemCap read_cgroup_v1_mem_at(const fs::path& proc_cgroup_path, const fs::path& cgroup_root,
                                    std::size_t host_total_bytes) noexcept {
   CgroupMemCap cap;
-  constexpr std::size_t k_unlimited_sentinel = std::size_t(1) << 60;
+  constexpr std::size_t k_unlimited = std::size_t(1) << 60;
   try {
     std::ifstream cg(proc_cgroup_path);
-    if (!cg) return cap;
     std::string rel;
     bool found = false;
     for (std::string line; std::getline(cg, line);) {
-      const std::size_t c1 = line.find(':');
-      if (c1 == std::string::npos) continue;
-      const std::size_t c2 = line.find(':', c1 + 1);
-      if (c2 == std::string::npos) continue;
-      const std::string_view ctrls(line.data() + c1 + 1, c2 - c1 - 1);
-      if (cgroup_controllers_has_memory(ctrls)) {
+      const std::size_t c1 = line.find(':'), c2 = c1 == std::string::npos ? std::string::npos : line.find(':', c1 + 1);
+      if (c2 != std::string::npos && cgroup_controllers_has_memory(std::string_view(line.data() + c1 + 1, c2 - c1 - 1))) {
         rel = line.substr(c2 + 1);
         found = true;
         break;
       }
     }
     if (!found) return cap;
-    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
-    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
     std::error_code ec;
     fs::path root_dir = cgroup_root / "memory";
     if (!fs::is_directory(root_dir, ec) || ec) root_dir = cgroup_root;
-    fs::path dir = rel.empty() ? root_dir : (root_dir / rel);
-    for (int depth = 0; depth < 64; ++depth) {
-      if (const auto lim = read_cgroup_u64(dir / "memory.limit_in_bytes")) {
-        if (*lim > 0 && *lim < k_unlimited_sentinel && *lim < host_total_bytes) {
-          cap.limit = std::min(cap.limit, *lim);
-          const std::size_t cur = read_cgroup_u64(dir / "memory.usage_in_bytes").value_or(0);
-          const std::size_t inactive_file = read_cgroup_v1_inactive_file(dir / "memory.stat");
-          const std::size_t free_part = *lim > cur ? *lim - cur : std::size_t(0);
-          const std::size_t avail =
-              inactive_file >= *lim - free_part ? *lim : (free_part + inactive_file);
-          cap.available = std::min(cap.available, avail);
-        }
+    std::vector<fs::path> dirs;
+    if (!cgroup_chain(root_dir, rel, dirs)) return cap;
+    for (std::size_t i = dirs.size(); i > 0; --i) {
+      const fs::path& dir = dirs[i - 1];
+      if (const auto lim = read_cgroup_u64(dir / "memory.limit_in_bytes");
+          lim && *lim > 0 && *lim < k_unlimited && *lim < host_total_bytes) {
+        cap.limit = std::min(cap.limit, *lim);
+        const std::size_t cur = read_cgroup_u64(dir / "memory.usage_in_bytes").value_or(0);
+        const std::size_t reclaim = read_cgroup_reclaimable_file(dir / "memory.stat", false);
+        cap.available = std::min(cap.available, vram::sat_sub(*lim, vram::sat_sub(cur, reclaim)));
       }
-      if (dir == root_dir) break;
-      const fs::path parent = dir.parent_path();
-      if (parent.empty() || parent == dir) break;
-      dir = parent;
     }
-  } catch (...) {
-  }
+  } catch (...) {}
   return cap;
 }
 
 }
 
-std::size_t host_pin_limit_bytes() noexcept {
-  if (const auto parsed = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB")) return *parsed;
-  return host_pin_limit_for_total(host_mem_total_bytes(), k_is_windows);
-}
+std::size_t host_pin_headroom_bytes() noexcept { return host_capacity().pin_headroom_bytes; }
 
-std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes) noexcept {
-  const std::size_t pin_free =
-      host_pin_free_bytes(mem, already_pinned_bytes, parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB"), k_is_windows);
-  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
-  return already_pinned_bytes > k_max - pin_free ? k_max : (already_pinned_bytes + pin_free);
-}
-
-std::size_t host_pin_headroom_bytes() noexcept {
-  return host_reserve_bytes(host_mem_total_bytes());
+std::optional<std::size_t> windows_dxgi_non_local_budget_bytes(const std::array<char, 8>& luid,
+                                                               std::uint32_t node_mask) noexcept {
+#ifdef _WIN32
+  if (node_mask == 0) return std::nullopt;
+  using CreateFn = HRESULT(WINAPI*)(REFIID, void**);
+  static const CreateFn create_factory = []() noexcept -> CreateFn {
+    void* lib = load_library("dxgi.dll");
+    return lib ? reinterpret_cast<CreateFn>(load_symbol(lib, "CreateDXGIFactory1")) : nullptr;
+  }();
+  if (!create_factory) return std::nullopt;
+  LUID target_luid{};
+  static_assert(sizeof(target_luid) == sizeof(luid));
+  std::memcpy(&target_luid, luid.data(), sizeof(target_luid));
+  UINT node = 0;
+  for (std::uint32_t m = node_mask; (m & 1u) == 0u; m >>= 1u) ++node;
+  struct ComRelease { IUnknown* p = nullptr; ~ComRelease() noexcept { if (p) p->Release(); } };
+  IDXGIFactory4* factory = nullptr;
+  if (FAILED(create_factory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory) return std::nullopt;
+  const ComRelease fg{factory};
+  IDXGIAdapter3* adapter = nullptr;
+  if (FAILED(factory->EnumAdapterByLuid(target_luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter))) || !adapter)
+    return std::nullopt;
+  const ComRelease ag{adapter};
+  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+  if (FAILED(adapter->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info))) return std::nullopt;
+  const std::uint64_t rem = info.Budget > info.CurrentUsage ? (info.Budget - info.CurrentUsage) : 0ULL;
+  constexpr auto k_max_sz = static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+  return static_cast<std::size_t>(rem > k_max_sz ? k_max_sz : rem);
+#else
+  (void)luid; (void)node_mask;
+  return std::nullopt;
+#endif
 }
 
 void trim_working_set(std::size_t min_reclaimable_bytes) noexcept {

@@ -1,9 +1,9 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "gpu/profile.h"
 #include "kernels/common/l2.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cstdio>
 #include <iostream>
@@ -34,7 +34,7 @@ int main() {
     CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
     const int fields = std::sscanf(line.c_str(), "%d.%d, %llu", &major, &minor, &mib);
     if (fields != 2 || !integrated) check::require(fields == 3, "cannot parse nvidia-smi output: " + line);
-    const unsigned long long total = fields == 2 ? os::host_mem_total_bytes() : mib << 20;
+    const unsigned long long total = fields == 2 ? os::host_mem_info().total_bytes : mib << 20;
 
     const gpu::Profile profile = gpu::pick(facts, {});
     std::cerr << "read cc=" << facts.cc << " sms=" << facts.sms << " l2=" << facts.l2 << " smem_per_sm=" << facts.smem_per_sm

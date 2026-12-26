@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
 #include "models/h3/config.h"
 #include "models/h3/kernels/dit_embed.h"

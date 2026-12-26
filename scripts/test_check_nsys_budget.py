@@ -251,6 +251,54 @@ def test_baseline_save_compare_and_malformed_errors() -> None:
         assert cnb.main(["--sqlite", str(base_db), "--nvtx-range", "missing_range", "--require-nvtx-range"]) == 2
 
 
+def test_startup_vmm_host_register_and_arch_detection() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsys_startup_") as td:
+        db = Path(td) / "startup.sqlite"
+        con = sqlite3.connect(db)
+        try:
+            con.executescript(
+                """
+                CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT);
+                CREATE TABLE TARGET_INFO_GPU (computeCapabilityMajor INTEGER, computeCapabilityMinor INTEGER);
+                CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, text TEXT, textId INTEGER);
+                CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INTEGER, end INTEGER, nameId INTEGER, correlationId INTEGER);
+                CREATE TABLE CUPTI_ACTIVITY_KIND_DRIVER (start INTEGER, end INTEGER, nameId INTEGER);
+                CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INTEGER, end INTEGER, shortName INTEGER, graphNodeId INTEGER, correlationId INTEGER);
+                CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (start INTEGER, end INTEGER, copyKind INTEGER, srcKind INTEGER, bytes INTEGER, correlationId INTEGER);
+                """
+            )
+            con.execute("INSERT INTO TARGET_INFO_GPU VALUES (8, 9)")
+            con.executemany(
+                "INSERT INTO StringIds VALUES (?, ?)",
+                [(1, "cudaHostRegister"), (2, "cuMemCreate"), (3, "cuMemMap"), (4, "cuMemSetAccess"),
+                 (5, "cudaGraphLaunch"), (6, "int8_gemm_kernel")],
+            )
+            # Startup phase [0ms..50ms] before dit_step [50ms..70ms]
+            con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (1000000, 16000000, 1, 1)")
+            con.executemany(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_DRIVER VALUES (?, ?, ?)",
+                [(20000000, 21000000, 2), (21000000, 22000000, 2), (22000000, 23000000, 3), (23000000, 24000000, 4)],
+            )
+            con.execute("INSERT INTO NVTX_EVENTS VALUES (50000000, 70000000, 'dit_step', NULL)")
+            con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (51000000, 51100000, 5, 10)")
+            con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (51200000, 69000000, 6, 42, 10)")
+            con.commit()
+        finally:
+            con.close()
+
+        rep = cnb.analyze_sqlite(db, strict_startup=True)
+        assert rep["passed"], rep
+        assert rep["gpu_arch"] == "sm_89", rep["gpu_arch"]
+        st = rep["startup"]
+        assert st["host_register_calls"] == 1 and st["host_register_ms"] == 15.0, st
+        assert st["vmm_create_calls"] == 2 and st["vmm_map_calls"] == 1 and st["vmm_set_access_calls"] == 1, st
+        assert st["has_driver_table"] is True and st["load_and_capture_ms"] == 49.0, st
+
+        rep_fail = cnb.analyze_sqlite(db, max_host_register_ms=5.0, max_vmm_handles=1, max_load_and_capture_ms=20.0)
+        gates = {v["gate"] for v in rep_fail["violations"]}
+        assert gates == {"startup_host_register_ms", "startup_vmm_handles", "startup_load_and_capture_ms"}, gates
+
+
 def main() -> int:
     test_clean_dit_step_ignores_cold_encode_allocs()
     test_deferred_sync_correlation_id_catches_async_gpu_work_after_nvtx()
@@ -258,7 +306,8 @@ def main() -> int:
     test_graph_inactive_and_missing_cupti_tables_fail_closed()
     test_skip_first_nvtx_and_explicit_window_clipping()
     test_baseline_save_compare_and_malformed_errors()
-    print("PASS test_check_nsys_budget (6/6)")
+    test_startup_vmm_host_register_and_arch_detection()
+    print("PASS test_check_nsys_budget (7/7)")
     return 0
 
 

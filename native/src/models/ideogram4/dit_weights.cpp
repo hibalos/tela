@@ -10,7 +10,8 @@
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "models/common/quantize.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
 #include "models/ideogram4/lora_policy.h"
 
 #include <algorithm>
@@ -354,7 +355,7 @@ vram::RingPlan Ideogram4Dit::plan_ring(std::size_t vram_budget_bytes, std::size_
   const std::size_t owned = vram::sat_add(vram_mapped_bytes(), peer_vram_bytes);
   const std::size_t fixed =
       vram::sat_add(peer_vram_bytes, vram::sat_add(fixed_weight_bytes(), estimate_workspace_bytes(arch_, l_total)));
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, owned, vram_budget_bytes, fixed);
+  const std::size_t usable = vram::usable_bytes(device_, owned, vram_budget_bytes, fixed);
   return vram::pick_ring_plan(usable, blk_bytes_list, max_blk, 24.0, 2.5);
 }
 
@@ -752,11 +753,8 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     if (any_otf_no_fold) otf_stage.finish(stream);
   }
 
-  if (resident_blocks_ < arch_.num_layers) {
-    heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
-    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
-    ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
-  }
+  (void)quant::finalize_block_ring(heap_, ring_arena_, std::span<const BlockLayout>(blocks_), resident_blocks_,
+                                   ring_slots_, ring_pieces_);
 
   loaded_ = true;
   refresh_weights_hash();

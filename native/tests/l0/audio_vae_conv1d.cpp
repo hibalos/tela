@@ -1,9 +1,9 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "kernels/conv/conv1d.h"
 #include "models/h3/kernels/audio_vae_kernels.cuh"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_runtime.h>
 
@@ -349,6 +349,228 @@ void test_conv1d_and_transpose1d(Rng& rng, cudaStream_t stream) {
   }
 }
 
+double goertzel_power(const std::vector<double>& seg, double freq_hz, double sr_hz) {
+  constexpr double k_two_pi = 6.28318530717958647692;
+  const double w = k_two_pi * freq_hz / sr_hz;
+  const double coeff = 2.0 * std::cos(w);
+  double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+  for (double x : seg) {
+    s0 = x + coeff * s1 - s2;
+    s2 = s1;
+    s1 = s0;
+  }
+  return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+}
+
+struct WelchCombStats {
+  double comb_power = 0.0;
+  double base_power = 0.0;
+  double tone_440_power = 0.0;
+  double comb_db = 0.0;
+  double tone_440_db = 0.0;
+};
+
+WelchCombStats compute_welch_40hz_comb(const std::vector<float>& pcm_mono, int sr = audio_vae::k_sample_rate,
+                                       int nfft = 8000) {
+  constexpr double k_two_pi = 6.28318530717958647692;
+  require(int(pcm_mono.size()) >= nfft, "Welch-PSD requires >= NFFT samples");
+  const int hop = nfft / 2;
+  std::vector<double> win(sz(nfft));
+  double w_norm = 0.0;
+  for (int i = 0; i < nfft; ++i) {
+    win[sz(i)] = 0.5 - 0.5 * std::cos(k_two_pi * double(i) / double(nfft - 1));
+    w_norm += win[sz(i)] * win[sz(i)];
+  }
+  std::vector<double> comb_acc(10, 0.0), base_acc(10, 0.0);
+  double p440_acc = 0.0, p420_acc = 0.0;
+  int nseg = 0;
+  std::vector<double> seg(sz(nfft));
+  for (int start = 0; start + nfft <= int(pcm_mono.size()); start += hop) {
+    for (int i = 0; i < nfft; ++i) seg[sz(i)] = double(pcm_mono[sz(start + i)]) * win[sz(i)];
+    for (int k = 0; k < 10; ++k) {
+      comb_acc[sz(k)] += goertzel_power(seg, 40.0 * double(k + 1), double(sr)) / w_norm;
+      base_acc[sz(k)] += goertzel_power(seg, 40.0 * double(k) + 20.0, double(sr)) / w_norm;
+    }
+    p440_acc += goertzel_power(seg, 440.0, double(sr)) / w_norm;
+    p420_acc += goertzel_power(seg, 420.0, double(sr)) / w_norm;
+    ++nseg;
+  }
+  double comb_sum = 0.0, base_sum = 0.0;
+  for (int k = 0; k < 10; ++k) {
+    comb_sum += comb_acc[sz(k)] / double(nseg);
+    base_sum += base_acc[sz(k)] / double(nseg);
+  }
+  const double comb_p = comb_sum / 10.0;
+  const double base_p = base_sum / 10.0;
+  const double p440 = p440_acc / double(nseg);
+  const double p420 = p420_acc / double(nseg);
+  return {
+      comb_p,
+      base_p,
+      p440,
+      10.0 * std::log10((comb_p + 1e-20) / (base_p + 1e-20)),
+      10.0 * std::log10((p440 + 1e-20) / (p420 + 1e-20)),
+  };
+}
+
+void test_decode_40hz_comb_welch_oracle(Rng& rng, cudaStream_t stream) {
+  constexpr int k_steps = 48;
+  constexpr int k_samples = k_steps * audio_vae::k_step_samples;
+  static_assert(k_steps >= 40 && k_samples >= 32000);
+  constexpr int k_ch = 8;
+  constexpr int k_halo = audio_vae::k_halo;
+  constexpr int k_up_rates[7] = {5, 5, 2, 2, 2, 2, 2};
+  constexpr int k_up_kernels[7] = {9, 9, 4, 4, 4, 4, 4};
+  constexpr float k_tri9[9] = {0.2f, 0.4f, 0.6f, 0.8f, 1.0f, 0.8f, 0.6f, 0.4f, 0.2f};
+  constexpr float k_tri4[4] = {0.25f, 0.75f, 0.75f, 0.25f};
+  constexpr float k_up_filt[12] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  constexpr float k_dn_filt[12] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  std::vector<DeviceBuf<float>> up_w, up_b;
+  for (int i = 0; i < 7; ++i) {
+    const int taps = k_up_kernels[i];
+    const float* tri = (taps == 9) ? k_tri9 : k_tri4;
+    std::vector<float> raw(sz(k_ch * k_ch, taps), 0.0f), packed(sz(k_ch * k_ch, taps), 0.0f);
+    for (int c = 0; c < k_ch; ++c)
+      for (int t = 0; t < taps; ++t) raw[(sz(c, k_ch) + sz(c)) * sz(taps) + sz(t)] = tri[t];
+    kernels::pack_conv1d_weight(raw.data(), packed.data(), k_ch, k_ch, taps, true);
+    up_w.emplace_back(packed);
+    up_b.emplace_back(std::vector<float>(sz(k_ch), 0.0f));
+  }
+
+  std::vector<float> post_w(sz(k_ch, 7), 0.0f);
+  post_w[sz(0, 7) + 3] = 1.0f;
+  const DeviceBuf<float> d_post_w(post_w);
+  const DeviceBuf<float> d_uf(std::vector<float>(k_up_filt, k_up_filt + 12));
+  const DeviceBuf<float> d_df(std::vector<float>(k_dn_filt, k_dn_filt + 12));
+  const DeviceBuf<float> d_alpha(std::vector<float>(sz(k_ch), 0.2f));
+  const DeviceBuf<float> d_inv_beta(std::vector<float>(sz(k_ch), 0.0f));
+  DeviceBuf<std::uint8_t> ws_d(std::size_t(8) << 20);
+
+  auto run_chain = [&](const std::vector<float>& lat_ch0, int n_steps) -> std::vector<float> {
+    const int n_out = n_steps * audio_vae::k_step_samples;
+    const std::size_t max_floats = audio_vae::Act{nullptr, n_out, k_ch, k_halo}.floats();
+    DeviceBuf<float> buf_a(max_floats), buf_b(max_floats);
+    std::vector<float> init_h(audio_vae::Act{nullptr, n_steps, k_ch, k_halo}.floats(), 0.0f);
+    audio_vae::Act init_v{init_h.data(), n_steps, k_ch, k_halo};
+    for (int s = 0; s < audio_vae::k_streams; ++s)
+      for (int t = 0; t < n_steps; ++t) init_v.at(s, t)[0] = lat_ch0[sz(t)];
+    CUDA_CHECK(cudaMemsetAsync(buf_a.ptr, 0, buf_a.bytes(), stream));
+    CUDA_CHECK(cudaMemcpyAsync(buf_a.ptr, init_h.data(), init_h.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+    float* cur_ptr = buf_a.ptr;
+    float* nxt_ptr = buf_b.ptr;
+    int rows = n_steps;
+    for (int i = 0; i < 7; ++i) {
+      const int next_rows = rows * k_up_rates[i];
+      kernels::Seq1d x_seq{cur_ptr, rows, k_ch, k_halo, audio_vae::k_streams};
+      kernels::Seq1d y_seq{nxt_ptr, next_rows, k_ch, k_halo, audio_vae::k_streams};
+      kernels::zero_seq1d_halos(x_seq, stream);
+      CUDA_CHECK(cudaMemsetAsync(nxt_ptr, 0, y_seq.floats() * sizeof(float), stream));
+      const kernels::Conv1dParams tp{k_ch, k_ch, k_up_kernels[i], k_up_rates[i], 1,
+                                     (k_up_kernels[i] - k_up_rates[i]) / 2, 1, false, false};
+      kernels::conv_transpose1d(x_seq, up_w[sz(i)].ptr, up_b[sz(i)].ptr, tp, y_seq, ws_d.ptr, ws_d.bytes(), stream);
+      std::swap(cur_ptr, nxt_ptr);
+      rows = next_rows;
+    }
+    audio_vae::Act cur_act{cur_ptr, rows, k_ch, k_halo};
+    audio_vae::Act post_act{nxt_ptr, rows, k_ch, k_halo};
+    CUDA_CHECK(cudaMemsetAsync(nxt_ptr, 0, post_act.floats() * sizeof(float), stream));
+    audio_vae::launch_alias_free_snake(cur_act, d_uf.ptr, d_df.ptr, d_alpha.ptr, d_inv_beta.ptr, post_act, stream);
+    DeviceBuf<float> pcm_d(sz(rows, audio_vae::k_streams));
+    audio_vae::launch_conv_post(post_act, d_post_w.ptr, pcm_d.ptr, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto stereo = pcm_d.download(stream);
+    std::vector<float> mono(sz(rows));
+    for (int t = 0; t < rows; ++t) mono[sz(t)] = stereo[sz(t, audio_vae::k_streams)];
+    return mono;
+  };
+
+  // 1) Constant latent: must decode to flat interior DC with zero 40 Hz comb.
+  {
+    const std::vector<float> lat_const(sz(k_steps), 0.35f);
+    const auto mono = run_chain(lat_const, k_steps);
+    const std::vector<float> interior(mono.begin() + 1600, mono.end() - 1600);
+    double max_drift = 0.0;
+    for (float v : interior) max_drift = std::max(max_drift, std::fabs(double(v) - 0.35));
+    const auto st = compute_welch_40hz_comb(interior);
+    std::printf("  [40Hz-oracle] constant  n=%zu max_dc_drift=%.3e comb_p=%.3e\n", interior.size(), max_drift,
+                st.comb_power);
+    require(max_drift < 1e-4 && st.comb_power < 1e-8,
+            "audio_vae decode constant latent leaked 40 Hz comb: max_drift=" + std::to_string(max_drift) +
+                " comb_p=" + std::to_string(st.comb_power));
+  }
+
+  // 2) Pink noise (1/f filtered latent across 48 hops): no 40 Hz comb spike.
+  std::vector<float> pink(sz(k_steps));
+  {
+    double b0 = 0.0, b1 = 0.0, b2 = 0.0;
+    for (int t = 0; t < k_steps; ++t) {
+      const double w = rng.uniform() * 2.0 - 1.0;
+      b0 = 0.997 * b0 + w * 0.029;
+      b1 = 0.985 * b1 + w * 0.032;
+      b2 = 0.950 * b2 + w * 0.048;
+      pink[sz(t)] = static_cast<float>(std::clamp(1.2 * (b0 + b1 + b2 + w * 0.12), -0.8, 0.8));
+    }
+    const auto mono = run_chain(pink, k_steps);
+    const std::vector<float> interior(mono.begin() + 1600, mono.end() - 1600);
+    const auto st = compute_welch_40hz_comb(interior);
+    std::printf("  [40Hz-oracle] pink      n=%zu comb_40_400=%+.2f dB\n", interior.size(), st.comb_db);
+    require(st.comb_db < 6.0, "audio_vae decode pink noise showed 40 Hz comb spike: " + std::to_string(st.comb_db));
+  }
+
+  // 3) 440 Hz sine through alias_free_snake + conv_post at 32 kHz (38,400 samples): clean tone, zero 40 Hz comb.
+  {
+    audio_vae::Act sine_act{nullptr, k_samples, k_ch, k_halo};
+    std::vector<float> sine_h(sine_act.floats(), 0.0f);
+    audio_vae::Act sv{sine_h.data(), k_samples, k_ch, k_halo};
+    for (int s = 0; s < audio_vae::k_streams; ++s)
+      for (int t = 0; t < k_samples; ++t)
+        sv.at(s, t)[0] = 0.5f * std::sin(6.28318530717958647692f * 440.0f * float(t) / float(audio_vae::k_sample_rate));
+    const DeviceBuf<float> d_in(sine_h);
+    DeviceBuf<float> d_post(sine_act.floats());
+    CUDA_CHECK(cudaMemsetAsync(d_post.ptr, 0, d_post.bytes(), stream));
+    sine_act.data = const_cast<float*>(d_in.ptr);
+    audio_vae::Act post_act{d_post.ptr, k_samples, k_ch, k_halo};
+    audio_vae::launch_alias_free_snake(sine_act, d_uf.ptr, d_df.ptr, d_alpha.ptr, d_inv_beta.ptr, post_act, stream);
+    DeviceBuf<float> pcm_d(sz(k_samples, audio_vae::k_streams));
+    audio_vae::launch_conv_post(post_act, d_post_w.ptr, pcm_d.ptr, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto stereo = pcm_d.download(stream);
+    std::vector<float> mono(sz(k_samples));
+    for (int t = 0; t < k_samples; ++t) mono[sz(t)] = stereo[sz(t, audio_vae::k_streams)];
+    const auto st = compute_welch_40hz_comb(mono);
+    const double comb_vs_tone_db = 10.0 * std::log10((st.comb_power + 1e-20) / (st.tone_440_power + 1e-20));
+    std::printf("  [40Hz-oracle] sine_440  n=%zu tone_440=%+.2f dB comb_vs_tone=%+.2f dB\n", mono.size(), st.tone_440_db,
+                comb_vs_tone_db);
+    require(st.tone_440_db > 60.0 && comb_vs_tone_db < -70.0,
+            "audio_vae decode 440 Hz sine corrupted or leaked 40 Hz comb");
+  }
+
+  // 4) Single-chunk vs multi-chunk halo parity (24-hop core + 8-hop halo across 48 hops = 38,400 samples).
+  {
+    constexpr int k_core = 24;
+    constexpr int k_chunk_halo = 8;
+    const auto single = run_chain(pink, k_steps);
+    std::vector<float> chunked(sz(k_samples), 0.0f);
+    for (int s0 = 0; s0 < k_steps; s0 += k_core) {
+      const int s1 = std::min(s0 + k_core, k_steps);
+      const int lo = std::max(0, s0 - k_chunk_halo);
+      const int hi = std::min(k_steps, s1 + k_chunk_halo);
+      const std::vector<float> sub(pink.begin() + lo, pink.begin() + hi);
+      const auto sub_pcm = run_chain(sub, hi - lo);
+      const std::size_t trim = sz(s0 - lo) * sz(audio_vae::k_step_samples);
+      const std::size_t keep = sz(s1 - s0) * sz(audio_vae::k_step_samples);
+      std::copy_n(sub_pcm.data() + trim, keep, chunked.data() + sz(s0) * sz(audio_vae::k_step_samples));
+    }
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < single.size(); ++i)
+      max_abs = std::max(max_abs, std::fabs(double(single[i]) - double(chunked[i])));
+    std::printf("  [40Hz-oracle] halo_seam n=%zu max_abs=%.3e\n", single.size(), max_abs);
+    require(max_abs < 1e-4, "audio_vae single- vs multi-chunk halo mismatch: max_abs=" + std::to_string(max_abs));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -360,6 +582,7 @@ int main() {
     test_attention(rng, stream.get());
     test_alias_free_snake_and_combine(rng, stream.get());
     test_conv1d_and_transpose1d(rng, stream.get());
+    test_decode_40hz_comb_welch_oracle(rng, stream.get());
     vram.check_clean("audio_vae_conv1d");
     std::printf("PASS audio_vae_conv1d: all H3 audio VAE + conv1d GPU kernels verified against FP64 oracle\n");
   });

@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include "models/common/sampler.h"
 #include "models/h3/dit.h"

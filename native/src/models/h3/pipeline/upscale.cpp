@@ -6,13 +6,15 @@
 #include "models/common/fit.h"
 #include "models/common/liteca.h"
 #include "models/common/sampler.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
 #include "models/h3/av_latent.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/latent_upscaler.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -171,51 +173,17 @@ void init_refvsr_canvas(const std::uint8_t* rgb, int src_frames, int src_w, int 
                             f.stage2_height, f.out_width, f.out_height));
 }
 
-void crop_refvsr_decoded(const RefvsrFraming& f, std::span<const float> orig_audio, int orig_audio_samples,
-                         int orig_audio_rate, engine::Decoded& decoded) {
-  if (!f.active || decoded.frames.empty()) return;
-  if (decoded.width != f.stage2_width || decoded.height != f.stage2_height || decoded.frame_count != f.native_frames)
-    throw std::runtime_error("refvsr: decoded output geometry does not match framing plan");
-  const bool need_spatial = (f.crop_x != 0 || f.crop_y != 0 || f.out_width != decoded.width ||
-                             f.out_height != decoded.height);
-  if (need_spatial) {
-    const std::size_t src_stride = std::size_t(decoded.width) * 3;
-    const std::size_t src_frame = std::size_t(decoded.height) * src_stride;
-    const std::size_t dst_stride = std::size_t(f.out_width) * 3;
-    const std::size_t dst_frame = std::size_t(f.out_height) * dst_stride;
-    std::vector<std::uint8_t> cropped(std::size_t(f.src_frames) * dst_frame);
-    for (int fi = 0; fi < f.src_frames; ++fi) {
-      const std::uint8_t* sf = decoded.frames.data() + std::size_t(fi) * src_frame;
-      std::uint8_t* df = cropped.data() + std::size_t(fi) * dst_frame;
-      for (int y = 0; y < f.out_height; ++y) {
-        std::memcpy(df + std::size_t(y) * dst_stride,
-                    sf + std::size_t(f.crop_y + y) * src_stride + std::size_t(f.crop_x) * 3, dst_stride);
-      }
-    }
-    decoded.frames = std::move(cropped);
-    decoded.width = f.out_width;
-    decoded.height = f.out_height;
-  } else if (f.src_frames < decoded.frame_count) {
-    decoded.frames.resize(std::size_t(f.src_frames) * std::size_t(decoded.height) * std::size_t(decoded.width) * 3);
-  }
-  decoded.frame_count = f.src_frames;
-  if (!decoded.audio.empty()) {
-    if (!orig_audio.empty() && orig_audio_samples > 0 && orig_audio_rate > 0) {
-      const int target = int(std::llround(double(f.src_frames) / 24.0 * double(orig_audio_rate)));
-      const int keep = std::clamp(std::min(orig_audio_samples, target), 0, int(orig_audio.size() / 2));
-      decoded.audio.assign(orig_audio.begin(), orig_audio.begin() + std::ptrdiff_t(keep) * 2);
-      decoded.audio_rate = orig_audio_rate;
-    } else if (decoded.audio_rate > 0) {
-      const std::size_t target = std::size_t(std::llround(double(f.src_frames) / 24.0 * double(decoded.audio_rate)));
-      if (decoded.audio.size() > target * 2) decoded.audio.resize(target * 2);
-    }
-  }
-}
-
 plan::Settings stage2_attention(const model::Options& opts, const plan::Settings& base) noexcept {
   plan::Settings out = base;
+  if (opts.latent_upscaler.stage2_spark_warmup) {
+    out.warmup = *opts.latent_upscaler.stage2_spark_warmup;
+    out.warmup_explicit = true;
+    return out;
+  }
   const float refvsr_sigma = opts.latent_upscaler.denoise > 0.f ? opts.latent_upscaler.denoise : 0.5f;
-  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr && refvsr_sigma <= 0.5f && !out.warmup_explicit) {
+  if (!out.warmup_explicit &&
+      (opts.latent_upscaler.mode == model::LatentUpscaleMode::split ||
+       (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr && refvsr_sigma <= 0.5f))) {
     out.warmup = 0.f;
   }
   return out;
@@ -249,7 +217,7 @@ engine::PackSettings stage2_pack_settings(const model::Options& opts, const TwoS
     base.audio_aug = 1.0f;
   }
   if (opts.latent_upscaler.stage2_sampler) base.sampler = *opts.latent_upscaler.stage2_sampler;
-  if (!base.sheet_megapixels && base.sheet_short_edge <= 0) {
+  if (!base.sheet_megapixels && base.sheet_short_edge <= 0 && !base.is_image_model) {
     base.sheet_megapixels = double(stage1_geom.width) * double(stage1_geom.height) / (1024.0 * 1024.0);
   }
   base.audio_mode =
@@ -578,9 +546,9 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
     const std::size_t mapped =
         model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model);
     const std::size_t avail_no_evict =
-        vram::usable_bytes_or_fallback(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, mapped);
+        vram::usable_bytes(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, mapped);
     const std::size_t avail_after_park =
-        vram::usable_bytes_or_fallback(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, 0);
+        vram::usable_bytes(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, 0);
 
     model::UpscaleExecOpts exec{};
     exec.device = opts.device;

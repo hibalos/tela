@@ -759,30 +759,6 @@ temporal_concat_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__ prev2,
 }
 
 __global__ void __launch_bounds__(k_threads)
-dw_temporal_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__ prev2,
-                             const __nv_bfloat16* __restrict__ x, const float* __restrict__ w_3c,
-                             int F, int hw, int C, __nv_bfloat16* __restrict__ out,
-                             __nv_bfloat16* __restrict__ next_prev2) {
-  const std::size_t frame_elems = std::size_t(hw) * C;
-  const std::size_t total = std::size_t(F) * frame_elems;
-  const std::size_t tid = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid < total) {
-    const int f = int(tid / frame_elems);
-    const std::size_t off = tid - std::size_t(f) * frame_elems;
-    const int c = int(off % C);
-    const float v0 = __bfloat162float(xp_elem(prev2, x, f, frame_elems, off));
-    const float v1 = __bfloat162float(xp_elem(prev2, x, f + 1, frame_elems, off));
-    const float v2 = __bfloat162float(xp_elem(prev2, x, f + 2, frame_elems, off));
-    const float acc = fmaf(v0, w_3c[c], fmaf(v1, w_3c[C + c], v2 * w_3c[2 * C + c]));
-    out[tid] = __float2bfloat16_rn(acc);
-  }
-  if (next_prev2 && tid < frame_elems) {
-    next_prev2[tid] = xp_elem(prev2, x, F, frame_elems, tid);
-    next_prev2[frame_elems + tid] = xp_elem(prev2, x, F + 1, frame_elems, tid);
-  }
-}
-
-__global__ void __launch_bounds__(k_threads)
 dw_temporal_mlp_add_c16_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__ prev2,
                                          const __nv_bfloat16* __restrict__ x_dw,
                                          const float* __restrict__ tdw_w,
@@ -1126,29 +1102,6 @@ avg_pool2d_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__ x, int F, int H, i
 }
 
 __global__ void __launch_bounds__(k_threads)
-pixel_shuffle2_add_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__ x4,
-                                    const __nv_bfloat16* __restrict__ skip, int F, int H, int W,
-                                    int C_out, __nv_bfloat16* __restrict__ out) {
-  const int oh = H * 2;
-  const int ow = W * 2;
-  const std::size_t total = std::size_t(F) * oh * ow * C_out;
-  const std::size_t tid = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid >= total) return;
-  const int c = int(tid % C_out);
-  const std::size_t row = tid / C_out;
-  const int ox = int(row % ow);
-  const std::size_t tmp = row / ow;
-  const int oy = int(tmp % oh);
-  const int f = int(tmp / oh);
-  const int iy = oy >> 1, dy = oy & 1;
-  const int ix = ox >> 1, dx = ox & 1;
-  const int c_in = c * 4 + dy * 2 + dx;
-  const float v = __bfloat162float(x4[((std::size_t(f) * H + iy) * W + ix) * (4 * C_out) + c_in]);
-  const float s = skip ? __bfloat162float(skip[tid]) : 0.f;
-  out[tid] = __float2bfloat16_rn(v + s);
-}
-
-__global__ void __launch_bounds__(k_threads)
 pixel_shuffle2_add_rgb_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__ x4,
                                         const __nv_bfloat16* __restrict__ rgb,
                                         const __nv_bfloat16* __restrict__ rgb_w,
@@ -1481,17 +1434,6 @@ void launch_temporal_concat_nhwc_bf16(const __nv_bfloat16* prev2, const __nv_bfl
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_dw_temporal_nhwc_bf16(const __nv_bfloat16* prev2, const __nv_bfloat16* x,
-                                  const float* w_3c, int F, int hw, int C, __nv_bfloat16* out,
-                                  __nv_bfloat16* next_prev2, cudaStream_t stream) {
-  TELA_CHECK(x && w_3c && out && F > 0 && hw > 0 && C > 0, "dw_temporal: invalid args");
-  TELA_CHECK(!prev2 || !next_prev2 || prev2 != next_prev2, "dw_temporal: prev2 must not alias next_prev2");
-  const std::size_t total = std::size_t(F) * hw * C;
-  dw_temporal_nhwc_bf16_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
-      prev2, x, w_3c, F, hw, C, out, next_prev2);
-  CUDA_CHECK(cudaGetLastError());
-}
-
 void launch_dw_temporal_mlp_add_c16_nhwc_bf16(const __nv_bfloat16* prev2, const __nv_bfloat16* x_dw,
                                               const float* tdw_w, const __nv_bfloat16* pw1_w,
                                               const __nv_bfloat16* pw1_b, const __nv_bfloat16* pw2_w,
@@ -1548,16 +1490,6 @@ void launch_avg_pool2d_nhwc_bf16(const __nv_bfloat16* x, int F, int H, int W, in
   const std::size_t total = std::size_t(F) * (H / k) * (W / k) * C;
   avg_pool2d_nhwc_bf16_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
       x, F, H, W, C, k, out);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_pixel_shuffle2_add_nhwc_bf16(const __nv_bfloat16* x4, const __nv_bfloat16* skip,
-                                         int F, int H, int W, int C_out, __nv_bfloat16* out,
-                                         cudaStream_t stream) {
-  TELA_CHECK(x4 && out && F > 0 && H > 0 && W > 0 && C_out > 0, "pixel_shuffle2_add: invalid args");
-  const std::size_t total = std::size_t(F) * (H * 2) * (W * 2) * C_out;
-  pixel_shuffle2_add_nhwc_bf16_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
-      x4, skip, F, H, W, C_out, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

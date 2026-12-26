@@ -5,7 +5,8 @@
 #include "core/cuda_raii.h"
 #include "core/perf.h"
 #include "kernels/norm/norm.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
 #include "models/seedvr2/kernels/ops.h"
 #include "nn/ctx.h"
 #include "nn/flash.h"
@@ -132,21 +133,8 @@ void SeedVr2Dit::release_vram() noexcept {
 void SeedVr2Dit::ensure_restored(cudaStream_t stream) {
   if (!parked_ && (resident_blocks_ == 0 || !heap_.is_parked())) return;
   clear_graph_cache();
-  const bool all_res = (resident_blocks_ >= arch_.depth);
-  const std::size_t keep_bytes =
-      all_res ? heap_.used() : blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset;
-  heap_.set_resident(keep_bytes, stream, all_res ? HostPin::unpinned : HostPin::tail);
-  if (!all_res && resident_blocks_ == 0) heap_.pin_host_tail(0);
-  for (int i = 0; i < resident_blocks_; ++i) {
-    const BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-    if (!blk.f16_ranges.empty()) {
-      quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
-    }
-  }
-  if (!all_res) {
-    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
-    ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
-  }
+  quant::restore_block_heap(heap_, ring_arena_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_slots_,
+                            ring_pieces_, stream);
   parked_ = false;
   weights_hash_ = quant::hash_weights_fnv1a({static_cast<std::uint64_t>(arch_.depth),
                                              static_cast<std::uint64_t>(arch_.dim),
@@ -441,7 +429,7 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
 
   int mlp_chunk = k_default_mlp_chunk;
   std::size_t peak_scratch = measure_for_chunk(mlp_chunk);
-  const std::size_t avail = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
+  const std::size_t avail = vram::usable_bytes(device_, scratch_.capacity(), vram_budget_bytes);
   while (peak_scratch > avail && mlp_chunk > 512) {
     mlp_chunk /= 2;
     peak_scratch = measure_for_chunk(mlp_chunk);

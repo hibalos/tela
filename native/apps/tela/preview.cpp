@@ -1,5 +1,6 @@
 #include "preview.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -679,11 +680,10 @@ void PreviewHud::ensure_buffers(int video_h, int video_w, int num_frames) {
 }
 
 void PreviewHud::refresh_vram() {
-  std::size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+  if (const auto info = cuda::try_device_vram_info()) {
     std::lock_guard<std::mutex> lock(mu_);
-    snap_.vram_used_bytes = total_b >= free_b ? total_b - free_b : 0;
-    snap_.vram_total_bytes = total_b;
+    snap_.vram_used_bytes = info->total_bytes >= info->free_bytes ? info->total_bytes - info->free_bytes : 0;
+    snap_.vram_total_bytes = info->total_bytes;
   }
 }
 

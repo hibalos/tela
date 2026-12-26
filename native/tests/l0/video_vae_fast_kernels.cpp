@@ -1,10 +1,10 @@
-#include "check.h"
+#include "common/gpu_support.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "models/h3/kernels/video_vae_fast_kernels.h"
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/video_vae_config.h"
-#include "test_gpu_utils.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -306,11 +306,7 @@ void test_detail_and_head_kernels(Rng& rng, cudaStream_t stream) {
   const auto b3_h = rand_bf16(rng, 3);
   const auto dw_h = rand_bf16(rng, sz(C, 9));
   const auto db_h = rand_bf16(rng, C);
-  std::vector<float> tdw_h(sz(3, C));
-  for (float& v : tdw_h) v = static_cast<float>(rng.uniform() - 0.5);
-
   const DeviceBuf<__nv_bfloat16> x_d(x_h), w1_d(w1_h), b1_d(b1_h), w3_d(w3_h), b3_d(b3_h), dw_d(dw_h), db_d(db_h);
-  const DeviceBuf<float> tdw_d(tdw_h);
   DeviceBuf<__nv_bfloat16> col_d(sz(hw, C * 9)), y1_d(sz(hw, 6)), y3_d(sz(hw, 3)), ydw_d(sz(hw, C));
   vae::launch_im2col_nhwc_bf16(x_d.ptr, 1, H, W, C, 2, col_d.ptr, stream);
   vae::launch_conv1x1_direct_nhwc_bf16(x_d.ptr, w1_d.ptr, b1_d.ptr, hw, C, 6, y1_d.ptr, stream);
@@ -328,17 +324,13 @@ void test_detail_and_head_kernels(Rng& rng, cudaStream_t stream) {
 
   for (int F : {1, 2, 3}) {
     DeviceBuf<__nv_bfloat16> cat3_d(sz(F * hw, 3 * C)), next_a(sz(2 * hw, C)), next_b(sz(2 * hw, C));
-    DeviceBuf<__nv_bfloat16> tdw_out(sz(F * hw, C));
     vae::launch_temporal_concat_nhwc_bf16(nullptr, x_d.ptr, F, hw, C, cat3_d.ptr, next_a.ptr, stream);
     vae::launch_temporal_concat_nhwc_bf16(next_a.ptr, x_d.ptr, F, hw, C, cat3_d.ptr, next_b.ptr, stream);
-    vae::launch_dw_temporal_nhwc_bf16(nullptr, x_d.ptr, tdw_d.ptr, F, hw, C, tdw_out.ptr, next_a.ptr, stream);
-    vae::launch_dw_temporal_nhwc_bf16(next_a.ptr, x_d.ptr, tdw_d.ptr, F, hw, C, tdw_out.ptr, next_b.ptr, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
   }
 
-  DeviceBuf<__nv_bfloat16> pool_d(sz(1 * 2 * 2, C)), shuf_d(sz(1 * 4 * 4, 1));
+  DeviceBuf<__nv_bfloat16> pool_d(sz(1 * 2 * 2, C));
   vae::launch_avg_pool2d_nhwc_bf16(x_d.ptr, 1, H, W, C, 2, pool_d.ptr, stream);
-  vae::launch_pixel_shuffle2_add_nhwc_bf16(pool_d.ptr, nullptr, 1, 2, 2, 1, shuf_d.ptr, stream);
 
   constexpr int pt = 4, p = 2, trim = 3, n_t = 2, pdim = 3 * pt * p * p;
   const auto pat_h = rand_bf16(rng, sz(n_t * 2 * 2, pdim));
@@ -444,12 +436,16 @@ void test_detail_and_head_kernels(Rng& rng, cudaStream_t stream) {
 }
 
 int main() {
-  gpu::Stream stream = gpu::Stream::create(false);
-  Rng rng(0x501c515bull);
-  test_rope_and_embed(rng, stream);
-  test_gather_scatter_prefix_and_quant(rng, stream);
-  test_anchor_and_tap(rng, stream);
-  test_detail_and_head_kernels(rng, stream);
-  std::printf("video_vae_fast_kernels: ok\n");
-  return 0;
+  return test_gpu::run("video_vae_fast_kernels", [] {
+    test_gpu::VramScope vram_scope;
+    {
+      gpu::Stream stream = gpu::Stream::create(false);
+      Rng rng(0x501c515bull);
+      test_rope_and_embed(rng, stream);
+      test_gather_scatter_prefix_and_quant(rng, stream);
+      test_anchor_and_tap(rng, stream);
+      test_detail_and_head_kernels(rng, stream);
+    }
+    vram_scope.check_clean("video_vae_fast_kernels");
+  });
 }

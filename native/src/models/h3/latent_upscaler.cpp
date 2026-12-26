@@ -1,6 +1,7 @@
 #include "models/h3/latent_upscaler.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
@@ -11,7 +12,7 @@
 #include "kernels/conv/conv3d_bf16.h"
 #include "kernels/linear/blas.h"
 #include "kernels/norm/norm.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "models/h3/config.h"
 #include "models/h3/kernels/latent_upscaler_kernels.h"
 #include "models/h3/video_vae_config.h"
@@ -696,7 +697,7 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
   const LatentUpscalerConfig cfg = probe(st);
 
   const std::size_t avail_no_evict =
-      opts.avail_no_evict_bytes.value_or(vram::usable_bytes_or_fallback(opts.device, 0, opts.vram_budget_bytes));
+      opts.avail_no_evict_bytes.value_or(vram::usable_bytes(opts.device, 0, opts.vram_budget_bytes));
   const std::size_t avail_after_park = opts.avail_after_park_bytes.value_or(avail_no_evict);
 
   UpscalerMemPlan plan = plan_upscaler_memory(cfg, t, h1, w1, h2, w2, avail_no_evict, avail_after_park);
@@ -721,7 +722,7 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
 
   const os::HostTier host_tier =
       opts.force_host_tier.value_or(os::plan_host_tier(cfg.checkpoint_bytes, k_upload_slot_bytes * 2,
-                                                       vram::probe_host_budget(opts.device)));
+                                                       cuda::probe_host_budget(opts.device)));
   if (host_tier == os::HostTier::disk) {
     log("[tela:perf]", "event=latent_upscaler_disk_tier reason=host_ram_budget impact=disk_streaming");
     perf::state().note("latent_upscaler_disk_tier", "latent upscaler streaming weights from disk");

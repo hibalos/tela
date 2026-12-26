@@ -1,10 +1,11 @@
 #pragma once
 
 #include "core/os.h"
+#include "core/capacity.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "tela/engine.h"
 
 #include <cuda_runtime.h>
@@ -314,7 +315,7 @@ inline MediaInputView require_media_input(const tela_inputs& in, std::string_vie
 }
 
 inline std::size_t current_vram_used_bytes(int device = -1) noexcept {
-  return vram::self_used_bytes(device);
+  return cuda::self_used_bytes(device);
 }
 
 }

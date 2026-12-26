@@ -1,9 +1,10 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "kernels/flash/flash.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -673,11 +674,13 @@ void test_golden_files() {
   const fs::path gdir = data_root / "R3-TE/flash";
   const fs::path bar_path = find_repo_root() / "results/R3-TE/flash-errors-4090.json";
   if (!fs::exists(gdir) || !fs::exists(bar_path)) {
-    std::printf("=== Golden files skipped (missing %s or %s) ===\n", gdir.c_str(), bar_path.c_str());
+    std::printf("=== Golden files skipped (missing %s or %s) ===\n", parse::utf8_from_path(gdir).c_str(),
+                parse::utf8_from_path(bar_path).c_str());
     return;
   }
 
-  std::printf("=== Golden cases from %s (bars: %s) ===\n", gdir.c_str(), bar_path.c_str());
+  std::printf("=== Golden cases from %s (bars: %s) ===\n", parse::utf8_from_path(gdir).c_str(),
+              parse::utf8_from_path(bar_path).c_str());
   json bars;
   {
     std::ifstream f(bar_path);

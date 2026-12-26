@@ -1,10 +1,10 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/os.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "nvfp4_oracle.h"
-#include "test_gpu_utils.h"
+#include "common/nvfp4_oracle.h"
+#include "common/gpu_support.h"
 
 #include <cmath>
 #include <cstdio>
@@ -230,7 +230,7 @@ void test_safetensors_e2e() {
     struct BudgetReset {
       ~BudgetReset() noexcept { os::clear_host_ram_budget_bytes(); }
     } reset_budget;
-    os::set_host_ram_budget_bytes(1);
+    os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
     std::vector<__nv_bfloat16> spill_out;
     {
       auto enc = te::open(p_nv, tok, {.precision = prec, .allow_pin = false, .load_vision = false, .spill_dir = spill_dir});

@@ -19,7 +19,7 @@ __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
   return tela::kernels::smem_addr(p);
 }
 
-using tela::l2::cp_async16;
+using tela::kernels::cp_async16;
 
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
   tela::kernels::cp_async16(dst, src, src_bytes);

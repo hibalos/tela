@@ -3,7 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "models/h3/dit_sampler.h"
 
 #include <cuda_runtime.h>

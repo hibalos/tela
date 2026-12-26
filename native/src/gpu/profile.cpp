@@ -1,8 +1,10 @@
 #include "gpu/profile.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "gpu/memory_plan.h"
 
 #include <stdexcept>
 #include <type_traits>
@@ -60,6 +62,7 @@ Facts read(int device) {
   facts.has_fp8 = facts.cc >= 89;
   facts.has_fp4 = facts.cc == 120 || facts.cc == 121;
   facts.is_integrated = props.integrated != 0;
+  facts.is_wddm = resolve_is_wddm(os::k_is_windows, os::is_wsl(), facts.is_integrated, props.tccDriver);
   return facts;
 }
 
@@ -125,6 +128,15 @@ bool supported(attn::Path path, const Facts& facts) {
   if (path == attn::Path::mma_fp8) return facts.has_fp8;
   if (path == attn::Path::mma_fp4) return facts.has_fp4;
   return true;
+}
+
+void require_host_memory(std::size_t need_bytes, std::string_view label) {
+  if (need_bytes == 0) return;
+  cuda::refresh_host_memory();
+  const os::HostCapacity cap = os::host_capacity();
+  const Snapshot live = snapshot_from_balance(cuda::memory_ledger().snapshot());
+  verify_host_fit(need_bytes, label, cap.memory, cap.budget_cap_bytes, &live, cap.cgroup_available_bytes,
+                  os::process_private_rss_bytes());
 }
 
 }

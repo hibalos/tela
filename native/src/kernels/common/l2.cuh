@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kernels/common/mma.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -110,18 +112,19 @@ __device__ __forceinline__ uint4 ld_kv(const void* ptr, uint64_t pol) {
 
 template <Evict E>
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, uint64_t pol) {
-    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (k_hinted<E>) {
+        const uint32_t dst = tela::kernels::smem_addr(smem);
         asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                      :: "r"(dst), "l"(gmem), "l"(pol)
                      : "memory");
     } else {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(gmem) : "memory");
+        (void)pol;
+        tela::kernels::cp_async16(smem, gmem);
     }
 #else
     (void)pol;
-    *static_cast<uint4*>(smem) = *static_cast<const uint4*>(gmem);
+    tela::kernels::cp_async16(smem, gmem);
 #endif
 }
 
@@ -129,21 +132,18 @@ template <Evict E>
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, int src_bytes,
                                            uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     if constexpr (k_hinted<E>) {
+        const uint32_t dst = tela::kernels::smem_addr(smem);
         asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                      :: "r"(dst), "l"(gmem), "r"(src_bytes), "l"(pol)
                      : "memory");
     } else {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-                     :: "r"(dst), "l"(gmem), "r"(src_bytes)
-                     : "memory");
+        (void)pol;
+        tela::kernels::cp_async16(smem, gmem, src_bytes);
     }
 #else
     (void)pol;
-    auto* d = static_cast<uint8_t*>(smem);
-    const auto* s = static_cast<const uint8_t*>(gmem);
-    for (int i = 0; i < 16; ++i) d[i] = (i < src_bytes) ? s[i] : 0u;
+    tela::kernels::cp_async16(smem, gmem, src_bytes);
 #endif
 }
 
@@ -265,17 +265,6 @@ __device__ __forceinline__ void st8(void* ptr, uint2 v, uint64_t pol) {
 #endif
 }
 
-__device__ __forceinline__ void cp_async16(uint32_t dst, const void* gmem) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(gmem) : "memory");
-#else
-    const uint4 v = *static_cast<const uint4*>(gmem);
-    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :: "r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
-                 : "memory");
-#endif
-}
-
 template <Evict E, int PrefetchBytes = 0>
 __device__ __forceinline__ void cp_async16_hint(uint32_t dst, const void* gmem, uint64_t pol) {
     static_assert(PrefetchBytes == 0 || PrefetchBytes == 128 || PrefetchBytes == 256);
@@ -295,11 +284,12 @@ __device__ __forceinline__ void cp_async16_hint(uint32_t dst, const void* gmem, 
                          : "memory");
         }
     } else {
-        cp_async16(dst, gmem);
+        (void)pol;
+        tela::kernels::cp_async16(dst, gmem);
     }
 #else
     (void)pol;
-    cp_async16(dst, gmem);
+    tela::kernels::cp_async16(dst, gmem);
 #endif
 }
 

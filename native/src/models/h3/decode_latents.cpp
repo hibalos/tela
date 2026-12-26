@@ -9,7 +9,8 @@
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
+#include "gpu/profile.h"
 #include "models/h3/av_latent.h"
 #include "models/h3/options.h"
 #include "models/h3/stages.h"
@@ -102,7 +103,7 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
   if (out_kind == OutputKind::video)
     engine::require_media_tool("ffmpeg", "decode -o " + parse::utf8_from_path(req.output));
 
-  os::require_host_ram(total_input_latent_bytes, "h3 decode input latents");
+  gpu::require_host_memory(total_input_latent_bytes, "h3 decode input latents");
 
   std::vector<av_latent::Data> segments;
   segments.reserve(opened.size());
@@ -143,14 +144,22 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
         "decode: no CUDA driver found (use -o <out.safetensors> for CPU-only latent stitching)");
 
   const std::size_t stitched_bytes = (stitched.data.video.size() + stitched.data.audio.size()) * sizeof(float);
-  const std::size_t rgb_bytes = os::checked_rgb_bytes(out_info.frames, out_info.height(), out_info.width());
-  os::require_host_ram(vram::sat_add(stitched_bytes, rgb_bytes), "h3 decode latent + RGB frames");
+  const std::size_t audio_pcm_bytes =
+      has_audio ? (std::size_t(out_info.audio_t) * 1104u * 2u * sizeof(float)) : 0;
+  const std::size_t chunk_bytes = vae::Decoder::chunk_host_bytes(out_info.t, out_info.h, out_info.w);
+  const std::size_t out_host_bytes =
+      out_kind == OutputKind::video
+          ? vram::sat_add(vram::sat_add(chunk_bytes, chunk_bytes), audio_pcm_bytes)
+          : os::checked_rgb_bytes(out_info.frames, out_info.height(), out_info.width());
+  gpu::require_host_memory(vram::sat_add(stitched_bytes, out_host_bytes), "h3 decode latent + RGB frames");
 
   const fs::path explicit_models = opts.has_explicit_models ? opts.models : fs::path{};
   model::resolve_vae_paths(opts, parse::model_search_roots(explicit_models), out_info.t == 1, true, false);
 
   const bool need_image_dec = (out_info.t == 1 && !opts.image_vae.empty());
   const bool need_video_dec = !need_image_dec;
+
+  if (!req.output.parent_path().empty()) fs::create_directories(req.output.parent_path());
 
   engine::Decoded decoded;
   double decode_ms = 0.0;
@@ -161,9 +170,12 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
     codecs.check_required(false, need_video_dec, need_image_dec, has_audio);
     ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
     Arena arena;
+    std::optional<engine::VideoWriter> writer;
+    if (out_kind == OutputKind::video) writer.emplace(req.output, engine::VideoWriterOptions{.encode = req.video_encode});
     const auto d0 = Clock::now();
     decoded = codecs.decode_latent(stitched.data.video, out_info.t, out_info.h, out_info.w, stitched.data.audio,
-                                   has_audio ? out_info.audio_t : 0, 1.0f, arena, stream);
+                                   has_audio ? out_info.audio_t : 0, 1.0f, arena, stream,
+                                   writer ? &*writer : nullptr);
     gpu::sync_download(stream);
     decode_ms = engine::elapsed_ms(d0);
   }
@@ -172,24 +184,20 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
   stitched.data.audio.clear();
   stitched.data.audio.shrink_to_fit();
 
-  if (!req.output.parent_path().empty()) fs::create_directories(req.output.parent_path());
-  tela_outputs out{};
-  out.frames = decoded.frames.data();
-  out.frame_count = decoded.frame_count;
-  out.width = decoded.width;
-  out.height = decoded.height;
-  if (!decoded.audio.empty() && decoded.audio_rate > 0) {
-    out.audio = decoded.audio.data();
-    out.audio_samples = int(decoded.audio.size() / 2);
-    out.audio_rate = decoded.audio_rate;
+  if (out_kind == OutputKind::image) {
+    tela_outputs out{};
+    out.frames = decoded.frames.data();
+    out.frame_count = decoded.frame_count;
+    out.width = decoded.width;
+    out.height = decoded.height;
+    engine::write_image(out, req.output);
   }
-  if (out_kind == OutputKind::image) engine::write_image(out, req.output);
-  else engine::write_clip(out, req.output, req.video_encode, 24.0);
 
+  const bool wrote_audio = !decoded.audio.empty() && decoded.audio_rate > 0;
   const double elapsed = engine::elapsed_ms(t0);
   log("decode", std::format("saved {} size={}x{} frames={} segments={} audio={} decode_ms={:.1f} ms={:.1f}",
                             parse::utf8_from_path(req.output), decoded.width, decoded.height, decoded.frame_count,
-                            req.inputs.size(), out.audio != nullptr ? "yes" : "no", decode_ms, elapsed));
+                            req.inputs.size(), wrote_audio ? "yes" : "no", decode_ms, elapsed));
   return engine::DecodeSummary{
       .path = req.output,
       .family = "h3",
@@ -198,7 +206,7 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
       .frames = decoded.frame_count,
       .segments = int(req.inputs.size()),
       .overlap_frames = std::move(stitched.overlap_frames),
-      .has_audio = out.audio != nullptr,
+      .has_audio = wrote_audio,
       .latent_only = false,
       .decode_ms = decode_ms,
       .elapsed_ms = elapsed,

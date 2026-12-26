@@ -89,7 +89,6 @@ class Capture {
   void finalize(cudaStream_t stream = nullptr);
 
   LayerStats stats(int layer_idx, int group_idx) const;
-  std::vector<double> x_rms_fp64(int layer_idx, int group_idx) const;
   const std::vector<__nv_bfloat16>& reservoir(int layer_idx, int group_idx = 0) const;
   int reservoir_filled(int layer_idx) const;
   int reservoir_filled(int layer_idx, int group_idx) const;

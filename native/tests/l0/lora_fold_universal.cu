@@ -1,9 +1,9 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/cuda_raii.h"
 #include "lora/lora.h"
-#include "lora_oracle.h"
+#include "common/lora_oracle.h"
 #include "models/h3/lora_policy.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

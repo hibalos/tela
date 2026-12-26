@@ -172,7 +172,22 @@ __device__ __forceinline__ uint32_t load_u32_partial(const void* gmem_src, int o
 }
 #endif
 
-__device__ __forceinline__ void cp_async16(uint32_t smem_dst, const void* gmem_src, int src_bytes = 16) {
+__device__ __forceinline__ void cp_async16(uint32_t smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(smem_dst), "l"(gmem_src) : "memory");
+#else
+  const uint4 v = *static_cast<const uint4*>(gmem_src);
+  asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+               :: "r"(smem_dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+#endif
+}
+
+__device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src) {
+  cp_async16(smem_addr(smem_dst), gmem_src);
+}
+
+__device__ __forceinline__ void cp_async16(uint32_t smem_dst, const void* gmem_src, int src_bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                :: "r"(smem_dst), "l"(gmem_src), "r"(src_bytes)
@@ -191,7 +206,7 @@ __device__ __forceinline__ void cp_async16(uint32_t smem_dst, const void* gmem_s
 #endif
 }
 
-__device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src, int src_bytes = 16) {
+__device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src, int src_bytes) {
   cp_async16(smem_addr(smem_dst), gmem_src, src_bytes);
 }
 

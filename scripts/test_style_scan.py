@@ -59,6 +59,20 @@ CASES = (
     Case("shared-family-bad", "shared_family_bad", ("--strict",), 1, ("shared_family_filename",)),
     Case("shared-family-ok", "shared_family_ok", ("--strict",), 0, ("2_models_nn", "0 /   3 dirty files")),
     Case("large-file-advisory-ok", "large_file_advisory", ("--strict",), 0, ("Large files (advisory only",)),
+    Case("canonical-filename-bad", "canonical_filename_bad", ("--strict",), 1, ("canonical_filename", "pipeline/encode.cpp")),
+    Case("family-subdir-bad", "family_subdir_bad", ("--strict",), 1, ("model_family_allowlist", "mtp/")),
+    Case("family-pipeline-ok", "family_pipeline_ok", ("--strict",), 0, ("2_models_nn", "0 /   2 dirty files")),
+    Case("family-pipeline-stutter-bad", "family_pipeline_stutter_bad", ("--strict",), 1, ("model_family_allowlist", "stuttering filename")),
+    Case("multiline-cuda-check-ok", "multiline_cuda_check_ok", ("--strict",), 0, ("1_kernels", "0 /   1 dirty files")),
+    Case("cmake-foreach-sources-ok", "cmake_foreach_sources_ok", ("--strict",), 0, ("2_models_nn", "0 /   2 dirty files")),
+    Case("ctest-missing-mt-default-bad", "ctest_missing_mt_bad", ("--strict", "--include-tests"), 1, ("ctest_missing_mt", "foo_mt")),
+    Case("ctest-missing-mt-bad", "ctest_missing_mt_bad", ("--strict", "--include-tests", "--check-ctest-labels"), 1, ("ctest_missing_mt", "foo_mt")),
+    Case("ctest-missing-sanfast-bad", "ctest_missing_sanfast_bad", ("--strict", "--include-tests", "--check-ctest-labels"), 1, ("ctest_missing_sanitizer_fast", "bar_l0")),
+    Case("ctest-labels-ok", "ctest_labels_ok", ("--strict", "--include-tests"), 0, ("4_tests_build_docs", "0 /")),
+    Case("printf-path-cstr-bad", "printf_path_cstr_bad", ("--strict",), 1, ("printf_path_c_str",)),
+    Case("narrow-path-string-bad", "narrow_path_string_bad", ("--strict",), 1, ("narrow_path_string",)),
+    Case("utf8-path-loader-ok", "utf8_path_loader_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
+    Case("per-file-hits-printed", "dirty", (), 0, ("--- 1_kernels", "src/kernels/bad.cu", "[marker]")),
 )
 
 
@@ -174,6 +188,124 @@ def make_repo(root: Path, layout: str) -> Path:
         core.mkdir(parents=True, exist_ok=True)
         (core / "ok.cpp").write_text(CLEAN_CU, encoding="utf-8")
         return root
+    if layout == "canonical_filename_bad":
+        fam = root / "native" / "src" / "models" / "h3"
+        fam.mkdir(parents=True, exist_ok=True)
+        (fam / "pipeline_encode.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "family_subdir_bad":
+        sub = root / "native" / "src" / "models" / "h3" / "mtp"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "load.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "family_pipeline_ok":
+        for rel in (
+            "native/src/models/h3/pipeline/encode.cpp",
+            "native/src/models/h3/kernels/ops.cu",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "family_pipeline_stutter_bad":
+        sub = root / "native" / "src" / "models" / "h3" / "pipeline"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "pipeline_encode.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "multiline_cuda_check_ok":
+        k = root / "native" / "src" / "kernels"
+        k.mkdir(parents=True, exist_ok=True)
+        body = (
+            "namespace tela {\n"
+            "void f(void* p) {\n"
+            "    CUDA_CHECK(\n"
+            "        cudaFree(p));\n"
+            "}\n"
+            "}\n"
+        )
+        (k / "ok.cu").write_text(body, encoding="utf-8")
+        return root
+    if layout == "cmake_foreach_sources_ok":
+        for name in ("alpha", "beta"):
+            p = root / "native" / "src" / "models" / name / "dit.cpp"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(CLEAN_CU, encoding="utf-8")
+        cmake = (
+            "foreach(fam alpha beta)\n"
+            "  add_library(tela_${fam} STATIC src/models/${fam}/dit.cpp)\n"
+            "endforeach()\n"
+        )
+        (root / "native" / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
+        return root
+    if layout == "ctest_missing_mt_bad":
+        (root / "native" / "src").mkdir(parents=True, exist_ok=True)
+        t = root / "native" / "tests" / "cpu"
+        t.mkdir(parents=True, exist_ok=True)
+        (t / "foo_mt.cpp").write_text("#include <thread>\nint main() { std::thread t; return 0; }\n", encoding="utf-8")
+        (root / "native" / "CMakeLists.txt").write_text("tela_add_test(cpu foo_mt tests/cpu/foo_mt.cpp)\n", encoding="utf-8")
+        return root
+    if layout == "ctest_missing_sanfast_bad":
+        (root / "native" / "src").mkdir(parents=True, exist_ok=True)
+        t = root / "native" / "tests" / "l0"
+        t.mkdir(parents=True, exist_ok=True)
+        (t / "bar_l0.cpp").write_text('int main(int argc, char** argv) { return argc > 1 && argv[1] == "--fast"; }\n', encoding="utf-8")
+        (root / "native" / "CMakeLists.txt").write_text("tela_add_test(l0 bar_l0 tests/l0/bar_l0.cpp)\n", encoding="utf-8")
+        return root
+    if layout == "ctest_labels_ok":
+        (root / "native" / "src").mkdir(parents=True, exist_ok=True)
+        tc = root / "native" / "tests" / "cpu"
+        tl = root / "native" / "tests" / "l0"
+        tc.mkdir(parents=True, exist_ok=True)
+        tl.mkdir(parents=True, exist_ok=True)
+        (tc / "foo_mt.cpp").write_text("#include <thread>\nint main() { std::thread t; return 0; }\n", encoding="utf-8")
+        (tl / "bar_l0.cpp").write_text('int main(int argc, char** argv) { return argc > 1 && argv[1] == "--fast"; }\n', encoding="utf-8")
+        cmake = (
+            "tela_add_test(cpu foo_mt tests/cpu/foo_mt.cpp)\n"
+            'set_tests_properties(foo_mt PROPERTIES LABELS "cpu;mt")\n'
+            "tela_add_test(l0 bar_l0 tests/l0/bar_l0.cpp)\n"
+            'set_tests_properties(bar_l0 PROPERTIES LABELS "l0;sanitizer_fast")\n'
+        )
+        (root / "native" / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
+        return root
+    if layout == "printf_path_cstr_bad":
+        core = root / "native" / "src" / "core"
+        core.mkdir(parents=True, exist_ok=True)
+        (core / "log_path.cpp").write_text(
+            "#include <cstdio>\n#include <filesystem>\n"
+            "namespace tela {\n"
+            "void show(const std::filesystem::path& p) {\n"
+            '    std::printf("%s\\n", p.c_str());\n'
+            "}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "narrow_path_string_bad":
+        core = root / "native" / "src" / "core"
+        core.mkdir(parents=True, exist_ok=True)
+        (core / "safetensors.cpp").write_text(
+            "#include <filesystem>\n#include <string>\n"
+            "namespace tela {\n"
+            "std::string leaf(const std::filesystem::path& p) {\n"
+            "    return p.filename().string();\n"
+            "}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "utf8_path_loader_ok":
+        core = root / "native" / "src" / "core"
+        core.mkdir(parents=True, exist_ok=True)
+        (core / "safetensors.cpp").write_text(
+            "#include <cstdio>\n#include <filesystem>\n#include <string>\n"
+            "namespace tela {\n"
+            "void show(const std::filesystem::path& p) {\n"
+            '    std::printf("%s\\n", parse::utf8_from_path(p).c_str());\n'
+            "}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        return root
     raise AssertionError(f"unknown layout {layout}")
 
 
@@ -264,6 +396,31 @@ def main() -> int:
         print(f"{'PASS' if ok else 'FAIL'} windows-backslash-paths: ok={ok}")
         if not ok:
             failures += 1
+
+        checks += 1
+        dw_repo = base / "dead-wiring-repo"
+        src_core = dw_repo / "native" / "src" / "core"
+        src_core.mkdir(parents=True, exist_ok=True)
+        (src_core / "live.cpp").write_text("namespace tela {\nint live_fn() { return 1; }\n}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(dw_repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(dw_repo), "config", "user.email", "t@t.invalid"], check=True)
+        subprocess.run(["git", "-C", str(dw_repo), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(dw_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(dw_repo), "commit", "-q", "-m", "base"], check=True)
+        (src_core / "live.cpp").write_text(
+            "namespace tela {\n"
+            "int orphan_helper(int x) { return x + 1; }\n"
+            "int used_helper(int x) { return x * 2; }\n"
+            "int live_fn() { return used_helper(1); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rc, out = run_gate(dw_repo, ("--strict", "--check-dead-wiring", "HEAD"), base / "dw.json")
+        ok = rc == 1 and "orphan_helper" in out and "used_helper" not in out
+        print(f"{'PASS' if ok else 'FAIL'} dead-wiring-catches-orphan: rc={rc}")
+        if not ok:
+            failures += 1
+            print(f"  out={out[:400]}")
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0

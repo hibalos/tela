@@ -1,9 +1,9 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "kernels/linear/int8_groupwise.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -219,18 +219,15 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
   const int cols = 259;
   const auto a_f32 = test_gpu::rand_vec<float>(rng, sz(rows, cols), 2.0);
   const auto b_bf16 = test_gpu::rand_bf16(rng, sz(rows, cols), 1.5);
-  const auto bias = test_gpu::rand_bf16(rng, cols, 0.5);
 
   DeviceBuf<__nv_bfloat16> d_dst(b_bf16);
   const DeviceBuf<float> d_src(a_f32);
-  const DeviceBuf<__nv_bfloat16> d_bias(bias);
   DeviceBuf<__nv_bfloat16> d_conv(sz(rows, cols));
   DeviceBuf<float> d_back_f32(sz(rows, cols));
 
   tela::norm::f32_to_bf16(d_src.ptr, d_conv.ptr, a_f32.size(), 0);
   tela::norm::bf16_to_f32(d_conv.ptr, d_back_f32.ptr, a_f32.size(), 0);
   tela::norm::add_f32_to_bf16(d_dst.ptr, d_src.ptr, a_f32.size(), 0);
-  tela::norm::add_bias(d_dst.ptr, d_bias.ptr, rows, cols, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   const auto got_conv = d_conv.download();
@@ -241,9 +238,8 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
       const std::size_t idx = sz(r, cols) + c;
       require(__bfloat162float(got_conv[idx]) == bf16_round(a_f32[idx]), "f32_to_bf16 mismatch");
       require(got_back[idx] == __bfloat162float(got_conv[idx]), "bf16_to_f32 mismatch");
-      const float step1 = bf16_round(__bfloat162float(b_bf16[idx]) + a_f32[idx]);
-      const float step2 = bf16_round(step1 + __bfloat162float(bias[c]));
-      require(__bfloat162float(got_add[idx]) == step2, "add_f32_to_bf16/add_bias mismatch");
+      const float want_add = bf16_round(__bfloat162float(b_bf16[idx]) + a_f32[idx]);
+      require(__bfloat162float(got_add[idx]) == want_add, "add_f32_to_bf16 mismatch");
     }
   }
 
@@ -256,22 +252,6 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
             tela::norm::bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(d_ovl.ptr), d_ovl.ptr, a_f32.size(), 0);
           }).empty(),
           "norm::bf16_to_f32 must reject overlapping x/out");
-
-  const auto gate = test_gpu::rand_bf16(rng, sz(rows, cols), 2.0);
-  const auto up = test_gpu::rand_bf16(rng, sz(rows, cols), 2.0);
-  const DeviceBuf<__nv_bfloat16> d_g(gate), d_u(up);
-  DeviceBuf<__nv_bfloat16> d_geglu_split(sz(rows, cols));
-  tela::norm::geglu_tanh(d_g.ptr, d_u.ptr, d_geglu_split.ptr, sz(rows, cols), 0);
-  CUDA_CHECK(cudaDeviceSynchronize());
-  const auto got_gs = d_geglu_split.download();
-  for (std::size_t i = 0; i < got_gs.size(); ++i) {
-    const float gv = __bfloat162float(gate[i]);
-    const float uv = __bfloat162float(up[i]);
-    const float gelu = 0.5f * gv * (1.0f + std::tanh(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv)));
-    const float want = bf16_round(gelu * uv);
-    require(std::fabs(__bfloat162float(got_gs[i]) - want) <= std::max(1e-3f, 1.2e-2f * std::fabs(want)),
-            "geglu_tanh split mismatch");
-  }
 
   const int neox_toks = 17;
   const int q_heads = 16;
@@ -302,16 +282,19 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
         const std::size_t base = sz(t, q_heads * hd) + h * hd;
         const float x0 = __bfloat162float(q_in[base + p]);
         const float x1 = __bfloat162float(q_in[base + p + hd / 2]);
-        require(std::fabs(__bfloat162float(q_out[base + p]) - bf16_round(x0 * cs - x1 * sn)) < 1e-2f,
+        const float r0 = x0 * cs - x1 * sn;
+        const float r1 = x0 * sn + x1 * cs;
+        require(std::fabs(__bfloat162float(q_out[base + p]) - r0) <= std::max(1e-4f, 0.005f * std::fabs(r0)),
                 "neox rope q c0 mismatch");
-        require(std::fabs(__bfloat162float(q_out[base + p + hd / 2]) - bf16_round(x0 * sn + x1 * cs)) < 1e-2f,
+        require(std::fabs(__bfloat162float(q_out[base + p + hd / 2]) - r1) <= std::max(1e-4f, 0.005f * std::fabs(r1)),
                 "neox rope q c1 mismatch");
       }
       for (int h = 0; h < kv_heads; ++h) {
         const std::size_t base = sz(t, kv_heads * hd) + h * hd;
         const float x0 = __bfloat162float(k_in[base + p]);
         const float x1 = __bfloat162float(k_in[base + p + hd / 2]);
-        require(std::fabs(__bfloat162float(k_out[base + p]) - bf16_round(x0 * cs - x1 * sn)) < 1e-2f,
+        const float r0 = x0 * cs - x1 * sn;
+        require(std::fabs(__bfloat162float(k_out[base + p]) - r0) <= std::max(1e-4f, 0.005f * std::fabs(r0)),
                 "neox rope k c0 mismatch");
       }
     }

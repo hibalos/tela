@@ -1,5 +1,6 @@
 #include "core/spill_file.h"
 
+#include "core/capacity.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
@@ -117,11 +118,14 @@ void SpillSession::finish_write() noexcept {
 
 SpillSession::Reservation SpillSession::reserve_span(std::size_t bytes) {
   const std::size_t aligned = checked_align_up(bytes);
+  admission::Ledger::Grant disk_grant = cuda::reserve_disk(dir_, aligned);
   std::lock_guard<std::mutex> lock(mu_);
   if (closed_) throw std::runtime_error("SpillSession: session already closed");
   if (!shards_.empty()) {
     const std::shared_ptr<Shard>& cur = shards_.back();
     if (aligned <= cur->capacity - cur->cursor) {
+      disk_grant.back([] {});
+      cur->disk_grant.absorb(std::move(disk_grant));
       const std::size_t off = cur->cursor;
       cur->cursor += aligned;
       ++active_writes_;
@@ -139,24 +143,30 @@ SpillSession::Reservation SpillSession::reserve_span(std::size_t bytes) {
     std::error_code ec;
     fs::remove(path, ec);
   };
-  for (;;) {
-    try {
-      shard->writer = os::DirectWriter(path, cap, allow_sparse_);
-      shard->mapped = std::make_shared<os::MappedFile>(path);
-      if (shard->writer.is_sparse() || cap == aligned) {
-        if (!shard->writer.is_sparse()) sparse_supported_ = false;
-        break;
-      }
-    } catch (...) {
-      reset_shard();
-      if (cap == aligned) throw;
-      cap = aligned;
-      continue;
-    }
-    sparse_supported_ = false;
-    reset_shard();
-    cap = aligned;
-  }
+  shards_.reserve(shards_.size() + 1);
+  disk_grant.back(
+      [&] {
+        for (;;) {
+          try {
+            shard->writer = os::DirectWriter(path, cap, allow_sparse_);
+            shard->mapped = std::make_shared<os::MappedFile>(path);
+            if (shard->writer.is_sparse() || cap == aligned) {
+              if (!shard->writer.is_sparse()) sparse_supported_ = false;
+              break;
+            }
+          } catch (...) {
+            reset_shard();
+            if (cap == aligned) throw;
+            cap = aligned;
+            continue;
+          }
+          sparse_supported_ = false;
+          reset_shard();
+          cap = aligned;
+        }
+      },
+      reset_shard);
+  shard->disk_grant = std::move(disk_grant);
   shard->capacity = cap;
   shard->cursor = aligned;
   shards_.push_back(shard);
@@ -210,10 +220,8 @@ void SpillSession::unlink_all() noexcept {
   std::error_code ec;
   for (std::shared_ptr<Shard>& s : to_remove) {
     const fs::path p = s->path;
-    s->mapped.reset();
-    s->writer.close();
-    s.reset();
-    fs::remove(p, ec);
+    admission::Ledger::Grant grant = std::move(s->disk_grant);
+    grant.teardown([&] { s->mapped.reset(); s->writer.close(); s.reset(); fs::remove(p, ec); });
   }
 }
 
@@ -278,7 +286,7 @@ LayerTable LayerTable::open(std::span<const std::size_t> layer_bytes, const fs::
   if (os::prefers_nvme_spill(need)) {
     t.session_ = SpillSession::open(spill_dir, spill_free_bytes);
     t.spilled_.resize(n);
-    t.stage_.resize(t.slot_bytes_);
+    t.stage_ = Pinned::unpinned(t.slot_bytes_);
   } else {
     t.ram_ = Pinned::unpinned(t.total_bytes_);
   }
@@ -306,7 +314,7 @@ void LayerTable::mark_committed(int layer) {
     ++committed_;
   }
   if (session_ && committed_ == sizes_.size()) {
-    std::vector<std::byte>{}.swap(stage_);
+    stage_.reset();
     staged_ = -1;
   }
 }
@@ -315,19 +323,19 @@ std::byte* LayerTable::stage(int layer) {
   check_layer(layer, "LayerTable::stage");
   const std::size_t idx = static_cast<std::size_t>(layer);
   if (!session_) return ram_->data() + offsets_[idx];
-  if (stage_.size() < slot_bytes_) stage_.resize(slot_bytes_);
-  std::memset(stage_.data(), 0, sizes_[idx]);
+  if (!stage_ || stage_->size() < slot_bytes_) stage_ = Pinned::unpinned(slot_bytes_);
+  std::memset(stage_->data(), 0, sizes_[idx]);
   staged_ = layer;
-  return stage_.data();
+  return stage_->data();
 }
 
 void LayerTable::commit(int layer) {
   check_layer(layer, "LayerTable::commit");
   const std::size_t idx = static_cast<std::size_t>(layer);
   if (session_) {
-    if (staged_ != layer || stage_.size() < sizes_[idx])
+    if (staged_ != layer || !stage_ || stage_->size() < sizes_[idx])
       throw std::logic_error("LayerTable::commit: layer not staged");
-    spilled_[idx] = session_->write_host(stage_.data(), sizes_[idx]);
+    spilled_[idx] = session_->write_host(stage_->data(), sizes_[idx]);
     staged_ = -1;
   }
   mark_committed(layer);

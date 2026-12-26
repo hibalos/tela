@@ -2,12 +2,13 @@
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_liteca.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
 #include "core/log.h"
 #include "core/perf.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "nn/linear.h"
 
 #include <algorithm>
@@ -22,50 +23,104 @@ Model::~Model() = default;
 
 namespace {
 
+struct FnvHash {
+  std::uint64_t value = 14695981039346656037ull;
+  void mix(std::uint64_t v) noexcept { value = (value ^ v) * 1099511628211ull; }
+  void mix_ptr(const void* p) noexcept { mix(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p))); }
+  void mix_f32(float v) noexcept { mix(static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(v))); }
+};
+
+void mix_weight(FnvHash& h, const linear::Weight& w) noexcept {
+  h.mix_ptr(w.codes);
+  h.mix_ptr(w.scale);
+  h.mix_ptr(w.bias);
+  h.mix(static_cast<std::uint64_t>(w.rows));
+  h.mix(static_cast<std::uint64_t>(w.cols));
+  h.mix_ptr(w.w_scale);
+  h.mix_ptr(w.lora_up);
+  h.mix_ptr(w.lora_down);
+  h.mix_ptr(w.smooth_scale);
+  h.mix(static_cast<std::uint64_t>(w.rank));
+  h.mix(static_cast<std::uint64_t>(w.group_size));
+  h.mix_ptr(w.block_scale);
+  h.mix(static_cast<std::uint64_t>(w.hadamard));
+  h.mix(static_cast<std::uint64_t>(w.scale_stride));
+}
+
+void mix_basis(FnvHash& h, const basis::Factors& f) noexcept {
+  h.mix_ptr(f.a);
+  h.mix_ptr(f.b);
+  h.mix(static_cast<std::uint64_t>(f.basis_count));
+  h.mix(static_cast<std::uint64_t>(f.out_dim));
+  h.mix(static_cast<std::uint64_t>(f.in_dim));
+  h.mix(static_cast<std::uint64_t>(f.rank));
+  h.mix_f32(f.scale);
+}
+
 std::uint64_t hash_weights(const Model& model) {
-  std::uint64_t h = 14695981039346656037ull;
-  auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
-  auto mix_ptr = [&](const void* p) { mix(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p))); };
+  FnvHash h;
+  h.mix(static_cast<std::uint64_t>(model.heap.base_address()));
+  h.mix(static_cast<std::uint64_t>(model.heap.mapped()));
+  h.mix(static_cast<std::uint64_t>(model.branch_heap.base_address()));
+  h.mix(static_cast<std::uint64_t>(model.branch_heap.mapped()));
+  h.mix(static_cast<std::uint64_t>(model.controlnet ? model.controlnet->heap.base_address() : 0));
+  h.mix(static_cast<std::uint64_t>(model.controlnet ? model.controlnet->heap.mapped() : 0));
+  h.mix(static_cast<std::uint64_t>(model.resident_blocks));
+  h.mix(static_cast<std::uint64_t>(model.buffers.row_mod_stride));
 
-  mix(static_cast<std::uint64_t>(model.heap.base_address()));
-  mix(static_cast<std::uint64_t>(model.heap.mapped()));
-  mix(static_cast<std::uint64_t>(model.branch_heap.base_address()));
-  mix(static_cast<std::uint64_t>(model.branch_heap.mapped()));
-  mix(model.weights.branch_generation);
-  mix_ptr(model.weights.io.video_patch);
-  mix_ptr(model.weights.io.audio_patch);
-  mix_ptr(model.weights.io.head_adaln);
-  mix_ptr(model.weights.io.video_patch_bias);
-  mix_ptr(model.weights.io.audio_patch_bias);
-  mix_ptr(model.weights.io.head_adaln_bias);
-  mix_ptr(model.weights.head.video_w);
-  mix_ptr(model.weights.head.audio_w);
-  mix_ptr(model.weights.head.video_b);
-  mix_ptr(model.weights.head.audio_b);
+  const Weights& w = model.weights;
+  h.mix(w.branch_generation);
+  h.mix(static_cast<std::uint64_t>(w.adaln_unpruned));
+  h.mix(static_cast<std::uint64_t>(w.has_audio));
+  h.mix_ptr(w.head_norm);
+  h.mix_ptr(w.curve_table);
+  h.mix_ptr(w.inv_freq);
+  h.mix_ptr(w.io.video_patch);
+  h.mix_ptr(w.io.audio_patch);
+  h.mix_ptr(w.io.head_adaln);
+  h.mix_ptr(w.io.video_patch_bias);
+  h.mix_ptr(w.io.audio_patch_bias);
+  h.mix_ptr(w.io.head_adaln_bias);
 
-  for (const Block& blk : model.weights.blocks) {
-    mix(static_cast<std::uint64_t>(blk.format));
-    mix_ptr(blk.qkv.codes);
-    mix_ptr(blk.qkv.scale);
-    mix_ptr(blk.qkv.lora_down);
-    mix_ptr(blk.qkv.lora_up);
-    mix((std::uint64_t(blk.qkv.group_size) << 16) | std::uint64_t(blk.qkv.rank));
-    mix_ptr(blk.out.codes);
-    mix_ptr(blk.fc1.codes);
-    mix_ptr(blk.fc2.codes);
-    mix_ptr(blk.norm1);
-    mix_ptr(blk.norm2);
-    mix_ptr(blk.q_norm);
-    mix_ptr(blk.k_norm);
-    mix_ptr(blk.adaln);
-    mix_ptr(blk.adaln_bias);
+  const StepHead& head = w.head;
+  h.mix(static_cast<std::uint64_t>(head.kind));
+  h.mix_ptr(head.video_w);
+  h.mix_ptr(head.audio_w);
+  h.mix_ptr(head.video_b);
+  h.mix_ptr(head.audio_b);
+  h.mix_ptr(head.base_video_w);
+  h.mix_ptr(head.base_audio_w);
+  h.mix_ptr(head.base_video_b);
+  h.mix_ptr(head.base_audio_b);
+  h.mix(static_cast<std::uint64_t>(head.pdd_steps));
+  h.mix(static_cast<std::uint64_t>(head.pdd_audio_steps));
+  h.mix(static_cast<std::uint64_t>(head.pdd_sigmas.size()));
+  for (float s : head.pdd_sigmas) h.mix_f32(s);
+  h.mix(static_cast<std::uint64_t>(head.basis_kind));
+  mix_basis(h, head.video_basis);
+  mix_basis(h, head.audio_basis);
+
+  for (const Block& blk : w.blocks) {
+    h.mix(static_cast<std::uint64_t>(blk.format));
+    mix_weight(h, blk.qkv);
+    mix_weight(h, blk.out);
+    mix_weight(h, blk.fc1);
+    mix_weight(h, blk.fc2);
+    h.mix_ptr(blk.norm1);
+    h.mix_ptr(blk.norm2);
+    h.mix_ptr(blk.q_norm);
+    h.mix_ptr(blk.k_norm);
+    h.mix_ptr(blk.adaln);
+    h.mix_ptr(blk.adaln_bias);
+    h.mix_ptr(blk.base_adaln);
+    h.mix_ptr(blk.base_adaln_bias);
     for (int j = 0; j < 4; ++j) {
-      mix_ptr(blk.branch[j].data());
-      mix(static_cast<std::uint64_t>(blk.branch[j].size()));
-      for (const lora::Factors& f : blk.branch[j]) mix(lora::hash(f));
+      h.mix_ptr(blk.branch[j].data());
+      h.mix(static_cast<std::uint64_t>(blk.branch[j].size()));
+      for (const lora::Factors& f : blk.branch[j]) h.mix(lora::hash(f));
     }
   }
-  return h;
+  return h.value;
 }
 
 int current_graph_device(const Model& model) {
@@ -203,18 +258,16 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
     const std::size_t graph_headroom =
         std::max<std::size_t>(std::size_t(block_count) * (2ull << 20), std::size_t(64) << 20);
     const int dev = current_graph_device(model);
-    gpu::NothrowDeviceGuard dev_guard(dev);
-    std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    if (const auto info = cuda::try_device_vram_info(dev)) {
       const std::size_t lc_vram = model.liteca_cache ? model.liteca_cache->vram_bytes() : 0;
       const std::size_t owned = vram::sat_add(
           vram::sat_add(model.heap.mapped(), model.branch_heap.mapped()),
-          vram::sat_add(vram::sat_add(model.arena.capacity(), lc_vram), vram::k_ctx_overhead_bytes));
+          vram::sat_add(vram::sat_add(model.arena.capacity(), lc_vram), controlnet::mapped_bytes(model)));
+      const std::size_t proc_used = std::max(owned, cuda::self_used_bytes(dev));
       const std::size_t avail =
-          model.vram_budget > 0 ? std::min(free_b, vram::sat_sub(model.vram_budget, owned)) : free_b;
+          model.vram_budget > 0 ? std::min(info->free_bytes, vram::sat_sub(model.vram_budget, proc_used))
+                                : info->free_bytes;
       if (avail < graph_headroom) return {false, perf::k_off_low_vram};
-    } else {
-      (void)cudaGetLastError();
     }
   }
 

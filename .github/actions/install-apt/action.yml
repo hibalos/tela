@@ -1,0 +1,49 @@
+name: Install Apt Packages with Retry
+description: Resilient apt-get install wrapper with optional PPA and NVIDIA CUDA apt keyring setup.
+
+inputs:
+  packages:
+    description: Space-separated apt packages to install
+    required: true
+  cuda-ubuntu-repo:
+    description: Optional NVIDIA CUDA Ubuntu repo slug (e.g. ubuntu2204) to register before install
+    required: false
+    default: ""
+  add-toolchain-ppa:
+    description: Add ppa:ubuntu-toolchain-r/test (needed on ubuntu-22.04 for g++-13)
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install packages via apt-get
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+        CUDA_UBUNTU_REPO: ${{ inputs.cuda-ubuntu-repo }}
+        ADD_TOOLCHAIN_PPA: ${{ inputs.add-toolchain-ppa }}
+      run: |
+        set -euo pipefail
+        if [[ "${ADD_TOOLCHAIN_PPA}" == "true" || -n "${CUDA_UBUNTU_REPO}" ]]; then
+          sudo apt-get -o Acquire::Retries=10 update
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common curl ca-certificates gnupg
+          if [[ "${ADD_TOOLCHAIN_PPA}" == "true" ]]; then
+            sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
+          fi
+          if [[ -n "${CUDA_UBUNTU_REPO}" ]]; then
+            curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/${CUDA_UBUNTU_REPO}/x86_64/cuda-keyring_1.1-1_all.deb" -o /tmp/cuda-keyring.deb
+            sudo dpkg -i /tmp/cuda-keyring.deb
+          fi
+        fi
+        # shellcheck disable=SC2086
+        for attempt in 1 2 3 4 5; do
+          sudo apt-get -o Acquire::Retries=10 update && \
+            sudo apt-get -o Acquire::Retries=10 install -y --fix-missing ${PACKAGES} && break
+          if [[ "${attempt}" -eq 5 ]]; then
+            echo "apt failed after 5 attempts" >&2
+            exit 1
+          fi
+          echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
+          sleep 15
+        done

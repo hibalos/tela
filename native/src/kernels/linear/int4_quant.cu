@@ -114,29 +114,6 @@ __global__ void __launch_bounds__(256)
   reinterpret_cast<float4*>(dst)[1] = make_float4(cur[4] + dq[4], cur[5] + dq[5], cur[6] + dq[6], cur[7] + dq[7]);
 }
 
-template <int GroupSize>
-__global__ void __launch_bounds__(256)
-    quantize_residual_weight_kernel(const float* __restrict__ residual, int rows, int cols, float clip_ratio,
-                                    std::uint8_t* __restrict__ q_weight, __half* __restrict__ w_scale_nk) {
-  constexpr int kLanesPerGrp = GroupSize / 8;
-  constexpr int kGrpsPerBlock = 256 / kLanesPerGrp;
-  const int groups = cols / GroupSize;
-  const int grp_global = blockIdx.x * kGrpsPerBlock + (threadIdx.x / kLanesPerGrp);
-  if (grp_global >= rows * groups) return;
-  const int row = grp_global / groups;
-  const int g = grp_global % groups;
-  const int tg = threadIdx.x & (kLanesPerGrp - 1);
-  const int col = g * GroupSize + tg * 8;
-
-  float v[8];
-  load_floats8(residual + std::size_t(row) * cols + col, v);
-  walsh_hadamard<GroupSize>(v, tg);
-  __half s_h;
-  const std::uint32_t packed = quantize_group_pack<GroupSize>(v, clip_ratio, s_h);
-  *reinterpret_cast<std::uint32_t*>(q_weight + std::size_t(row) * (cols / 2) + col / 2) = packed;
-  if (tg == 0) w_scale_nk[std::size_t(row) * groups + g] = s_h;
-}
-
 // 32 rows/CTA, 16.4 KB SMEM (sX[2][32x64] + sL[64x64]), 3 CTAs/SM, 0 spills on sm_86/sm_89.
 template <bool HasNorm, bool HasResidual, bool EmitNorm = false>
 __global__ void __launch_bounds__(256, 3)
@@ -1357,13 +1334,6 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
 Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, const Weight& w, void* memory,
                     __nv_bfloat16* smooth_out, cudaStream_t stream) {
   return quantize_norm_impl<false>(norm, x, begin, rows, cols, w, memory, smooth_out, stream);
-}
-
-void quantize_residual_weight(const float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
-                              __half* w_scale_nk, cudaStream_t stream, int group) {
-  dispatch_residual_groups(rows, cols, group, "quantize_residual_weight", [&]<int G>(int blocks) {
-    quantize_residual_weight_kernel<G><<<blocks, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
-  });
 }
 
 void add_dequant_residual_weight(float* residual, int rows, int cols, const std::uint8_t* q_weight,

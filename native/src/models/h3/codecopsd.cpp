@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -54,8 +55,9 @@ std::pair<int, int> cell_range(int o, int in_len, int out_len) {
 std::string find_codec_ffmpeg(const fs::path& override_path) {
   auto usable = [](const fs::path& p) { return os::is_executable(p); };
   if (!override_path.empty()) {
-    if (!usable(override_path)) throw std::runtime_error("codecopsd: ffmpeg override not executable: " + override_path.string());
-    return override_path.string();
+    if (!usable(override_path))
+      throw std::runtime_error("codecopsd: ffmpeg override not executable: " + parse::utf8_from_path(override_path));
+    return parse::utf8_from_path(override_path);
   }
   if (const std::string env = os::env_var("H3_CODEC_FFMPEG"); !env.empty()) {
     if (!usable(parse::path_from_utf8(env)))
@@ -68,7 +70,7 @@ std::string find_codec_ffmpeg(const fs::path& override_path) {
   }
   if (const fs::path dir = os::executable_dir(); !dir.empty()) {
     for (const char* rel : {"tools/ffmpeg-7.0.2", "../tools/ffmpeg-7.0.2", "../../tools/ffmpeg-7.0.2"}) {
-      if (usable(dir / rel)) return (dir / rel).string();
+      if (usable(dir / rel)) return parse::utf8_from_path(dir / rel);
     }
   }
   return "ffmpeg";
@@ -131,7 +133,7 @@ void encode_h264(const std::uint8_t* rgb, int t, int h, int w, const KindConfig&
       ffmpeg, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", size_arg,
       "-r", fps_arg, "-i", "-", "-an", "-c:v", "libx264", "-preset", cfg.preset, "-crf", crf_arg,
       "-g", gop_arg, "-threads", threads_arg, "-pix_fmt", "yuv444p",
-      "-x264-params", x264_params, mp4_path.string()};
+      "-x264-params", x264_params, parse::utf8_from_path(mp4_path)};
 
   const int rc = os::run_subprocess_stdin(args, rgb, std::size_t(t) * h * w * 3);
   if (rc != 0)
@@ -168,8 +170,9 @@ void check_av(int err, const char* what) {
 }
 
 int open_h264_decoder(const fs::path& mp4_path, AvSession& av) {
-  av_log_set_level(AV_LOG_QUIET);
-  const std::string mp4_utf8 = mp4_path.string();
+  static std::once_flag av_log_once;
+  std::call_once(av_log_once, [] { av_log_set_level(AV_LOG_QUIET); });
+  const std::string mp4_utf8 = parse::utf8_from_path(mp4_path);
   check_av(avformat_open_input(&av.fmt, mp4_utf8.c_str(), nullptr, nullptr), "avformat_open_input");
   check_av(avformat_find_stream_info(av.fmt, nullptr), "avformat_find_stream_info");
   const AVCodec* decoder = nullptr;
@@ -697,8 +700,8 @@ std::vector<std::uint8_t> ref_mask_from_rgb(const std::uint8_t* rgb, int t, int 
 std::vector<std::uint8_t> load_ref_mask(const fs::path& path, int target_t, int target_h, int target_w,
                                         int guide_frames) {
   if (path.empty()) return {};
-  if (!fs::exists(path)) throw std::runtime_error("ref_mask not found: " + path.string());
-  const std::string ext = parse::ascii_lower(path.extension().string());
+  if (!fs::exists(path)) throw std::runtime_error("ref_mask not found: " + parse::utf8_from_path(path));
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(path.extension()));
   constexpr std::array<std::string_view, 5> img_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"};
   if (std::find(img_exts.begin(), img_exts.end(), ext) != img_exts.end()) {
     const Picture pic = read_picture(path);

@@ -421,17 +421,79 @@ class TelaComposableNodesTest(unittest.TestCase):
             self.assertNotIn("lock-video", inpaint)
 
             (adv,) = tela_nodes.TelaAdvancedOptions().build(
-                sampler="euler", spark="on", spark_topk=0.2, step_cache="tea", ref_cache="dna"
+                sampler="euler",
+                spark="on",
+                spark_topk=0.2,
+                spark_warmup=0.15,
+                step_cache="liteca",
+                ref_cache="dna",
+                latent_upscaler="refvsr.safetensors:denoise=0.5:spark-warmup=0.0",
+                controlnet="union.safetensors:1.5:0:0.75",
             )
             self.assertEqual(adv["sampler"], "euler")
             self.assertEqual(adv["spark"], "on")
             self.assertEqual(adv["spark-topk"], 0.2)
-            for denied in ("preset", "lora", "dwd-adapter", "image-vae", "quant"):
+            self.assertEqual(adv["spark-warmup"], 0.15)
+            self.assertEqual(adv["step-cache"], "liteca")
+            self.assertEqual(adv["latent-upscaler"], "refvsr.safetensors:denoise=0.5:spark-warmup=0.0")
+            self.assertEqual(adv["controlnet"], "union.safetensors:1.5:0:0.75")
+            for denied in (
+                "preset",
+                "lora",
+                "dwd-adapter",
+                "image-vae",
+                "quant",
+                "vram-budget",
+                "ram-budget",
+                "residency",
+                "one-shot",
+                "prompt-refs",
+            ):
                 self.assertNotIn(denied, adv)
         finally:
             if np is None:
                 patch_ctx.stop()
             os.unlink(vid_path)
+
+    def test_video_render_attaches_control_and_controlnet_payload(self):
+        captured = {}
+        mp4_payload = b"\x00\x00\x00\x18ftypmp42controltest"
+
+        def fake_urlopen(req, timeout=600):
+            if req.get_method() == "POST" and req.full_url.endswith("/v1/videos"):
+                captured["payload"] = json.loads(req.data.decode("utf-8"))
+                return _json_response({"id": "vid_cn", "status": "completed"}, status=202)
+            if req.get_method() == "GET" and req.full_url.endswith("/v1/videos/vid_cn/content"):
+                return _FakeResponse(200, mp4_payload)
+            if req.get_method() == "DELETE" and req.full_url.endswith("/v1/videos/vid_cn"):
+                return _json_response({"id": "vid_cn", "deleted": True})
+            raise AssertionError(f"unexpected {req.get_method()} {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl_mp4 = os.path.join(td, "depth.mp4")
+            with open(ctrl_mp4, "wb") as fp:
+                fp.write(b"fake-depth-mp4")
+            out_path = os.path.join(td, "out.mp4")
+            (adv,) = tela_nodes.TelaAdvancedOptions().build(
+                controlnet="union.safetensors:1.25:0.1:0.8",
+                spark_warmup=0.0,
+            )
+            with mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+                (res_path, _, _) = tela_nodes.TelaVideoRender().render(
+                    server_url="http://127.0.0.1:8765",
+                    prompt="controlled",
+                    size="736x1024",
+                    frames=39,
+                    seed=1,
+                    audio="generate",
+                    output_path=out_path,
+                    control_video_path=ctrl_mp4,
+                    advanced=adv,
+                )
+            self.assertEqual(res_path, out_path)
+            self.assertEqual(captured["payload"]["controlnet"], "union.safetensors:1.25:0.1:0.8")
+            self.assertEqual(captured["payload"]["spark-warmup"], 0.0)
+            self.assertTrue(captured["payload"]["control"].startswith("data:video/mp4;base64,"))
 
     def test_refmod_list_and_free_vram(self):
         def fake_urlopen(req, timeout=60):

@@ -340,6 +340,19 @@ std::size_t scratch_bytes(const Settings& settings, const plan::Layout& layout, 
   return spark_eligible(settings, layout) ? spark::scratch_bytes(layout, heads) : 0;
 }
 
+bool check_spark_eligible(const Settings& settings, const plan::Layout& layout) {
+  if (settings.variant != Variant::spark) return false;
+  if (spark_eligible(settings, layout)) return true;
+  if (layout.rows >= settings.min_rows) {
+    log_spark_fallback(layout);
+    perf::state().note("spark_fallback", "dense");
+  } else {
+    log("plan", "spark_skipped=dense rows=" + std::to_string(layout.rows) +
+                    " min_rows=" + std::to_string(settings.min_rows));
+  }
+  return false;
+}
+
 void begin(const Settings& settings, const plan::Layout& layout, const ModelDims& dims, Resources& resources,
            void* state, cudaStream_t stream, bool prepare_reblock) {
   const std::vector<std::int32_t> tables = dense::order(layout, dims.heads);
@@ -347,18 +360,13 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
   std::size_t used = dense_state_bytes(layout, dims.heads);
   const bool ref_active = ref_cache_active(settings, layout);
   const bool active_samples_only = use_active_spark_samples(settings, layout, dims.blocks);
-  if (settings.variant == Variant::spark) {
-    if (spark_eligible(settings, layout)) {
-      spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, active_samples_only);
-      if (prepare_reblock && settings.reblock_reuse) {
-        if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
-        resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
-      }
-      used += spark::state_bytes(layout, dims.heads);
-    } else if (layout.rows >= settings.min_rows) {
-      log_spark_fallback(layout);
-      perf::state().note("spark_fallback", "dense");
+  if (check_spark_eligible(settings, layout)) {
+    spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, active_samples_only);
+    if (prepare_reblock && settings.reblock_reuse) {
+      if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
+      resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
     }
+    used += spark::state_bytes(layout, dims.heads);
   }
   const int max_blocks = reuse_max_blocks(settings, layout, dims.blocks);
   const int reusable = max_blocks > 0 ? layout.rows - reusable_begin(layout) : 0;

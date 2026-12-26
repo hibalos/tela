@@ -10,11 +10,11 @@
 #include <string>
 #include <vector>
 
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
 #include "models/common/spectral_kernels.h"
 #include "models/common/spectral.h"
-#include "spectral_oracle.h"
+#include "common/spectral_oracle.h"
 
 namespace {
 

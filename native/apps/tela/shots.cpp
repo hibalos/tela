@@ -266,9 +266,8 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
 }
 
 ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,
-                           double default_fps, const fs::path& output_mp4, const engine::VideoEncodeOptions& encode,
-                           std::string_view metadata_json, const engine::Family* family,
-                           const std::function<void(int)>& on_progress,
+                           double default_fps, const fs::path& output_mp4, std::string_view metadata_json,
+                           const engine::Family* family, const std::function<void(int)>& on_progress,
                            const std::function<ShotRenderOutput(const ShotRenderContext&)>& render_shot,
                            const fs::path& work_root, const ShotConcatFn& concat_fn) {
   if (shots.empty()) throw BadRequest("--shots: expected a non-empty JSON array of shots", "shots");
@@ -380,7 +379,7 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
   if (concat_fn) {
     concat_fn(shot_mp4s, stats);
   } else {
-    engine::concat_clips(shot_mp4s, output_mp4, encode, metadata_json);
+    engine::concat_clips(shot_mp4s, output_mp4, metadata_json);
   }
   emit_agg(99);
   return stats;

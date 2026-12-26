@@ -1,4 +1,5 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -455,9 +456,8 @@ struct Timing3 {
 };
 
 int choose_slots(std::size_t slot_bytes, std::size_t l2_bytes) {
-  std::size_t free_b = 0, total_b = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-  const std::size_t max_pool = std::min<std::size_t>(4ull << 30, free_b / 3);
+  const auto vram = tela::cuda::device_vram_info();
+  const std::size_t max_pool = std::min<std::size_t>(4ull << 30, vram.free_bytes / 3);
   const std::size_t min_pool = std::max<std::size_t>(64ull << 20, 2ull * l2_bytes);
   if (slot_bytes == 0) return 2;
   std::size_t n = std::max<std::size_t>((min_pool + slot_bytes - 1) / slot_bytes, slot_bytes < min_pool ? 2 : 1);

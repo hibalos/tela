@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "core/spill_file.h"
@@ -118,7 +118,7 @@ void check_int8_and_spill_backing() {
   std::filesystem::remove(i8_base);
 
   const check::ScratchDir spill_root("backing_spill");
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
   try {
     constexpr std::size_t k_layer_bytes = 64 * 1024;
     LayerTable tbl = LayerTable::open(k_layer_bytes, 2, spill_root.dir);

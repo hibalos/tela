@@ -1,10 +1,11 @@
 #include "models/h3/pipeline/internal.h"
 
+#include "core/capacity.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "engine/media.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "models/h3/av_latent.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/controlnet.h"
@@ -193,7 +194,7 @@ void release_dit_pins_for_text(const model::Options& opts, model::Model& model, 
   const std::size_t enc_need =
       codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
   if (enc_need > 0 &&
-      os::plan_host_tier(enc_need, enc_need, vram::probe_host_budget(opts.device)) != os::HostTier::host_pinned)
+      os::plan_host_tier(enc_need, enc_need, cuda::probe_host_budget(opts.device)) != os::HostTier::host_pinned)
     release_dit_host_pins(model, stream);
 }
 
@@ -268,12 +269,13 @@ engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model
 ConditioningResult run_conditioning(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                     engine::Cache& cache, cudaStream_t stream, RenderState& s,
                                     engine::RenderResult& out) {
+  const RefTokenPlan ref_plan = plan_ref_tokens(s.geometry, opts.codec_opsd, s.wplan.is_windowed());
   ConditioningResult cond;
-  cond.has_guide = s.geometry.has_any_vae_guide();
-  cond.is_pcrg = cond.has_guide && (opts.codec_opsd.mode == engine::RefTokensMode::pcrg);
+  cond.has_guide = ref_plan.has_guide;
+  cond.is_pcrg = ref_plan.is_pcrg;
 
   const auto mark = Clock::now();
-  if (!s.wplan.is_windowed() && cond.has_guide && opts.codec_opsd.is_enabled && !cond.is_pcrg) {
+  if (ref_plan.run_gaze) {
     const auto g0 = Clock::now();
     cond.gazes = codecs.gaze(s.eff, s.geometry, opts.codec_opsd);
     cond.gaze_ms = since_ms(g0);
@@ -282,7 +284,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
   const int prompt_frames = s.wplan.is_windowed() ? engine::window_pixel_frames(s.wplan.window_t) : 0;
   const EncodeContext ctx{
       .stream = stream,
-      .gazes = (cond.gazes && opts.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr,
+      .gazes = (cond.gazes && ref_plan.pass_vlm_gazes) ? &*cond.gazes : nullptr,
       .keyframes = s.keyframes.empty() ? nullptr : &s.keyframes,
       .prompt_frames = prompt_frames,
       .capture_saliency = prompt_frames == 0 && opts.codec_opsd.mode == engine::RefTokensMode::pcrg,
@@ -625,6 +627,15 @@ void check_audio_fields(const float* audio, int samples, int rate, int channels)
 
 }
 
+RefTokenPlan plan_ref_tokens(const engine::Geometry& g, const engine::CodecOpsdSettings& settings,
+                             bool is_windowed) noexcept {
+  const bool has_guide = g.has_any_vae_guide();
+  const bool is_pcrg = has_guide && (settings.mode == engine::RefTokensMode::pcrg);
+  const bool run_gaze = !is_windowed && (has_guide || g.has_any_vae_sheet()) && settings.is_enabled &&
+                        settings.mode == engine::RefTokensMode::codec;
+  return {has_guide, is_pcrg, run_gaze, run_gaze && settings.is_vlm_drop};
+}
+
 void check_inputs(const tela_inputs& in) {
   if (in.request) return;
   const std::vector<tela_video> guides = engine::input_guides(in);
@@ -662,14 +673,23 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
                                    float cfg_scale, bool has_dwd) {
   std::size_t deferred_dit_bytes = 0;
   if (model.heap.used() == 0) {
-    const std::size_t ring_est =
-        model.profile.precision.weights == linear::Format::bf16
-            ? (std::size_t(1600) << 20)
-            : (model.profile.precision.weights == linear::Format::int8 ? (std::size_t(900) << 20)
-                                                                       : (std::size_t(512) << 20));
-    deferred_dit_bytes = (std::size_t(1800) << 20) + ring_est;
-    if (!opts.controlnet.path.empty())
-      deferred_dit_bytes += model::controlnet::estimate_bytes(opts.controlnet.path, model.profile.precision.weights);
+    constexpr std::size_t k_inner = std::size_t(model::heads) * model::head_dim;
+    constexpr std::size_t k_block_elems =
+        (4u * k_inner + 3u * std::size_t(model::ffn)) * std::size_t(model::hidden);
+    const linear::Format fmt = model.profile.precision.weights;
+    const std::size_t one_block =
+        fmt == linear::Format::bf16 ? (k_block_elems * 2u)
+        : (fmt == linear::Format::int8 ? k_block_elems : ((k_block_elems * 9u) / 16u));
+    constexpr std::size_t k_refiner_elems =
+        std::size_t(model::refiner_block_count) * (4u * std::size_t(model::hidden) + 3u * std::size_t(model::ffn)) *
+        std::size_t(model::hidden);
+    constexpr std::size_t k_cond_elems = std::size_t(model::hidden) * std::size_t(model::text_dim);
+    const std::size_t non_block = (k_refiner_elems + k_cond_elems) * sizeof(__nv_bfloat16);
+    deferred_dit_bytes = vram::sat_add(non_block, vram::sat_add(one_block, one_block));
+    if (!opts.controlnet.path.empty()) {
+      deferred_dit_bytes = vram::sat_add(
+          deferred_dit_bytes, model::controlnet::estimate_bytes(opts.controlnet.path, model.profile.precision.weights));
+    }
   }
   return engine::plan_windows(
       g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap,

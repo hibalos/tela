@@ -256,6 +256,7 @@ struct Buffers {
   HeadScratch head_scratch;
   void *attn_scratch = nullptr, *out_scratch = nullptr, *mlp_scratch = nullptr;
   void *plan_scratch = nullptr, *ref_branch_scratch = nullptr, *stream_ring = nullptr;
+  void *control_stream_ring = nullptr;
   void *refiner_stage = nullptr, *block_hdr_stage = nullptr;
   std::size_t refiner_stage_bytes = 0;
   std::size_t attn_scratch_bytes = 0;

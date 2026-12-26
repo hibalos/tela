@@ -131,7 +131,7 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 self.assertEqual(len(seen_cmds), 1)
                 self.assertEqual(seen_cmds[0][-1], "--fast")
 
-                # 2. --full mode: adds initcheck with track-filtered-global-memory=no, memcheck --leak-check full, no --fast.
+                # 2. --full mode: adds initcheck with --initcheck-address-space all, memcheck --leak-check full, no --fast.
                 seen_cmds.clear()
                 rc_full = mod.main(["--build", str(root), "--full", "--filter", "^fast_one$"])
                 self.assertEqual(rc_full, 0)
@@ -141,8 +141,12 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 mem_cmd = [c for c in seen_cmds if "memcheck" in c][0]
                 self.assertEqual(mem_cmd[mem_cmd.index("--leak-check") + 1], "full")
                 init_cmd = [c for c in seen_cmds if "initcheck" in c][0]
-                self.assertIn("--initcheck-track-filtered-global-memory", init_cmd)
-                self.assertEqual(init_cmd[init_cmd.index("--initcheck-track-filtered-global-memory") + 1], "no")
+                self.assertIn("--initcheck-address-space", init_cmd)
+                self.assertEqual(init_cmd[init_cmd.index("--initcheck-address-space") + 1], "all")
+
+                # 2b. Fail closed (exit 1) when every invocation skips (passed == 0).
+                rc_all_skip = mod.main(["--build", str(root), "--filter", "^skip_one$", "--tools", "memcheck"])
+                self.assertEqual(rc_all_skip, 1)
 
                 # 3. Failure propagates exit code 1.
                 rc_fail = mod.main(["--build", str(root), "--filter", "^fail_one$", "--tools", "memcheck"])
@@ -169,6 +173,17 @@ class CheckCudaSanitizersTest(unittest.TestCase):
         self.assertEqual(res.returncode, 124)
         self.assertIn("partial", res.output)
         self.assertIn("output", res.output)
+
+    def test_find_sanitizer_cuda_path_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cuda_bin = Path(td) / "bin"
+            cuda_bin.mkdir(parents=True)
+            fake_san = cuda_bin / "compute-sanitizer"
+            fake_san.write_text("#!/bin/sh\n", encoding="utf-8")
+            with mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.dict(
+                mod.os.environ, {"CUDA_PATH": td}, clear=False
+            ):
+                self.assertEqual(mod.find_sanitizer(), str(fake_san))
 
 
 if __name__ == "__main__":

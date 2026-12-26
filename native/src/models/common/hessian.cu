@@ -808,15 +808,6 @@ LayerStats Capture::stats(int layer_idx, int group_idx) const {
   return LayerStats{.tokens = acc.tokens, .diag_rms_rel_err = acc.diag_rms_rel_err};
 }
 
-std::vector<double> Capture::x_rms_fp64(int layer_idx, int group_idx) const {
-  const auto& acc = states_.at(std::size_t(layer_idx)).groups.at(std::size_t(group_idx));
-  std::vector<double> out(acc.sum_sq.size(), 0.0);
-  if (acc.tokens == 0) return out;
-  const double inv_n = 1.0 / static_cast<double>(acc.tokens);
-  for (std::size_t c = 0; c < acc.sum_sq.size(); ++c) out[c] = std::sqrt(std::max(acc.sum_sq[c] * inv_n, 0.0));
-  return out;
-}
-
 const std::vector<__nv_bfloat16>& Capture::reservoir(int layer_idx, int group_idx) const {
   return states_.at(std::size_t(layer_idx)).groups.at(std::size_t(group_idx)).reservoir;
 }

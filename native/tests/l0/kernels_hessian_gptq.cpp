@@ -1,4 +1,5 @@
-#include "check.h"
+#include "common/test_kernels.h"
+#include "common/test_support.h"
 
 #include "core/arena.h"
 #include "core/check.h"
@@ -14,7 +15,7 @@
 #include "models/h3/dit.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/hessian.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <nlohmann/json.hpp>
 
@@ -318,11 +319,18 @@ void test_cholesky_retry_and_real_block0(Engine& eng, const std::filesystem::pat
     gpu::sync_download(stream);
     const double chol_trtri_ms = elapsed_ms(t0);
 
-    CholeskyResult inv_info;
-    eng.invert_spd_f64(d_h, d_inv, d_l, k, 0.01, inv_info, stream);
+    eng.cholesky_lower_f64(d_h, d_l, k, 0.01, stream);
     CUDA_CHECK(cudaMemcpyAsync(d_h, h_damped.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
     const double rel_chol = eng.residual_cholesky_lower_f64(d_h, d_l, k, stream);
-    const double rel_inv = eng.residual_inverse_f64(d_h, d_inv, k, stream);
+
+    test_kernels::transpose_f64(d_l, d_inv, k, k, stream);
+    eng.trtri_upper_f64(d_inv, k, stream);
+    test_kernels::transpose_f64(d_inv, d_l, k, k, stream);
+    eng.ozaki_gemm_f64(d_inv, k, d_l, k, d_h, k, k, k, k, 1.0, 0.0, true, false, stream);
+    test_kernels::symmetrize_f64(d_h, k, stream);
+    CUDA_CHECK(cudaMemcpyAsync(d_l, h_damped.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
+    eng.ozaki_gemm_f64(d_l, k, d_h, k, d_inv, k, k, k, k, 1.0, 0.0, false, false, stream);
+    const double rel_inv = test_kernels::frob_diff_eye_rel_f64(d_inv, k, stream);
 
     std::printf("[cholesky] %-24s K=%5d UL+trtri=%6.1f ms  rel_chol=%.2e  rel_inv=%.2e  damp=%.3g\n",
                 name.c_str(), k, chol_trtri_ms, rel_chol, rel_inv, ul_res.damping_used);

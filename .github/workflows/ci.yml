@@ -9,6 +9,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   changes:
     name: Detect Changed Paths
@@ -31,7 +34,7 @@ jobs:
           changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)
           echo "Changed files:"
           echo "$changed"
-          if echo "$changed" | grep -qE '^(native/|scripts/|\.github/workflows/(ci|release)\.yml$)'; then
+          if echo "$changed" | grep -qE '^(native/|scripts/|\.github/actions/|\.github/workflows/(ci|cuda-compile|release)\.yml$)'; then
             echo "native=true" >> "$GITHUB_OUTPUT"
           else
             echo "native=false" >> "$GITHUB_OUTPUT"
@@ -43,6 +46,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Run premerge_gate --step lint (style_scan + perf_lint + self-tests + comfyui)
         run: python3 scripts/premerge_gate.py --step lint
 
@@ -52,43 +57,21 @@ jobs:
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 13.4, ffmpeg)
+      - name: Install Linux toolchain (g++-13, Ninja, CUDA 13.4, ffmpeg)
+        uses: ./.github/actions/install-apt
+        with:
+          add-toolchain-ppa: "true"
+          cuda-ubuntu-repo: ubuntu2204
+          packages: ninja-build ffmpeg g++-13 gcc-13 cuda-nvcc-13-4 cuda-cuobjdump-13-4 cuda-nvdisasm-13-4 cuda-cudart-dev-13-4 libcublas-dev-13-4 cuda-nvml-dev-13-4
+
+      - name: Configure Linux CUDA 13.4 toolchain env
         shell: bash
         run: |
           set -euo pipefail
-          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
-          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
-          sudo dpkg -i /tmp/cuda-keyring.deb
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update && \
-              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                ninja-build ffmpeg make patch bzip2 xz-utils \
-                g++-13 gcc-13 \
-                cuda-nvcc-13-4 \
-                cuda-cuobjdump-13-4 \
-                cuda-nvdisasm-13-4 \
-                cuda-cudart-dev-13-4 \
-                libcublas-dev-13-4 \
-                cuda-nvml-dev-13-4 && break
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "apt failed after 5 attempts" >&2
-              exit 1
-            fi
-            echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
-            sleep 15
-          done
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
           command -v g++-13 >/dev/null
-          ccache --version
           /usr/local/cuda-13.4/bin/nvcc --version
           /usr/local/cuda-13.4/bin/cuobjdump --version
           /usr/local/cuda-13.4/bin/nvdisasm --version
@@ -98,11 +81,15 @@ jobs:
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-13.4/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          key: release-linux-x86_64-cu134-sm86-89-120
-          max-size: 4G
+          prefix: tela-cuda-linux-cu134
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
         id: cache-codec-gazer
@@ -122,12 +109,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
@@ -145,14 +133,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
+          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Static SASS register spill audit (CUDA 13.4)
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline_cu134.json --json build/spills.json
+
+      - name: Verify C11/C++20 SDK install & isolated consumer link/run
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_sdk_install.py --build build
 
       - name: Run CPU tests (zero skips allowed, codec_gazer required)
         shell: bash
@@ -161,43 +161,31 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/premerge_gate.py --step ctest-cpu --build build
+          if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -p MemoryMax=2G -- true >/dev/null 2>&1; then
+            TELA_EXPECT_MAX_RAM_BYTES=2147483648 systemd-run --user --scope -p MemoryMax=2G -- ./build/test_core_os --cgroup-only
+          else
+            echo "info: user cgroup v2 memory controller not delegated on this runner; synthetic cgroup v1/v2 suite already verified in -L cpu"
+          fi
 
   linux-cpu-asan:
     name: Linux CPU Tests (Clang 18 · ASan + LSan + UBSan)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (clang-18, g++-13 host for NVCC, Ninja, ccache 4.10.2, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (clang-18, g++-13 host for NVCC, Ninja, CUDA 12.8, ffmpeg)
+        uses: ./.github/actions/install-apt
+        with:
+          cuda-ubuntu-repo: ubuntu2404
+          packages: ninja-build ffmpeg clang-18 g++-13 gcc-13 libstdc++-14-dev cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
+
+      - name: Configure Clang 18 + CUDA 12.8 toolchain env
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
-          sudo dpkg -i /tmp/cuda-keyring.deb
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update && \
-              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                ninja-build ffmpeg make patch bzip2 xz-utils \
-                clang-18 g++-13 gcc-13 libstdc++-14-dev \
-                cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "apt failed after 5 attempts" >&2
-              exit 1
-            fi
-            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
-            sleep 15
-          done
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
-          ccache --version
           clang++-18 --version
           g++-13 --version
           /usr/local/cuda-12.8/bin/nvcc --version
@@ -207,11 +195,15 @@ jobs:
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          key: linux-asan-clang18-sm86
-          max-size: 4G
+          prefix: tela-ci-asan-linux-clang18-cu128
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
         id: cache-codec-gazer
@@ -231,12 +223,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CUDA_ARCHITECTURES=86 \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_SANITIZER=asan \
             -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
@@ -246,8 +239,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target "${cpu_targets[@]}"
+          cmake --build build --parallel --target tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Run ALL CPU tests under ASan + LSan + UBSan (zero skips allowed)
         shell: bash
@@ -259,44 +258,27 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/premerge_gate.py --step ctest-cpu --build build
-          ctest --test-dir build --output-on-failure -R "^os_cgroup_mem_info$"
 
   linux-cpu-tsan:
     name: Linux CPU Tests (GCC 13 · TSan + 5x MT Stress)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8, ffmpeg)
+        uses: ./.github/actions/install-apt
+        with:
+          cuda-ubuntu-repo: ubuntu2404
+          packages: ninja-build ffmpeg g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
+
+      - name: Configure GCC 13 + CUDA 12.8 toolchain env
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
-          sudo dpkg -i /tmp/cuda-keyring.deb
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update && \
-              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                ninja-build ffmpeg xz-utils \
-                g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "apt failed after 5 attempts" >&2
-              exit 1
-            fi
-            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
-            sleep 15
-          done
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
           command -v g++-13 >/dev/null
-          ccache --version
           /usr/local/cuda-12.8/bin/nvcc --version
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
@@ -304,22 +286,27 @@ jobs:
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          key: linux-tsan-u24-sm86
-          max-size: 4G
+          prefix: tela-ci-tsan-linux-gcc13-cu128
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Configure CMake (TSan on C/C++ host code)
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CUDA_ARCHITECTURES=86 \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_SANITIZER=tsan \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
@@ -328,8 +315,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target "${cpu_targets[@]}"
+          cmake --build build --parallel --target tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
         shell: bash
@@ -346,12 +339,13 @@ jobs:
     if: needs.changes.outputs.native == 'true'
     runs-on: windows-2022
     timeout-minutes: 60
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup Windows fast build environment
+        uses: ./.github/actions/setup-windows-fast
+        with:
+          include-cuda: "true"
 
       - name: Install Windows CUDA 13.4 Toolkit
         shell: pwsh
@@ -418,24 +412,29 @@ jobs:
           & C:\msys64\usr\bin\bash.exe -lc "set -euo pipefail; (command -v make >/dev/null && command -v patch >/dev/null) || pacman -Sy --noconfirm --needed make patch; scripts/build_codec_gazer.sh '$prefix'"
           if ($LASTEXITCODE -ne 0) { throw "build_codec_gazer.sh failed with exit code $LASTEXITCODE" }
 
-      - name: Restore ccache (Windows)
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          key: release-windows-x86_64-cu134-sm86-89-120
-          max-size: 4G
+          prefix: tela-cuda-win-cu134
+          fallback-size: 4G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Configure CMake (MSVC · CUDA 13.4 · sm_86;89;120 Release + Werror)
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
             -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
@@ -445,8 +444,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
+          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Verify C11/C++20 SDK install & isolated consumer link/run (Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/check_sdk_install.py --build build
 
       - name: Run CPU tests + driverless doctor smoke (zero skips allowed, codec gazer required)
         shell: bash

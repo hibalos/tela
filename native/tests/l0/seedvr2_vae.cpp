@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 
 #include "core/cuda_raii.h"
 #include "core/safetensors.h"

@@ -102,6 +102,8 @@ __device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs<std::
         accumulate_s4_pair(d0, d1, d2, d3, e0, e1, e2, e3, __half2float(buf.sA[r0]), __half2float(buf.sA[r0 + 8]), sw0,
                            sw1, acc[mi][n0], acc[mi][n1]);
       }
+      // Split gate/up MMA live ranges so ptxas does not hoist all 4 ni2 B-fragments simultaneously (0 spills).
+      if (ni2 == 1) __syncwarp();
     }
     if (kt + 1 < num_k_tiles) cp_async_wait<0>();
     __syncthreads();
@@ -154,7 +156,25 @@ __device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs<std::
   }
 
   __nv_bfloat16* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub == 0 ? (2 * sizeof(StageBuf128)) : 0));
-  store_swiglu_smem<64, true>(acc, sX_dst, wm, wn, gid, t4);
+  // Split SwiGLU epilogue live ranges per mi row so expf/rcp temps do not collide with 128 acc registers (0 spills).
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const float o0 = fast_swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
+      const float o1 = fast_swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
+      const float o2 = fast_swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
+      const float o3 = fast_swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
+      const int col = wn * 32 + ni * 8 + t4 * 2;
+      const int c_blk = col >> 3, c_in = col & 7;
+      *reinterpret_cast<__nv_bfloat162*>(sX_dst + r0 * 64 + ((c_blk ^ (r0 & 7)) << 3) + c_in) =
+          __floats2bfloat162_rn(o0, o1);
+      *reinterpret_cast<__nv_bfloat162*>(sX_dst + r1 * 64 + ((c_blk ^ (r1 & 7)) << 3) + c_in) =
+          __floats2bfloat162_rn(o2, o3);
+    }
+    if (mi < 3) __syncwarp();
+  }
   __syncthreads();
 }
 

@@ -379,6 +379,33 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
         ok_empty, rep_empty = rp.compare_snapshots({}, {}, {})
         assert not ok_empty and any("no checkable" in ln for ln in rep_empty), rep_empty
 
+        # Conserved CTest labels + TIMEOUT + RESOURCE_LOCK
+        lbl_before = {
+            "ctest_tests": ["t_cpu", "t_gpu"],
+            "ctest_labels": {"t_cpu": ["cpu", "mt"], "t_gpu": ["l0", "sanitizer_fast"]},
+            "ctest_properties": {
+                "t_cpu": {"labels": ["cpu", "mt"], "timeout": 60.0, "resource_lock": []},
+                "t_gpu": {"labels": ["l0", "sanitizer_fast"], "timeout": 120.0, "resource_lock": ["gpu"]},
+            },
+        }
+        ok_lbl, rep_lbl = rp.compare_snapshots(lbl_before, copy.deepcopy(lbl_before), {})
+        assert ok_lbl, rep_lbl
+
+        drop_mt = copy.deepcopy(lbl_before)
+        drop_mt["ctest_labels"]["t_cpu"] = ["cpu"]
+        ok_mt, rep_mt = rp.compare_snapshots(lbl_before, drop_mt, {})
+        assert not ok_mt and any("mt" in ln for ln in rep_mt), rep_mt
+
+        drop_lock = copy.deepcopy(lbl_before)
+        drop_lock["ctest_properties"]["t_gpu"]["resource_lock"] = []
+        ok_lk, rep_lk = rp.compare_snapshots(lbl_before, drop_lock, {})
+        assert not ok_lk and any("RESOURCE_LOCK" in ln for ln in rep_lk), rep_lk
+
+        shrink_to = copy.deepcopy(lbl_before)
+        shrink_to["ctest_properties"]["t_gpu"]["timeout"] = 30.0
+        ok_to, rep_to = rp.compare_snapshots(lbl_before, shrink_to, {})
+        assert not ok_to and any("TIMEOUT" in ln for ln in rep_to), rep_to
+
 
 def main() -> int:
     test_windows_paths_and_flag_extraction()

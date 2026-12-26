@@ -224,7 +224,7 @@ std::string safe_url_base(const httplib::Request& req) {
 
 std::string read_file_bytes(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
-  if (!in) throw std::runtime_error("cannot read generated output: " + path.string());
+  if (!in) throw std::runtime_error("cannot read generated output: " + parse::utf8_from_path(path));
   return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
@@ -598,6 +598,45 @@ std::string resolve_ref_json_item(const nlohmann::json& item, const char* field,
   return out;
 }
 
+struct MaskModifiers {
+  bool invert = false;
+  int grow = 0;
+  int feather = 0;
+};
+
+constexpr int k_max_mask_px = 256;
+
+bool try_parse_multipart_mask_mod(std::string_view norm, std::string_view value, MaskModifiers& mods) {
+  if (norm == "mask_invert") {
+    try {
+      mods.invert = parse::toggle("mask_invert", ascii_lower(parse::trim(value)));
+    } catch (const std::exception&) {
+      throw BadRequest("'mask_invert' must be boolean", "mask_invert");
+    }
+    return true;
+  }
+  if (norm == "mask_grow" || norm == "mask_feather") {
+    int px = 0;
+    if (!read_integer(value, px) || px < 0 || px > k_max_mask_px)
+      throw BadRequest("'" + std::string(norm) + "' must be an integer in 0.." + std::to_string(k_max_mask_px),
+                       std::string(norm));
+    if (norm == "mask_grow") mods.grow = px;
+    else mods.feather = px;
+    return true;
+  }
+  return false;
+}
+
+std::string build_mask_suffix(const MaskModifiers& mods, bool has_mask) {
+  std::string suffix;
+  if (mods.invert) suffix += ":invert";
+  if (mods.grow > 0) suffix += ":grow=" + std::to_string(mods.grow);
+  if (mods.feather > 0) suffix += ":feather=" + std::to_string(mods.feather);
+  if (!suffix.empty() && !has_mask)
+    throw BadRequest("mask_invert/mask_grow/mask_feather require 'mask' or 'inpaint_mask'", "inpaint_mask");
+  return suffix;
+}
+
 void extract_typed_refs_and_inpaint_mask(nlohmann::json& j, RenderSpec& spec, const MediaResolver& resolver,
                                          std::string& mask_path_out, std::string& mask_suffix_out) {
   const std::pair<const char*, const char*> ref_fields[] = {
@@ -619,9 +658,7 @@ void extract_typed_refs_and_inpaint_mask(nlohmann::json& j, RenderSpec& spec, co
     mask_path_out = resolver.resolve_media("mask", j["mask"].get<std::string>(), ".png");
     j.erase("mask");
   }
-  bool mask_invert = false;
-  int mask_grow = 0, mask_feather = 0;
-  constexpr int k_max_mask_px = 256;
+  MaskModifiers mods{};
   const auto parse_mask_px = [&](const char* key) -> int {
     if (!j.contains(key) || j[key].is_null()) return 0;
     const int px = read_json_int_in_range(j[key], key, 0, k_max_mask_px);
@@ -630,22 +667,17 @@ void extract_typed_refs_and_inpaint_mask(nlohmann::json& j, RenderSpec& spec, co
   };
   if (j.contains("mask_invert") && !j["mask_invert"].is_null()) {
     if (!j["mask_invert"].is_boolean()) throw BadRequest("'mask_invert' must be boolean", "mask_invert");
-    mask_invert = j["mask_invert"].get<bool>();
+    mods.invert = j["mask_invert"].get<bool>();
     j.erase("mask_invert");
   }
-  mask_grow = parse_mask_px("mask_grow");
-  mask_feather = parse_mask_px("mask_feather");
-  std::string mask_suffix;
-  if (mask_invert) mask_suffix += ":invert";
-  if (mask_grow > 0) mask_suffix += ":grow=" + std::to_string(mask_grow);
-  if (mask_feather > 0) mask_suffix += ":feather=" + std::to_string(mask_feather);
+  mods.grow = parse_mask_px("mask_grow");
+  mods.feather = parse_mask_px("mask_feather");
 
   const bool has_inpaint_mask = j.contains("inpaint_mask") && !j["inpaint_mask"].is_null();
   const bool has_existing_mask = !mask_path_out.empty();
   if (has_inpaint_mask && has_existing_mask)
     throw BadRequest("cannot pass both 'mask' and 'inpaint_mask'", "inpaint_mask");
-  if (!mask_suffix.empty() && !has_inpaint_mask && !has_existing_mask)
-    throw BadRequest("mask_invert/mask_grow/mask_feather require 'mask' or 'inpaint_mask'", "inpaint_mask");
+  std::string mask_suffix = build_mask_suffix(mods, has_inpaint_mask || has_existing_mask);
 
   if (has_inpaint_mask) {
     if (!j["inpaint_mask"].is_string()) throw BadRequest("'inpaint_mask' must be a string", "inpaint_mask");
@@ -722,10 +754,12 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
                            ParsedImageRequest& out) {
   resolve_model_or_default(s, find_multipart_field_ci(req.form.fields, "model"), {}, out.spec.model, out.family, out.mspec);
   std::optional<std::string> size_val, width_val, height_val;
+  MaskModifiers mask_mods{};
   bool has_prompt = false;
   for (const auto& [k, field] : req.form.fields) {
     const std::string norm = ascii_lower(k);
     if (norm == "model" || is_openai_ignored_image_key(norm)) continue;
+    if (try_parse_multipart_mask_mod(norm, field.content, mask_mods)) continue;
     if (norm == "prompt") {
       apply_spec_field(out.spec, "prompt", field.content, SpecPolicy::http_upload, out.family, &resolver);
       has_prompt = true;
@@ -769,6 +803,7 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       apply_multipart_upload_option(out.spec, resolver, k, f.content, f.filename, f.content_type, out.family);
     }
   }
+  out.mask_suffix = build_mask_suffix(mask_mods, !out.mask_path.empty());
 }
 
 void parse_image_json(serve_detail::ServerCore& s, const httplib::Request& req, const MediaResolver& resolver,
@@ -870,7 +905,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     }
     const std::string img_id = next_id(s, "img");
     const fs::path out_path = s.work_dir / (img_id + ext);
-    item_spec.out = out_path.string();
+    item_spec.out = parse::utf8_from_path(out_path);
     auto out_art = std::make_shared<ArtifactFile>(out_path);
     const RenderResult rr = s.backend.render(item_spec, {});
     image_render_guard.mark_succeeded();
@@ -887,7 +922,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   }
   for (auto& [img_id, art] : staged) s.store_image_artifact(img_id, std::move(art), ctype);
   const std::string resolved_model = parsed.spec.model.empty() ? s.current_default_model() : parsed.spec.model;
-  send_json(res, 200, {{"created", unix_now()}, {"model", resolved_model}, {"data", std::move(data)},
+  send_json(res, 200, {{"created", s.now_unix()}, {"model", resolved_model}, {"data", std::move(data)},
                        {"background", "opaque"}, {"output_format", parsed.output_format},
                        {"size", std::to_string(out_w) + "x" + std::to_string(out_h)}});
 }
@@ -906,17 +941,22 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
                            std::string_view fallback_model, RenderSpec& spec, ParsedVideoRequest& out) {
   resolve_model_or_default(s, find_multipart_field_ci(req.form.fields, "model"), fallback_model, spec.model, out.family,
                            out.mspec);
+  MaskModifiers mask_mods{};
   bool has_prompt = false;
   for (const auto& [k, field] : req.form.fields) {
     const std::string norm = ascii_lower(k);
     if (norm == "model") continue;
+    if (try_parse_multipart_mask_mod(norm, field.content, mask_mods)) continue;
     if (norm == "prompt") {
       apply_spec_field(spec, "prompt", field.content, SpecPolicy::http_upload, out.family, &resolver);
       has_prompt = true;
     } else if (norm == "shots") {
       out.shots = load_shots_json(field.content, SpecPolicy::http_upload, out.family, &resolver);
     } else if (norm == "preview") {
-      spec.preview = validate_http_preview(field.content);
+      const std::string low = ascii_lower(parse::trim(field.content));
+      if (low == "true" || low == "1") spec.preview = "on";
+      else if (low == "false" || low == "0") spec.preview = "off";
+      else spec.preview = validate_http_preview(field.content);
       out.has_preview = true;
     } else if (norm == "size") out.size_val = field.content;
     else if (norm == "width") out.width_val = field.content;
@@ -957,6 +997,7 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       apply_multipart_upload_option(spec, resolver, k, f.content, f.filename, f.content_type, out.family);
     }
   }
+  out.mask_suffix = build_mask_suffix(mask_mods, !out.mask_path.empty());
 }
 
 void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, const MediaResolver& resolver,
@@ -1071,7 +1112,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     std::error_code cp_ec;
     fs::copy_file(remix_src.file->path, copied, fs::copy_options::overwrite_existing, cp_ec);
     if (cp_ec) throw std::runtime_error("cannot copy source video for remix: " + cp_ec.message());
-    rec->spec.refs.insert(rec->spec.refs.begin(), copied.string());
+    rec->spec.refs.insert(rec->spec.refs.begin(), parse::utf8_from_path(copied));
   }
 
   rec->id = next_id(s, "vid");
@@ -1080,9 +1121,9 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
                         ? rec->spec.size
                         : (rec->spec.width > 0 ? std::to_string(rec->spec.width) + "x" + std::to_string(rec->spec.height)
                                                : std::string(k_default_video_size));
-  rec->created_at = unix_now();
+  rec->created_at = s.now_unix();
   rec->output_path = s.work_dir / (rec->id + ".mp4");
-  rec->spec.out = rec->output_path.string();
+  rec->spec.out = parse::utf8_from_path(rec->output_path);
 
   const auto reply = s.enqueue_video(rec);
   if (!reply) {
@@ -1205,7 +1246,7 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
     const std::string id(*id_sv);
     const auto art = s.find_image_artifact(id);
     if (!art || !art->file) send_json(res, 404, openai_error(404, "image artifact not found: " + id, "id"));
-    else stream_artifact(res, art->file, art->content_type, art->file->path.filename().string());
+    else stream_artifact(res, art->file, art->content_type, parse::utf8_from_path(art->file->path.filename()));
     return;
   }
   if (p == "/v1/videos") { handle_video_list(s, req, res); return; }

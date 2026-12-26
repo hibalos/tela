@@ -166,7 +166,7 @@ def detect_systemd_mode() -> str | None:
 
 def wrap_ram_cap(cmd: list[str], ram_cap: str, mode: str, unit: str, snap_path: Path) -> tuple[list[str], Path]:
     uid = os.getuid()
-    props = ["-p", "MemoryAccounting=yes", "-p", "IOAccounting=yes", "-p", f"MemoryMax={ram_cap}", "-p", "MemorySwapMax=0"]
+    props = ["-p", "MemoryAccounting=yes", "-p", "IOAccounting=yes", "-p", f"MemoryMax={ram_cap}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue"]
     cg_hint = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}" if mode == "user" else f"/sys/fs/cgroup/system.slice/{unit}")
     prefix = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}"] if mode == "user" else ["sudo", "-n", "systemd-run", "--scope", "--quiet", f"--unit={unit}", f"--uid={uid}", f"--gid={os.getgid()}"]
     return [*prefix, *props, "--", "/bin/sh", "-c", CG_SNAP_SH, "profmem_cg", str(snap_path), str(cg_hint), *cmd], cg_hint
@@ -451,9 +451,25 @@ def print_scorecard(runs: list[dict[str, Any]], cmd: list[str], ram_cap: str | N
         for f in m["failures"]:
             print(f"  FAIL -> {f}")
 
+def parse_mib_spec(raw: str) -> int:
+    s = raw.strip().lower()
+    if not s:
+        raise ValueError("empty MiB specification")
+    mult = 1.0
+    for suffix, factor in (("gib", 1024.0), ("gb", 1024.0), ("g", 1024.0), ("mib", 1.0), ("mb", 1.0), ("m", 1.0)):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)].strip()
+            mult = factor
+            break
+    val = float(s)
+    if val <= 0.0:
+        raise ValueError(f"VRAM balloon size must be > 0 (got {raw!r})")
+    return int(round(val * mult))
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Measure OS/kernel/GPU memory, page faults, disk I/O, process hygiene, and VRAM with pass/fail gates.")
-    for name, kw in (("--ram-cap", {}), ("--vram-leave-mib", {"type": int}), ("--balloon-bin", {}), ("--gpu-index", {"type": int}), ("--poll-ms", {"type": int, "default": 20}), ("--repeat", {"type": int, "default": 1}), ("--timeout-s", {"type": float}), ("--json", {"dest": "json_path", "type": Path}), ("--quiet-cmd", {"action": "store_true"}), ("--keep-orphans", {"action": "store_true"})):
+    for name, kw in (("--ram-cap", {}), ("--vram-leave-mib", {"type": int}), ("--vram-balloon", {"help": "Leave-VRAM balloon target (e.g. 12288, 12288M, 12G) simulating desktop VRAM pressure"}), ("--balloon-bin", {}), ("--gpu-index", {"type": int}), ("--poll-ms", {"type": int, "default": 20}), ("--repeat", {"type": int, "default": 1}), ("--timeout-s", {"type": float}), ("--json", {"dest": "json_path", "type": Path}), ("--quiet-cmd", {"action": "store_true"}), ("--keep-orphans", {"action": "store_true"})):
         ap.add_argument(name, **kw)  # type: ignore[arg-type]
     for flag, _, typ, _, _ in GATES:
         ap.add_argument(f"--{flag}", type=typ, default=None)
@@ -462,12 +478,28 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="Target command (prefix with --)")
     return ap
 
+
+def resolve_vram_leave_mib(args: argparse.Namespace) -> int | None:
+    balloon_mib: int | None = None
+    if args.vram_balloon is not None:
+        balloon_mib = parse_mib_spec(args.vram_balloon)
+    if args.vram_leave_mib is not None and args.vram_leave_mib <= 0:
+        raise ValueError(f"--vram-leave-mib must be > 0 (got {args.vram_leave_mib})")
+    if balloon_mib is not None and args.vram_leave_mib is not None and balloon_mib != args.vram_leave_mib:
+        raise ValueError(f"conflicting --vram-balloon ({balloon_mib} MiB) and --vram-leave-mib ({args.vram_leave_mib} MiB)")
+    return balloon_mib if balloon_mib is not None else args.vram_leave_mib
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
     cmd = list(args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd)
     if not cmd or args.repeat < 1:
         ap.error("missing target command (pass after --)" if not cmd else "--repeat must be >= 1")
+    try:
+        effective_leave_mib = resolve_vram_leave_mib(args)
+    except ValueError as exc:
+        return print(f"error: {exc}", file=sys.stderr) or 2
     if platform.system() != "Linux":
         return print("profile_mem.py requires Linux (/proc).", file=sys.stderr) or 2
     systemd_mode = detect_systemd_mode() if args.ram_cap is not None else None
@@ -475,16 +507,16 @@ def main(argv: list[str] | None = None) -> int:
         return print("error: --ram-cap requires systemd-run (--user or passwordless sudo)", file=sys.stderr) or 2
     gpu, runs = GpuMonitor(args.gpu_index), []
     try:
-        with balloon_guard(args.vram_leave_mib, args.balloon_bin, gpu.index or 0):
+        with balloon_guard(effective_leave_mib, args.balloon_bin, gpu.index or 0):
             for idx in range(1, args.repeat + 1):
                 runs.append(run_once(cmd, idx, ("single" if args.repeat == 1 else ("cold" if idx == 1 else f"warm-{idx - 1}")), args, gpu, systemd_mode))
     finally:
         gpu.close()
     all_failures = [f"run {m['run_index']} ({m['label']}): {f}" for m in runs for f in m["failures"]]
-    print_scorecard(runs, cmd, args.ram_cap, args.vram_leave_mib)
+    print_scorecard(runs, cmd, args.ram_cap, effective_leave_mib)
     if args.json_path is not None:
         args.json_path.parent.mkdir(parents=True, exist_ok=True)
-        args.json_path.write_text(json.dumps({"schema_version": 1, "command": cmd, "ram_cap": args.ram_cap, "vram_leave_mib": args.vram_leave_mib, "gpu_available": gpu.available, "gpu_index": gpu.index, "passed": not all_failures, "failures": all_failures, "runs": runs}, indent=2) + "\n", encoding="utf-8")
+        args.json_path.write_text(json.dumps({"schema_version": 1, "command": cmd, "ram_cap": args.ram_cap, "vram_leave_mib": effective_leave_mib, "gpu_available": gpu.available, "gpu_index": gpu.index, "passed": not all_failures, "failures": all_failures, "runs": runs}, indent=2) + "\n", encoding="utf-8")
     return 1 if all_failures else next((m["exit_code"] for m in runs if m["exit_code"] != 0), 0)
 
 if __name__ == "__main__":

@@ -74,10 +74,6 @@ void launch_temporal_concat_nhwc_bf16(const __nv_bfloat16* prev2, const __nv_bfl
                                       int hw, int C, __nv_bfloat16* out3, __nv_bfloat16* next_prev2,
                                       cudaStream_t stream);
 
-void launch_dw_temporal_nhwc_bf16(const __nv_bfloat16* prev2, const __nv_bfloat16* x,
-                                  const float* w_3c, int F, int hw, int C, __nv_bfloat16* out,
-                                  __nv_bfloat16* next_prev2, cudaStream_t stream);
-
 void launch_dw_temporal_mlp_add_c16_nhwc_bf16(const __nv_bfloat16* prev2, const __nv_bfloat16* x_dw,
                                               const float* tdw_w, const __nv_bfloat16* pw1_w,
                                               const __nv_bfloat16* pw1_b, const __nv_bfloat16* pw2_w,
@@ -94,10 +90,6 @@ void launch_fast_group_norm_silu_add_c3_nhwc_bf16(const __nv_bfloat16* x_in, con
 
 void launch_avg_pool2d_nhwc_bf16(const __nv_bfloat16* x, int F, int H, int W, int C, int k,
                                  __nv_bfloat16* out, cudaStream_t stream);
-
-void launch_pixel_shuffle2_add_nhwc_bf16(const __nv_bfloat16* x4, const __nv_bfloat16* skip,
-                                         int F, int H, int W, int C_out, __nv_bfloat16* out,
-                                         cudaStream_t stream);
 
 void launch_pixel_shuffle2_add_rgb_nhwc_bf16(const __nv_bfloat16* x4, const __nv_bfloat16* rgb,
                                              const __nv_bfloat16* rgb_w, const __nv_bfloat16* rgb_b,

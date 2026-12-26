@@ -69,11 +69,15 @@ CASES = (
          ("could not be inspected", "--dump-resource-usage failed (rc=1)")),
     Case("sassdump-rc1-strict-all", "sassfail", ("--strict-all",), 1,
          ("could not be inspected", "--dump-sass failed (rc=1)", "**24**")),
-    Case("sassdump-clean-strict-all", "sassfail_clean", ("--strict-all",), 1,
+    Case("sassdump-clean-strict-all", "sassfail_clean", ("--full-sass", "--strict-all"), 1,
          ("could not be inspected", "--dump-sass failed (rc=1)", "cuobjdump: error: sass dump failed")),
-    Case("sassdump-clean-strict-hot", "sassfail_clean", ("--strict-hot",), 1,
+    Case("sassdump-clean-strict-hot", "sassfail_clean", ("--full-sass", "--strict-hot"), 1,
          ("could not be inspected", "--dump-sass failed (rc=1)", "cuobjdump: error: sass dump failed")),
-    Case("empty-strict-all", "empty", ("--strict-all",), 0, ("All inspected kernels",)),
+    Case("two-pass-clean-skips-sassfail", "sassfail_clean", ("--strict-all",), 0,
+         ("All inspected kernels compiled",)),
+    Case("empty-strict-all", "empty", ("--strict-all",), 1, ("0 functions parsed",)),
+    Case("empty-allow-unparsed", "empty", ("--strict-all", "--allow-unparsed"), 0,
+         ("All inspected kernels",)),
     # 40 registers used of a 40-register `__launch_bounds__` budget: the spill can only be cleared
     # by fewer live values, so the row must say so instead of implying ptxas had head-room.
     Case("ceiling-strict-hot", "ceiling", ("--strict-hot",), 1,
@@ -197,10 +201,10 @@ def main() -> int:
                 print(f"  missing={missing} leaked={leaked}")
                 print("\n".join("  | " + line for line in out.strip().splitlines()))
 
-        def run_json(cid: str, dumper: str, path: Path, predicate) -> None:
+        def run_json(cid: str, dumper: str, path: Path, predicate, extra_flags: tuple[str, ...] = ()) -> None:
             nonlocal failures, checks
             checks += 1
-            rc, _ = run_gate(stubs[dumper], ("--strict-all", "--json", str(path)), work)
+            rc, _ = run_gate(stubs[dumper], ("--strict-all", *extra_flags, "--json", str(path)), work)
             report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
             ok, why = predicate(rc, report)
             print(f"{'PASS' if ok else 'FAIL'} {cid}: rc={rc} uninspected={len(report.get('uninspected') or [])} "
@@ -213,8 +217,8 @@ def main() -> int:
                  lambda rc, r: (rc == 0 and r.get("uninspected") == [] and r.get("empty_targets") == [],
                                 "expected rc=0 with empty uninspected/empty_targets"))
         run_json("json-report-empty", "empty", work / "report_empty.json",
-                 lambda rc, r: (rc == 0 and r.get("uninspected") == [] and len(r.get("empty_targets") or []) == 1,
-                                "expected rc=0, uninspected empty, empty_targets of length 1"))
+                 lambda rc, r: (rc == 1 and r.get("uninspected") == [] and len(r.get("empty_targets") or []) == 1,
+                                "expected rc=1 fail-closed on non-empty target with 0 parsed functions"))
         run_json("json-report-sassfail", "sassfail", work / "report_bad.json",
                  lambda rc, r: (rc == 1 and len(r.get("uninspected") or []) == 1
                                 and "dump-sass" in ((r.get("uninspected") or [{}])[0].get("error") or ""),
@@ -223,7 +227,8 @@ def main() -> int:
                  lambda rc, r: (rc == 1 and len(r.get("uninspected") or []) == 1
                                 and "dump-sass" in ((r.get("uninspected") or [{}])[0].get("error") or "")
                                 and all((x.get("stack") or 0) == 0 for x in (r.get("spills") or [])),
-                                "expected rc=1, one uninspected entry mentioning dump-sass, no spill rows"))
+                                "expected rc=1, one uninspected entry mentioning dump-sass, no spill rows"),
+                 extra_flags=("--full-sass",))
         run_json("json-report-register-ceiling", "ceiling", work / "report_ceiling.json",
                  lambda rc, r: (rc == 1 and r.get("register_ceiling_count") == 1
                                 and any(x.get("at_cap") and x.get("max_regs") == 40 and x.get("threads") == 256
@@ -382,6 +387,110 @@ def main() -> int:
               and gate.regresses({"stl": 3, "ldl": 2, "stack": 8, "local": 0},
                                  {"stl": 2, "ldl": 2, "stack": 8, "local": 0}) is True)
         print(f"{'PASS' if ok else 'FAIL'} baseline-helpers")
+        if not ok:
+            failures += 1
+
+        # Cross-arch CUDA ODR collision (same mangled kernel in sm_120 and sm_120a)
+        checks += 1
+        odr_stub = write_stub(
+            work, "odr_collide",
+            ("arch = sm_120", "Function _Z13quantize_kernPf:", "  REG:32 STACK:0 SHARED:0 LOCAL:0",
+             "arch = sm_120a", "Function _Z13quantize_kernPf:", "  REG:40 STACK:0 SHARED:0 LOCAL:0"),
+            (),
+        )
+        odr_json = work / "report_odr.json"
+        rc_odr, out_odr = run_gate(odr_stub, ("--strict-hot", "--json", str(odr_json)), work)
+        rep_odr = json.loads(odr_json.read_text(encoding="utf-8")) if odr_json.is_file() else {}
+        ok = rc_odr == 1 and "Cross-arch CUDA ODR" in out_odr and rep_odr.get("odr_collision_count") == 1
+        print(f"{'PASS' if ok else 'FAIL'} cross-arch-odr-collision: rc={rc_odr}")
+        if not ok:
+            failures += 1
+            print(f"  out={out_odr[:300]}")
+
+        # CUDA 13.4 sm_120f cubin emits `arch = sm_120f` + `\tcode for sm_120` in --dump-sass;
+        # must stay unified under sm_120f (no split row, no false ODR collision).
+        checks += 1
+        sm120f_stub = write_stub(
+            work,
+            "sm120f_cu134",
+            ("arch = sm_120f", "Function _Z10fp4_kernelv:", "  REG:128 STACK:16 SHARED:0 LOCAL:0"),
+            (
+                "  arch = sm_120f",
+                "\tcode for sm_120",
+                "\t\tFunction : _Z10fp4_kernelv",
+                "        /*0010*/ STL [R1], R0 ;",
+                "        /*0020*/ LDL R0, [R1] ;",
+            ),
+        )
+        sm120f_json = work / "report_sm120f.json"
+        rc_120f, out_120f = run_gate(sm120f_stub, ("--strict-hot", "--json", str(sm120f_json)), work)
+        rep_120f = json.loads(sm120f_json.read_text(encoding="utf-8")) if sm120f_json.is_file() else {}
+        spills_120f = rep_120f.get("spills") or []
+        standalone_sass = gate.parse_sass_spills(
+            "code for sm_89\n\tFunction : _Z3foov\n/*0010*/ STL [R1], R0 ;\n"
+        )
+        ok = (
+            rc_120f == 1
+            and rep_120f.get("odr_collision_count") == 0
+            and rep_120f.get("frame_count") == 0
+            and len(spills_120f) == 1
+            and spills_120f[0].get("arch") == "sm_120f"
+            and spills_120f[0].get("regs") == 128
+            and spills_120f[0].get("stack") == 16
+            and spills_120f[0].get("stl") == 1
+            and spills_120f[0].get("ldl") == 1
+            and standalone_sass == {("sm_89", "_Z3foov"): (1, 0)}
+        )
+        print(f"{'PASS' if ok else 'FAIL'} sm120f-cu134-code-for-base: rc={rc_120f} odr={rep_120f.get('odr_collision_count')}")
+        if not ok:
+            failures += 1
+            print(f"  out={out_120f[:300]}")
+
+        # Chunking respects max_count and Windows 16000 char cap
+        checks += 1
+        syms_130 = [f"_Z7suspect{i:03d}v" for i in range(130)]
+        chunks = gate.chunk_symbols(syms_130, max_count=64, max_chars=16000)
+        long_syms = [f"_Z{'x' * 5000}{i}v" for i in range(5)]
+        char_chunks = gate.chunk_symbols(long_syms, max_count=64, max_chars=16000)
+        ok = (len(chunks) == 3 and all(len(c) <= 64 for c in chunks)
+              and all(len(",".join(c)) <= 16000 for c in char_chunks) and len(char_chunks) >= 2)
+        print(f"{'PASS' if ok else 'FAIL'} sass-fun-chunking: counts={[len(c) for c in chunks]} char_chunks={len(char_chunks)}")
+        if not ok:
+            failures += 1
+
+        # Fail-closed on 0 parsed functions from non-empty binary (0-byte file allowed)
+        checks += 1
+        rc_info, out_info = run_gate(stubs["empty"], (), work)
+        zero_target = work / "zero_bytes.cu.o"
+        zero_target.write_bytes(b"")
+        p_zero = subprocess.run([sys.executable, str(GATE), str(zero_target), "--cuobjdump", stubs["empty"], "--strict-hot"],
+                                capture_output=True, text=True, cwd=work)
+        corrupt_stub = write_stub(work, "corrupt_res",
+                                  ("arch = sm_89", "Function _Z3foov:", "  CORRUPT_RESOURCE_LINE"), ())
+        rc_corrupt, _ = run_gate(corrupt_stub, ("--strict-hot",), work)
+        ok = rc_info == 1 and "0 functions parsed" in out_info and p_zero.returncode == 0 and rc_corrupt == 1
+        print(f"{'PASS' if ok else 'FAIL'} fail-closed-zero-parsed: info={rc_info} zero={p_zero.returncode} corrupt={rc_corrupt}")
+        if not ok:
+            failures += 1
+
+        # CUDA_PATH fallback in find_tool()
+        checks += 1
+        fake_cuda = work / "fake_cuda" / "bin"
+        fake_cuda.mkdir(parents=True)
+        fake_bin = fake_cuda / "my_fake_cuobjdump"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        old_cuda_path = os.environ.get("CUDA_PATH")
+        try:
+            os.environ["CUDA_PATH"] = str(work / "fake_cuda")
+            found = gate.find_tool("my_fake_cuobjdump")
+            ok = Path(found).resolve() == fake_bin.resolve()
+        finally:
+            if old_cuda_path is None:
+                os.environ.pop("CUDA_PATH", None)
+            else:
+                os.environ["CUDA_PATH"] = old_cuda_path
+        print(f"{'PASS' if ok else 'FAIL'} cuda-path-fallback: ok={ok}")
         if not ok:
             failures += 1
 

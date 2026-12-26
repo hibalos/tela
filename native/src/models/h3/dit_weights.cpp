@@ -5,6 +5,7 @@
 #include "models/common/quantize.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/log.h"
 #include "core/os.h"
@@ -51,21 +52,34 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
     swap_row_halves(swapped.data(), linear.rows, view.bytes / std::size_t(linear.rows));
     upload(l, to, swapped.data(), swapped.size());
   };
+  const std::string stem = res.name.substr(0, res.name.size() - std::string_view(".weight").size());
+  const TensorView* sc_view = dst.scale ? &res.file->at(stem + ".weight_scale") : nullptr;
+  const bool direct_row_f32_scale =
+      sc_view && sc_view->dtype == Dtype::f32 && sc_view->bytes == std::size_t(linear.rows) * sizeof(float);
   if (stored == Format::bf16 && codes.dtype != Dtype::bf16) {
     const std::size_t count = std::size_t(linear.rows) * linear.cols;
     std::vector<__nv_bfloat16> converted(count);
     read_into(*res.file, res.name, converted.data(), count);
     if (res.swap_row_halves) swap_row_halves(converted.data(), linear.rows, std::size_t(linear.cols));
     upload(l, dst.codes, converted.data(), count * sizeof(__nv_bfloat16));
-  } else if (!res.swap_row_halves && dst.scale && !l.block_host_direct && !l.block_dev_copies && l.uploader) {
-    const TensorView& sc = res.file->at(res.name + "_scale");
-    const DevCopy pair[2] = {{dst.codes, res.file->slice(codes)}, {dst.scale, res.file->slice(sc)}};
+  } else if (!res.swap_row_halves && direct_row_f32_scale && !l.block_host_direct && !l.block_dev_copies &&
+             l.uploader) {
+    const DevCopy pair[2] = {{dst.codes, res.file->slice(codes)}, {dst.scale, res.file->slice(*sc_view)}};
     l.uploader->upload_batch(pair, l.stream);
     return;
   } else {
     upload_raw(dst.codes, codes);
   }
-  if (dst.scale) upload_raw(dst.scale, res.file->at(res.name + "_scale"));
+  if (dst.scale) {
+    if (direct_row_f32_scale) {
+      upload_raw(dst.scale, *sc_view);
+    } else {
+      std::vector<float> scales(static_cast<std::size_t>(linear.rows));
+      quant::read_int8_row_scales(*res.file, stem, linear.rows, scales.data());
+      if (res.swap_row_halves) swap_row_halves(scales.data(), linear.rows, 1);
+      upload(l, dst.scale, scales.data(), scales.size() * sizeof(float));
+    }
+  }
 }
 
 }
@@ -89,7 +103,8 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
         const TensorView& sc = res.file->at(res.name + "_scale");
         const ByteSource c_src = res.file->slice(codes);
         const ByteSource s_src = res.file->slice(sc);
-        if (c_src.file && s_src.file && sc.dtype == Dtype::f32) {
+        if (c_src.file && s_src.file && sc.dtype == Dtype::f32 &&
+            sc.bytes == std::size_t(linear.rows) * sizeof(float)) {
           void* c_va = l.alloc(codes.bytes, 256, {l.checkpoint_owner, c_src.file}, c_src.offset_bytes);
           void* s_va = l.alloc(sc.bytes, 256, {l.checkpoint_owner, s_src.file}, s_src.offset_bytes);
           return {.codes = c_va, .scale = static_cast<float*>(s_va), .rows = linear.rows, .cols = linear.cols};
@@ -156,7 +171,7 @@ void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, v
       measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, ref_lins[idx].rows, ref_lins[idx].cols));
   }
   measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, cond_lin.rows, cond_lin.cols));
-  if (force_host && os::plan_host_tier(measure.bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk)
+  if (force_host && os::plan_host_tier(measure.bytes(), 0, cuda::probe_host_budget(model.heap.device())) == os::HostTier::disk)
     throw std::runtime_error("refiner-residency=host requires more available RAM. Use refiner-residency=auto.");
   model.refiner_pinned = Pinned::unpinned(measure.bytes());
   Bump host = Bump::over(model.refiner_pinned->data(), model.refiner_pinned->size());
@@ -350,7 +365,7 @@ Format check_linear(const Load& l, const lora::Linear& linear) {
     return Format::bf16;
   }
   ::tela::expect_tensor(*res.file, res.name, Dtype::i8, shape);
-  ::tela::expect_tensor(*res.file, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
+  quant::check_int8_row_scales(*res.file, stem, linear.rows);
   quant::verify_convrot_256(*res.file, stem, linear.cols);
   return Format::int8;
 }
@@ -1016,7 +1031,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   }
   uploader.drain();
   gpu::sync_setup(stream);
-  if (os::plan_host_tier(file.total_bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
+  if (os::plan_host_tier(file.total_bytes(), 0, cuda::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
     file.advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);
   }

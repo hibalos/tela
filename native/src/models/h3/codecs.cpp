@@ -1,5 +1,6 @@
 #include "models/h3/stages.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -9,7 +10,7 @@
 #include "core/perf.h"
 #include "models/common/blob_store.h"
 #include "models/common/codec_retain.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/h3/audio_vae.h"
 #include "models/h3/cache.h"
@@ -18,6 +19,7 @@
 #include "models/h3/video_vae.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -130,6 +132,52 @@ SoundWaves resample_sound_waves(std::span<const tela_video> guides, std::span<co
       waves.standalone[i] = audio_vae::resample(sa_in[i].pcm, g_sa[i].cut, sa_in[i].channels, sa_in[i].rate);
   }
   return waves;
+}
+
+std::size_t estimate_preload_host_bytes(const CodecPaths& paths, std::size_t text_bytes) noexcept {
+  auto file_bytes = [](const fs::path& p) noexcept -> std::size_t {
+    std::error_code ec;
+    const auto sz = p.empty() ? 0u : fs::file_size(p, ec);
+    return ec ? 0u : std::size_t(sz);
+  };
+  auto video_dec_host_bytes = [&]() noexcept -> std::size_t {
+    try {
+      return vae::Decoder::host_bytes(paths.video_vae_decode, paths.vae_decode_precision);
+    } catch (...) {
+      return vae::Decoder::host_bytes(paths.vae_decode_precision);
+    }
+  };
+  std::size_t total = text_bytes;
+  if (paths.is_image_model) {
+    if (file_bytes(paths.image_vae) > 0) {
+      try { return vram::sat_add(total, vae::ImageDecoder::host_bytes(paths.image_vae)); } catch (...) {}
+    } else if (file_bytes(paths.video_vae_decode) > 0) {
+      return vram::sat_add(total, video_dec_host_bytes());
+    }
+    return total;
+  }
+  total = vram::sat_add(total, file_bytes(paths.video_vae));
+  if (file_bytes(paths.video_vae_decode) > 0) total = vram::sat_add(total, video_dec_host_bytes());
+  if (file_bytes(paths.audio_vae) > 0) total = vram::sat_add(total, audio_vae::decode_weight_bytes());
+  return total;
+}
+
+bool reversible_preload_fits(const CodecPaths& paths, std::size_t preload_bytes, std::size_t peer_bytes) noexcept {
+  try {
+    const os::HostBudget b = cuda::probe_host_budget(paths.device);
+    if (b.total_bytes == 0) return true;
+    const os::HostMemInfo mem{b.total_bytes, b.avail_bytes, b.avail_bytes, 0};
+    const gpu::Snapshot snap = gpu::make_host_snapshot(mem, b.budget_cap_bytes);
+    const std::array<gpu::PhaseCost, 4> costs{{
+        {gpu::Phase::load, 0, {gpu::ResourceKind::ram, 0}, peer_bytes, 0},
+        {gpu::Phase::load, 1, {gpu::ResourceKind::commit, 0}, peer_bytes, 0},
+        {gpu::Phase::load, 2, {gpu::ResourceKind::ram, 0}, preload_bytes, 0},
+        {gpu::Phase::load, 3, {gpu::ResourceKind::commit, 0}, preload_bytes, 0},
+    }};
+    return static_cast<bool>(gpu::plan_memory(snap, costs));
+  } catch (...) {
+    return false;
+  }
 }
 
 void ensure_arena(Arena& arena, std::size_t need) {
@@ -328,13 +376,22 @@ struct Codecs::Impl {
       if (text) text_owned_ram = text_encoder::host_allocated_bytes(*text);
     }
     const std::size_t extra_ram = (text_owned_ram > 0) ? peer : vram::sat_add(text_est_bytes, peer);
-    os::HostBudget b = vram::probe_host_budget(device);
+    os::HostBudget b = cuda::probe_host_budget(device);
     if (warm && b.total_bytes > 0) {
       const std::size_t k_hyst = std::min(std::size_t(256) << 20, os::host_reserve_bytes(b.total_bytes) / 2);
       b.avail_bytes = vram::sat_add(b.avail_bytes, k_hyst);
     }
-    const std::size_t usable_vram = preload ? 0 : vram::usable_bytes_or_fallback(device, 0, budget);
-    return {vram::eval_codec_retention(extra_ram, b, usable_vram, preload, false), extra_ram, b};
+    const std::size_t usable_vram = preload ? 0 : vram::usable_bytes(device, 0, budget);
+    std::size_t codec_vram = 0;
+    if (!preload && !paths.text_encoder.empty()) {
+      text_encoder::Config te_cfg = text_encoder::Config::qwen3vl_32b();
+      {
+        std::lock_guard<std::mutex> lock(state_mu);
+        if (text) te_cfg = text_encoder::config(*text);
+      }
+      codec_vram = text_encoder::estimate_vram_bytes(paths.text_precision, 512, 0, 0, budget, false, te_cfg);
+    }
+    return {vram::eval_codec_retention(extra_ram, b, usable_vram, codec_vram, preload, false), extra_ram, b};
   }
 
   void commit_retention_status(const RetentionEval& ev, bool preload) const noexcept {
@@ -545,8 +602,13 @@ struct Codecs::Impl {
   }
 
   void preload_all() {
-    StagedCodecs staged = stage_preload(vram_budget.load(std::memory_order_acquire),
-                                        peer_host_need.load(std::memory_order_acquire));
+    const std::size_t peer = peer_host_need.load(std::memory_order_acquire);
+    const std::size_t need = estimate_preload_host_bytes(paths, text_est_bytes);
+    if (!reversible_preload_fits(paths, need, peer)) {
+      degraded_reason.store("host_ram_insufficient", std::memory_order_release);
+      return;
+    }
+    StagedCodecs staged = stage_preload(vram_budget.load(std::memory_order_acquire), peer);
     std::lock_guard<std::mutex> lock(state_mu);
     commit_staged(staged);
   }
@@ -713,6 +775,39 @@ struct Codecs::Impl {
     if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
   }
 
+  void decode_video_to_sink(std::span<const float> video, int t, int h, int w, Arena& arena, cudaStream_t stream,
+                            FrameSink* sink, const std::atomic<bool>* cancel, Decoded& out) const {
+    VideoAudioSource audio_src{};
+    if (!out.audio.empty() && out.audio_rate > 0) {
+      audio_src.kind = AudioSourceKind::pcm_f32;
+      audio_src.pcm = {out.audio.data(), int(out.audio.size() / 2), out.audio_rate};
+    }
+    std::optional<MemoryFrameSink> mem_sink;
+    FrameSink* active = sink ? sink : (mem_sink.emplace(), static_cast<FrameSink*>(&*mem_sink));
+    if (use_image_vae(t)) {
+      vae::ImageDecoder& dec_img = ensure_image_dec();
+      out.vae_label = std::format("{} (MiniMaxH3ImageVAE {}L {}d 2D)", paths.image_vae.filename().string(),
+                                  dec_img.num_layers(), dec_img.dim());
+      log("decode", "image_vae: " + out.vae_label);
+      ensure_arena(arena, dec_img.scratch_bytes(h, w));
+      active->open(out.width, out.height, out.frame_count, 24.0, audio_src);
+      throw_if_cancelled(cancel);
+      const std::vector<std::uint8_t> rgb = dec_img.decode(video.data(), h, w, arena.at(0), arena.capacity(), stream);
+      active->write_frame(rgb.data());
+      active->finish();
+    } else {
+      vae::Decoder& dec_vid = ensure_video_dec();
+      out.vae_label = std::format("{} ({})", paths.video_vae_decode.filename().string(), dec_vid.arch_label());
+      log("decode", "video_vae: " + out.vae_label);
+      ensure_arena(arena, dec_vid.scratch_bytes(t, h, w));
+      active->open(out.width, out.height, out.frame_count, 24.0, audio_src);
+      auto write_cb = [](void* raw, const std::uint8_t* rgb, int) { static_cast<FrameSink*>(raw)->write_frame(rgb); };
+      dec_vid.decode(video.data(), t, h, w, arena.at(0), arena.capacity(), stream, +write_cb, active, cancel);
+      active->finish();
+    }
+    if (mem_sink) out.frames = std::move(mem_sink->frames());
+  }
+
   void apply_budget(std::size_t budget, bool preload, std::size_t peer_need, bool oneshot) {
     cancel_and_drain();
     const RetentionEval ev = probe_retention(preload, oneshot, budget, peer_need);
@@ -785,8 +880,7 @@ void Codecs::set_peer_host_need(std::size_t peer_host_need_bytes) noexcept {
 bool Codecs::host_fits_codecs(const CodecPaths& paths) noexcept {
   const std::size_t text_bytes =
       paths.text_encoder.empty() ? 0 : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
-  return os::plan_host_tier(vram::sat_add(text_bytes, paths.peer_host_need_bytes), 0,
-                            vram::probe_host_budget(paths.device)) != os::HostTier::disk;
+  return reversible_preload_fits(paths, estimate_preload_host_bytes(paths, text_bytes), paths.peer_host_need_bytes);
 }
 
 bool Codecs::has_resident_text() const noexcept { return impl_->has_resident_text(); }
@@ -885,7 +979,7 @@ void Codecs::finish_decode() {
   const bool keep = impl_->can_keep_resident();
   const bool tight_host =
       keep && os::plan_host_tier(std::size_t(512) << 20, std::size_t(512) << 20,
-                                 vram::probe_host_budget(impl_->device)) != os::HostTier::host_pinned;
+                                 cuda::probe_host_budget(impl_->device)) != os::HostTier::host_pinned;
   std::lock_guard<std::mutex> lock(impl_->state_mu);
   if (!keep) {
     impl_->video_dec.reset();
@@ -1316,7 +1410,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
     else if (st == Stage::image_dec) total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
     else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
   }
-  if (os::plan_host_tier(total_bytes, 0, vram::probe_host_budget(impl_->device)) == os::HostTier::disk) return {};
+  if (os::plan_host_tier(total_bytes, 0, cuda::probe_host_budget(impl_->device)) == os::HostTier::disk) return {};
 
   auto cancel = std::make_shared<std::atomic<bool>>(false);
   auto fut = std::async(
@@ -1430,7 +1524,8 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 
 Decoded Codecs::decode_latent(std::span<const float> video, int t, int h, int w,
                               std::span<const float> audio, int audio_t, float audio_scale,
-                              Arena& arena, cudaStream_t stream) const {
+                              Arena& arena, cudaStream_t stream, FrameSink* sink,
+                              const std::atomic<bool>* cancel) const {
   if (t <= 0 || h <= 0 || w <= 0)
     throw std::invalid_argument("decode_latent: video latent dimensions must be positive");
   constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
@@ -1452,84 +1547,84 @@ Decoded Codecs::decode_latent(std::span<const float> video, int t, int h, int w,
   impl_->release_transient_video_enc();
   impl_->release_video_enc_gpu();
   Decoded out;
-  if (impl_->use_image_vae(t)) {
-    vae::ImageDecoder& dec_img = impl_->ensure_image_dec();
-    const std::string fname = impl_->paths.image_vae.filename().string();
-    out.vae_label = std::format("{} (MiniMaxH3ImageVAE {}L {}d 2D)", fname, dec_img.num_layers(), dec_img.dim());
-    log("decode", "image_vae: " + out.vae_label);
-    ensure_arena(arena, dec_img.scratch_bytes(h, w));
-    out.frame_count = 1;
-    out.width = w * 16;
-    out.height = h * 16;
-    out.frames = dec_img.decode(video.data(), h, w, arena.at(0), arena.capacity(), stream);
-  } else {
-    vae::Decoder& dec_vid = impl_->ensure_video_dec();
-    const std::string fname = impl_->paths.video_vae_decode.filename().string();
-    out.vae_label = std::format("{} ({})", fname, dec_vid.arch_label());
-    log("decode", "video_vae: " + out.vae_label);
-    ensure_arena(arena, dec_vid.scratch_bytes(t, h, w));
-    out.frame_count = vae::Decoder::output_frames(t);
-    out.width = w * 16;
-    out.height = h * 16;
-    out.frames = dec_vid.decode(video.data(), t, h, w, arena.at(0), arena.capacity(), stream);
-  }
-  if (audio_t > 0 && !audio.empty())
+  out.frame_count = impl_->use_image_vae(t) ? 1 : vae::Decoder::output_frames(t);
+  out.width = w * 16;
+  out.height = h * 16;
+  if (audio_t > 0 && !audio.empty()) {
     impl_->decode_audio_to(out, audio, audio_t, audio_scale, arena, stream);
+    gpu::sync_download(stream);
+  }
+  impl_->decode_video_to_sink(video, t, h, w, arena, stream, sink, cancel, out);
   return out;
 }
 
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const tela_inputs& in,
                        const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode,
-                       AudioWindow audio_window, bool lock_video) const {
+                       AudioWindow audio_window, bool lock_video, FrameSink* sink,
+                       const std::atomic<bool>* cancel) const {
   const bool decode_audio = audio_mode != AudioMode::none && request.audio_t > 0 && needs_audio_decode(audio_mode, audio_window);
+  impl_->release_text_scratch();
+  impl_->release_transient_video_enc();
+  impl_->release_video_enc_gpu();
   Decoded out;
-  if (!lock_video && result.dwd_frames.empty()) {
-    out = decode_latent(result.video, request.video_t, request.video_h, request.video_w,
-                        decode_audio ? std::span<const float>(result.audio) : std::span<const float>{},
-                        decode_audio ? request.audio_t : 0, request.audio_scale, arena, stream);
+  if (lock_video) {
+    out.frame_count = g.frames, out.width = g.width, out.height = g.height;
+    out.vae_label = "video-locked (remux)";
+  } else if (!result.dwd_frames.empty()) {
+    out.frame_count = result.dwd_frame_count, out.width = result.dwd_width, out.height = result.dwd_height;
+    out.vae_label = "SolH3DWDHead";
   } else {
-    impl_->release_text_scratch();
-    impl_->release_transient_video_enc();
-    impl_->release_video_enc_gpu();
-    if (lock_video) {
-      out.frame_count = g.frames;
-      out.width = g.width;
-      out.height = g.height;
-      out.vae_label = "video-locked (remux)";
-      log("decode", "video_vae: skipped (video-locked remux)");
-    } else {
-      out.frame_count = result.dwd_frame_count;
-      out.width = result.dwd_width;
-      out.height = result.dwd_height;
-      out.frames = result.dwd_frames;
-      out.vae_label = "SolH3DWDHead";
-      log("decode", "dwd_head: SolH3DWDHead");
-    }
-    if (decode_audio)
-      impl_->decode_audio_to(out, result.audio, request.audio_t, request.audio_scale, arena, stream);
+    out.frame_count = impl_->use_image_vae(request.video_t) ? 1 : vae::Decoder::output_frames(request.video_t);
+    out.width = request.video_w * 16;
+    out.height = request.video_h * 16;
   }
-  if (audio_mode == AudioMode::none || request.audio_t <= 0) return out;
-  if (decode_audio) {
-    if (is_partial_audio_lock(audio_mode, audio_window))
-      splice_audio_window(out.audio, out.audio_rate,
-                          forced_audio_source(in, g.audio_mode, g.is_guide0_prompt_only(), audio_window),
-                          g.forced_audio().cut, audio_window);
+
+  if (audio_mode != AudioMode::none && request.audio_t > 0) {
+    if (decode_audio) {
+      impl_->decode_audio_to(out, result.audio, request.audio_t, request.audio_scale, arena, stream);
+      gpu::sync_download(stream);
+      if (is_partial_audio_lock(audio_mode, audio_window))
+        splice_audio_window(out.audio, out.audio_rate,
+                            forced_audio_source(in, g.audio_mode, g.is_guide0_prompt_only(), audio_window),
+                            g.forced_audio().cut, audio_window);
+    } else {
+      const tela_audio_ref src = forced_audio_source(in, g.audio_mode, g.is_guide0_prompt_only());
+      const int cut = g.forced_audio().cut;
+      if (src.pcm && cut > 0) {
+        out.audio_rate = src.rate;
+        out.audio.resize(std::size_t(cut) * 2);
+        if (src.channels == 2) std::memcpy(out.audio.data(), src.pcm, out.audio.size() * sizeof(float));
+        else if (src.channels == 1)
+          for (int i = 0; i < cut; ++i) out.audio[2 * std::size_t(i)] = out.audio[2 * std::size_t(i) + 1] = src.pcm[i];
+        else throw std::runtime_error("decode: unsupported audio channel count " + std::to_string(src.channels));
+      }
+    }
+  }
+  if (lock_video) {
+    log("decode", "video_vae: skipped (video-locked remux)");
     return out;
   }
-  const tela_audio_ref src = forced_audio_source(in, g.audio_mode, g.is_guide0_prompt_only());
-  const int cut = g.forced_audio().cut;
-  if (src.pcm && cut > 0) {
-    out.audio_rate = src.rate;
-    out.audio.resize(std::size_t(cut) * 2);
-    if (src.channels == 2) {
-      std::memcpy(out.audio.data(), src.pcm, out.audio.size() * sizeof(float));
-    } else if (src.channels == 1) {
-      for (int i = 0; i < cut; ++i)
-        out.audio[2 * std::size_t(i)] = out.audio[2 * std::size_t(i) + 1] = src.pcm[i];
-    } else {
-      throw std::runtime_error("decode: unsupported audio channel count " + std::to_string(src.channels));
+  if (!result.dwd_frames.empty()) {
+    VideoAudioSource audio_src{};
+    if (!out.audio.empty() && out.audio_rate > 0) {
+      audio_src.kind = AudioSourceKind::pcm_f32;
+      audio_src.pcm = {out.audio.data(), int(out.audio.size() / 2), out.audio_rate};
     }
+    std::optional<MemoryFrameSink> mem_sink;
+    FrameSink* active = sink ? sink : (mem_sink.emplace(), static_cast<FrameSink*>(&*mem_sink));
+    log("decode", "dwd_head: SolH3DWDHead");
+    active->open(out.width, out.height, out.frame_count, 24.0, audio_src);
+    const std::size_t fbytes = os::checked_rgb_bytes(1, out.height, out.width);
+    for (int f = 0; f < out.frame_count; ++f) {
+      throw_if_cancelled(cancel);
+      active->write_frame(result.dwd_frames.data() + std::size_t(f) * fbytes);
+    }
+    active->finish();
+    if (mem_sink) out.frames = std::move(mem_sink->frames());
+    return out;
   }
+  impl_->decode_video_to_sink(result.video, request.video_t, request.video_h, request.video_w, arena, stream, sink,
+                              cancel, out);
   return out;
 }
 

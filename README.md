@@ -44,7 +44,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video &amp; audio, Ideogram 4
 ```bash
 git clone -b feat/h3-sol-crisp-vae https://github.com/hibalos/tela.git
 cd tela
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
+cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --target tela-cli
 ```
 

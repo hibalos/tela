@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -16,8 +17,8 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/norm/norm.h"
 #include "models/common/plato_key.h"
-#include "models/common/tokenizer.h"
-#include "models/common/vram.h"
+#include "text/tokenizer.h"
+#include "gpu/memory_plan.h"
 #include "models/qwen3vl/kernels/ops.h"
 #include "models/qwen3vl/tokens.h"
 #include "nn/ctx.h"
@@ -49,7 +50,7 @@ struct Encoder {
   std::filesystem::path checkpoint_path;
   Config cfg;
   detail::EmbedMeta embed;
-  Tokenizer tokenizer;
+  text::Tokenizer tokenizer;
   Host host;
   linear::Path nvfp4_proj_path = linear::Path::base;
   linear::Path nvfp4_down_path = linear::Path::w4a8;
@@ -598,7 +599,7 @@ struct PassPlan {
 constexpr std::size_t k_sub3gb_budget_bytes = std::size_t(3) << 30;
 
 std::size_t query_text_usable_bytes(std::size_t owned_bytes, std::size_t cap_bytes) {
-  const std::size_t usable = vram::usable_bytes_or_fallback(-1, owned_bytes, cap_bytes);
+  const std::size_t usable = vram::usable_bytes(-1, owned_bytes, cap_bytes);
   return (cap_bytes > 0 && cap_bytes <= k_sub3gb_budget_bytes) ? usable / 2 : usable;
 }
 
@@ -1059,7 +1060,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
       }
       if (used_mmap && e.file &&
           os::plan_host_tier(vram::sat_add(e.file->total_bytes(), e.peer_host_need_bytes), 0,
-                             vram::probe_host_budget()) == os::HostTier::disk) {
+                             cuda::probe_host_budget()) == os::HostTier::disk) {
         detail::release_checkpoint_pages(*e.file);
       }
     } catch (...) {
@@ -1648,7 +1649,7 @@ std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, co
 
 const Config& config(const Encoder& encoder) noexcept { return encoder.cfg; }
 
-const Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
+const text::Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes) {
   encoder.vram_budget = bytes;
@@ -1702,7 +1703,7 @@ os::HostTier host_tier(const Encoder& encoder) noexcept {
     if (mf) file_bytes = vram::sat_add(file_bytes, mf->size());
   if (file_bytes == 0) return os::HostTier::disk;
   return os::plan_host_tier(vram::sat_add(file_bytes, encoder.peer_host_need_bytes), 0,
-                            vram::probe_host_budget()) != os::HostTier::disk
+                            cuda::probe_host_budget()) != os::HostTier::disk
              ? os::HostTier::host_pageable
              : os::HostTier::disk;
 }
@@ -1712,7 +1713,14 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
   const std::size_t slot_bytes = layer_slot_bytes(precision, cfg);
   const int m2 = cfg.spatial_merge * cfg.spatial_merge;
   const int patches = std::max(vision_rows, 0) * m2;
-  const std::size_t usable = query_text_usable_bytes(0, resolve_vram_budget(vram_budget));
+  const std::size_t cap = resolve_vram_budget(vram_budget);
+  std::size_t usable = std::numeric_limits<std::size_t>::max();
+  if (cuda::try_device_vram_info()) {
+    usable = query_text_usable_bytes(0, cap);
+  } else if (cap > 0) {
+    const std::size_t raw = vram::budget_from_raw(cap);
+    usable = (cap <= k_sub3gb_budget_bytes) ? raw / 2 : raw;
+  }
   const Nvfp4Mode mode = detect_nvfp4_mode();
   const PassPlan p =
       make_pass_plan(cfg, precision, slot_bytes, rows, vision_rows, patches, cached_rows, 1, save_prefix, usable, mode);

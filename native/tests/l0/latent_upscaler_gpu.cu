@@ -1,5 +1,5 @@
-#include "check.h"
-#include "l0/latent_upscaler_oracle.h"
+#include "common/bf16_support.h"
+#include "common/latent_upscaler_oracle.h"
 
 #include "core/arena.h"
 #include "core/check.h"
@@ -59,21 +59,7 @@ Metrics compare_f64(const std::vector<float>& got, const std::vector<double>& re
   return {max_abs, cos_sim, psnr};
 }
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* name) {
-    dir = fs::temp_directory_path() /
-          (std::string("tela_lu_l0_") + name + "_" +
-           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 void test_conv3d_symmetric_tail_pad(cudaStream_t stream) {
   std::mt19937 rng(42);

@@ -1,11 +1,12 @@
-#include "check.h"
+#include "common/test_support.h"
+#include "core/bf16.h"
 #include "core/check.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/tokens.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <algorithm>
 #include <array>
@@ -35,12 +36,12 @@ std::vector<__nv_bfloat16> rand_bf16(std::uint64_t& rng, std::size_t n, double s
   std::vector<__nv_bfloat16> out(n);
   for (std::size_t i = 0; i < n; ++i) {
     const double v = (next_u01(rng) * 2.0 - 1.0) * scale + bias;
-    out[i] = te::detail::f32_to_bf16(float(v));
+    out[i] = bf16::from_f32<__nv_bfloat16>(float(v));
   }
   return out;
 }
 
-double bf(const __nv_bfloat16& v) { return double(te::detail::bf16_to_f32(v)); }
+double bf(const __nv_bfloat16& v) { return double(bf16::to_f32(v)); }
 
 void rms_norm_cpu(const double* x, const __nv_bfloat16* w, int rows, int hidden, double eps, std::vector<double>& out) {
   out.resize(std::size_t(rows) * hidden);
@@ -325,7 +326,7 @@ double check_finite_rms(const std::vector<__nv_bfloat16>& states, std::size_t ex
   require(states.size() == expected_len, std::string(label) + ": output shape mismatch");
   double norm_sq = 0.0;
   for (const __nv_bfloat16& v : states) {
-    const float f = te::detail::bf16_to_f32(v);
+    const float f = bf16::to_f32(v);
     require(std::isfinite(f), std::string(label) + ": non-finite hidden state");
     norm_sq += double(f) * double(f);
   }

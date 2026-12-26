@@ -40,7 +40,7 @@ Item encode_source(const engine::RefModSource& src, const model::Options& opts, 
                    const engine::Picture* mask_pic, engine::Codecs& codecs, Arena& arena, cudaStream_t stream) {
   const Kind kind = to_kind(src.kind);
   Item item;
-  item.kind = kind, item.name = src.path.stem().string(), item.mode = "encode";
+  item.kind = kind, item.name = parse::utf8_from_path(src.path.stem()), item.mode = "encode";
   item.description = req.description, item.retention = std::clamp(req.retention, 0.0f, 1.0f);
   item.concept_type = req.concept_type.empty() ? (kind == Kind::audio ? "voice" : "generic") : req.concept_type;
   if (kind == Kind::image) {
@@ -119,12 +119,13 @@ engine::RefModSummary build_bundle(const engine::RefModBuild& req) {
   }
   gpu::sync_download(stream);
 
-  const std::string bundle_name = req.name.empty() ? out_path.stem().string() : req.name;
+  const std::string bundle_name = req.name.empty() ? parse::utf8_from_path(out_path.stem()) : req.name;
   save(out_path, items, bundle_name, req.dtype);
   const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
   const int fmt = items.size() == 1 ? 4 : 5;
   log("refmod", std::format("saved {} format=v{} items={} tokens={} dtype={} ms={:.1f}",
-                            out_path.string(), fmt, items.size(), total_tokens, dtype_name(req.dtype), elapsed_ms));
+                            parse::utf8_from_path(out_path), fmt, items.size(), total_tokens, dtype_name(req.dtype),
+                            elapsed_ms));
   return {out_path, fmt, int(items.size()), total_tokens, req.dtype, elapsed_ms};
 }
 

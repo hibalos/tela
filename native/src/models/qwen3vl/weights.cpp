@@ -1,7 +1,9 @@
 #include "models/qwen3vl/qwen3vl.h"
 
 #include "core/arena.h"
+#include "core/bf16.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -14,7 +16,7 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "models/common/hessian.h"
 #include "models/common/quantize.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "models/qwen3vl/kernels/ops.h"
 
 #include <cuda_fp16.h>
@@ -163,12 +165,12 @@ void run_w4a8_prep_job(const W4A8PrepJob& j) {
   }
   if (j.rank > 0 && j.dst_lora_down && j.src_lora_down && j.src_smooth) {
     std::vector<float> inv_sm(static_cast<std::size_t>(j.cols));
-    for (int c = 0; c < j.cols; ++c) inv_sm[static_cast<std::size_t>(c)] = 1.0f / detail::bf16_to_f32(j.src_smooth[c]);
+    for (int c = 0; c < j.cols; ++c) inv_sm[static_cast<std::size_t>(c)] = 1.0f / bf16::to_f32(j.src_smooth[c]);
     for (int r = 0; r < j.rank; ++r) {
       const __nv_bfloat16* src = j.src_lora_down + std::size_t(r) * j.cols;
       __nv_bfloat16* dst = j.dst_lora_down + std::size_t(r) * j.cols;
       for (int c = 0; c < j.cols; ++c)
-        dst[c] = detail::f32_to_bf16(detail::bf16_to_f32(src[c]) * inv_sm[static_cast<std::size_t>(c)]);
+        dst[c] = bf16::from_f32<__nv_bfloat16>(bf16::to_f32(src[c]) * inv_sm[static_cast<std::size_t>(c)]);
     }
   }
 }
@@ -186,7 +188,7 @@ void run_parallel(int num_threads, std::size_t count, Fn&& fn) {
 }
 
 bool should_pin_host(std::size_t extra_ram_bytes, std::size_t extra_pin_bytes) noexcept {
-  return os::plan_host_tier(extra_ram_bytes, extra_pin_bytes, vram::probe_host_budget()) == os::HostTier::host_pinned;
+  return os::plan_host_tier(extra_ram_bytes, extra_pin_bytes, cuda::probe_host_budget()) == os::HostTier::host_pinned;
 }
 
 class Placer {
@@ -216,10 +218,40 @@ class Placer {
     return bases_[slot] ? bases_[slot] + at : nullptr;
   }
 
+  std::byte* place_int8_scale(int slot, const std::string& prefix, int rows, bool cont) {
+    const std::size_t at = cont ? ends_[slot] : round_up(ends_[slot], k_align);
+    const std::size_t bytes = std::size_t(rows) * sizeof(float);
+    ends_[slot] = at + bytes;
+    std::byte* to = bases_[slot] ? bases_[slot] + at : nullptr;
+    if (checkpoint_) {
+      const TensorView& sc = quant::check_int8_row_scales(*checkpoint_, prefix, rows);
+      const std::byte* src_ptr = nullptr;
+      if (sc.dtype == Dtype::f32 && sc.bytes == bytes) {
+        src_ptr = sc.data;
+      } else {
+        owned_scales_.emplace_back(static_cast<std::size_t>(rows));
+        quant::read_int8_row_scales(*checkpoint_, prefix, rows, owned_scales_.back().data());
+        src_ptr = reinterpret_cast<const std::byte*>(owned_scales_.back().data());
+      }
+      if (to) {
+        jobs_.push_back({to, src_ptr, bytes});
+      } else {
+        auto& list = copies_[slot];
+        if (!list.empty() && list.back().host + list.back().bytes == src_ptr &&
+            list.back().offset + list.back().bytes == at)
+          list.back().bytes += bytes;
+        else
+          list.push_back({src_ptr, at, bytes});
+      }
+    }
+    return to;
+  }
+
   const Safetensors* checkpoint() const { return checkpoint_; }
   std::size_t end(int slot) const { return ends_[slot]; }
   const std::vector<Job>& jobs() const { return jobs_; }
   std::vector<std::vector<Copy>> take_copies() { return std::move(copies_); }
+  std::vector<std::vector<float>> take_owned_scales() { return std::move(owned_scales_); }
 
  private:
   std::byte* place_at(int slot, std::size_t at, const std::string& name, std::size_t bytes, Dtype dtype,
@@ -247,6 +279,7 @@ class Placer {
   const Safetensors* checkpoint_;
   std::vector<Job> jobs_;
   std::vector<std::vector<Copy>> copies_;
+  std::vector<std::vector<float>> owned_scales_;
 };
 
 const __nv_bfloat16* bf16s(Placer& at, int slot, const std::string& name, std::size_t count) {
@@ -281,9 +314,7 @@ void walk_layer_tail(Placer& at, int slot, const std::string& p, const Config& c
   const int q = cfg.q_dim(), kv = cfg.kv_dim();
   const std::string a = p + "self_attn.", m = p + "mlp.";
   const auto scales = [&](const std::string& name, int rows, bool cont) {
-    const std::size_t bytes = std::size_t(rows) * sizeof(float);
-    return reinterpret_cast<float*>(cont ? at.append(slot, name + ".weight_scale", bytes, Dtype::f32, {rows, 1})
-                                         : at(slot, name + ".weight_scale", bytes, Dtype::f32, {rows, 1}));
+    return reinterpret_cast<float*>(at.place_int8_scale(slot, name, rows, cont));
   };
   l.qkv.scale = scales(a + "q_proj", q, false);
   scales(a + "k_proj", kv, true);
@@ -1002,9 +1033,17 @@ void dequant_src_proj(const Safetensors& src, const std::string& name, int rows,
   if (wv.shape.size() != 2 || wv.shape[0] != rows || wv.shape[1] != cols)
     throw std::runtime_error(src.path().string() + ": unexpected shape for " + name + ".weight");
   if (wv.dtype == Dtype::i8) {
-    const TensorView& sv = expect_tensor(src, name + ".weight_scale", Dtype::f32, {rows, 1});
+    const TensorView& sv = quant::check_int8_row_scales(src, name, rows);
+    const std::size_t scale_bytes = std::size_t(rows) * sizeof(float);
     CUDA_CHECK(cudaMemcpyAsync(d_stage, wv.data, wv.bytes, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_scale, sv.data, sv.bytes, cudaMemcpyHostToDevice, stream));
+    if (sv.dtype == Dtype::f32 && sv.bytes == scale_bytes) {
+      CUDA_CHECK(cudaMemcpyAsync(d_scale, sv.data, scale_bytes, cudaMemcpyHostToDevice, stream));
+    } else {
+      std::vector<float> scales(static_cast<std::size_t>(rows));
+      quant::read_int8_row_scales(src, name, rows, scales.data());
+      CUDA_CHECK(cudaMemcpyAsync(d_scale, scales.data(), scale_bytes, cudaMemcpyHostToDevice, stream));
+      gpu::sync_setup(stream);
+    }
     linear::int8::dequantize_weight({.codes = d_stage, .scale = d_scale, .rows = rows, .cols = cols}, dst_f32, stream);
     if (release_pages) {
       src.advise_dontneed(wv.data, wv.bytes);
@@ -1112,6 +1151,7 @@ AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg,
     for (int layer = 0; layer < cfg.layers; ++layer)
       walk_load(view, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", false);
     alloc.host.pieces.copies = view.take_copies();
+    alloc.host.owned_scales = view.take_owned_scales();
     return alloc;
   }
   Placer loading(alloc.bases, &checkpoint);
@@ -1160,7 +1200,7 @@ template <class PackLayerFn>
 bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
                         const PackedCacheSpec& spec, const fs::path& spill_dir, bool allow_pin, const char* pack_tag,
                         Host& host, PackLayerFn&& pack_layer, std::size_t peer_host_need_bytes = 0) {
-  if (os::plan_host_tier(vram::sat_add(lay.total, peer_host_need_bytes), 0, vram::probe_host_budget()) ==
+  if (os::plan_host_tier(vram::sat_add(lay.total, peer_host_need_bytes), 0, cuda::probe_host_budget()) ==
       os::HostTier::disk) {
     if (auto mf = PackedLayerCache::open_mapped(spec, lay.total)) {
       bind_packed_cache(host, lay, std::move(mf));
@@ -1300,7 +1340,7 @@ void run_comfy_nvfp4_jobs(PinnedUploader& loader, const std::vector<HostCopy>& c
   run_parallel(k_pack_threads, pre_scale_jobs.size(), [&](std::size_t i) {
     const PreScaleJob& j = pre_scale_jobs[i];
     if (j.src) detail::invert_pre_quant_scale(j.src, j.dst, j.cols);
-    else std::fill(j.dst, j.dst + j.cols, detail::f32_to_bf16(1.0f));
+    else std::fill(j.dst, j.dst + j.cols, bf16::from_f32<__nv_bfloat16>(1.0f));
   });
 }
 
@@ -1648,32 +1688,15 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
       quant::verify_convrot_256(checkpoint, base, out.hidden);
       out.convrot_256 = true;
     }
-    const TensorView& sv = checkpoint.at(base + ".weight_scale");
-    const bool is_scalar = sv.bytes == sizeof(float) &&
-                           (sv.shape.empty() || (sv.shape.size() == 1 && sv.shape[0] == 1) ||
-                            (sv.shape.size() == 2 && sv.shape[0] == 1 && sv.shape[1] == 1));
-    const bool is_per_row = (sv.shape.size() == 1 && static_cast<std::size_t>(sv.shape[0]) == out.vocab_rows) ||
-                            (sv.shape.size() == 2 && static_cast<std::size_t>(sv.shape[0]) == out.vocab_rows &&
-                             sv.shape[1] == 1);
-    if (sv.dtype != Dtype::f32 || (!is_scalar && !is_per_row)) {
-      throw std::runtime_error("text encoder: " + base + ".weight_scale must be scalar or per-row F32 [" +
-                               std::to_string(out.vocab_rows) + "] / [" + std::to_string(out.vocab_rows) + ", 1]");
-    }
-    if (is_scalar) {
-      float s = 0.0f;
-      std::memcpy(&s, sv.data, sizeof(s));
-      out.scales.assign(out.vocab_rows, s);
-    } else {
-      out.scales.resize(out.vocab_rows);
-      std::memcpy(out.scales.data(), sv.data, out.vocab_rows * sizeof(float));
-    }
+    out.scales.resize(out.vocab_rows);
+    quant::read_int8_row_scales(checkpoint, base, int(out.vocab_rows), out.scales.data());
   }
   return out;
 }
 
 float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols) {
   float max_abs = 0.0f;
-  for (int c = 0; c < cols; ++c) max_abs = std::max(max_abs, std::fabs(bf16_to_f32(src[c])));
+  for (int c = 0; c < cols; ++c) max_abs = std::max(max_abs, std::fabs(bf16::to_f32(src[c])));
   if (!(max_abs > 0.0f)) {
     std::memset(dst, 0, static_cast<std::size_t>(cols));
     return 1.0f;
@@ -1681,7 +1704,7 @@ float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols) {
   const float scale = max_abs / 127.0f;
   const float inv_scale = 127.0f / max_abs;
   for (int c = 0; c < cols; ++c) {
-    const int q = std::clamp(static_cast<int>(std::lrintf(bf16_to_f32(src[c]) * inv_scale)), -127, 127);
+    const int q = std::clamp(static_cast<int>(std::lrintf(bf16::to_f32(src[c]) * inv_scale)), -127, 127);
     dst[c] = static_cast<std::int8_t>(q);
   }
   return scale;
@@ -1689,7 +1712,7 @@ float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols) {
 
 void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols, bool convrot_256) {
   if (!convrot_256) {
-    for (int c = 0; c < cols; ++c) dst[c] = f32_to_bf16(static_cast<float>(src[c]) * scale);
+    for (int c = 0; c < cols; ++c) dst[c] = bf16::from_f32<__nv_bfloat16>(static_cast<float>(src[c]) * scale);
     return;
   }
   TELA_CHECK(cols >= 0 && (cols % 256) == 0, "dequant_embed_int8: convrot_256 requires cols divisible by 256");
@@ -1697,7 +1720,7 @@ void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst,
   for (int base = 0; base < cols; base += 256) {
     for (int i = 0; i < 256; ++i) group_buf[i] = static_cast<float>(src[base + i]) * scale;
     quant::convrot_256_inplace(group_buf, 256);
-    for (int i = 0; i < 256; ++i) dst[base + i] = f32_to_bf16(group_buf[i]);
+    for (int i = 0; i < 256; ++i) dst[base + i] = bf16::from_f32<__nv_bfloat16>(group_buf[i]);
   }
 }
 
@@ -1758,8 +1781,9 @@ void repack_swizzled_nvfp4_scales(const std::uint8_t* src_swizzled, std::uint32_
 
 void invert_pre_quant_scale(const __nv_bfloat16* src_pre_scale, __nv_bfloat16* dst_smooth_scale, int cols) {
   for (int c = 0; c < cols; ++c) {
-    const float p = bf16_to_f32(src_pre_scale[c]);
-    dst_smooth_scale[c] = f32_to_bf16(p != 0.0f ? (1.0f / p) : std::numeric_limits<float>::infinity());
+    const float p = bf16::to_f32(src_pre_scale[c]);
+    dst_smooth_scale[c] =
+        bf16::from_f32<__nv_bfloat16>(p != 0.0f ? (1.0f / p) : std::numeric_limits<float>::infinity());
   }
 }
 

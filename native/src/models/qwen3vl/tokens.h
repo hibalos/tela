@@ -1,7 +1,7 @@
 #pragma once
 
-#include "models/common/tokenizer.h"
 #include "models/qwen3vl/qwen3vl.h"
+#include "text/tokenizer.h"
 
 #include <cuda_runtime.h>
 
@@ -23,8 +23,8 @@ struct Tokens {
 };
 
 std::pair<int, int> smart_resize(int height, int width, int patch, int merge);
-void append_text(Tokens& out, const Tokenizer& tokenizer, std::string_view text);
-void append_vision(Tokens& out, const Tokenizer& tokenizer, int height, int width, int patch, int merge,
+void append_text(Tokens& out, const text::Tokenizer& tokenizer, std::string_view text);
+void append_vision(Tokens& out, const text::Tokenizer& tokenizer, int height, int width, int patch, int merge,
                    std::vector<std::pair<int, int>>& spans);
 void fill_positions(Tokens& out, std::span<const std::pair<int, int>> spans, int prefix_rows, float prefix_position,
                     int merge);

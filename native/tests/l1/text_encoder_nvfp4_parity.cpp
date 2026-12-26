@@ -1,9 +1,10 @@
-#include "check.h"
+#include "common/test_support.h"
+#include "core/bf16.h"
 #include "core/check.h"
 #include "gpu/profile.h"
 #include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <algorithm>
 #include <chrono>
@@ -38,8 +39,8 @@ CosineStats compare_states(const std::vector<__nv_bfloat16>& a, const std::vecto
   for (std::size_t r = 0; r < rows; ++r) {
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (int c = 0; c < k_hidden; ++c) {
-      const double x = te::detail::bf16_to_f32(a[r * k_hidden + c]);
-      const double y = te::detail::bf16_to_f32(b[r * k_hidden + c]);
+      const double x = bf16::to_f32(a[r * k_hidden + c]);
+      const double y = bf16::to_f32(b[r * k_hidden + c]);
       dot += x * y;
       na += x * x;
       nb += y * y;

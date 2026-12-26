@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -8,6 +8,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
+#include "models/relayvsr/dit.h"
 #include "models/relayvsr/flash_vae.h"
 #include "models/relayvsr/options.h"
 #include "models/relayvsr/pipeline.h"
@@ -38,10 +39,9 @@ using check::require;
 using namespace tela;
 using namespace tela::models::relayvsr;
 
-void build_mini_dit(const fs::path& path, int upscale) {
+void build_mini_dit(const fs::path& path, int upscale, int depth = 2) {
   constexpr int D = 256;
   constexpr int FFN = 256;
-  constexpr int DEPTH = 2;
   std::mt19937 rng(303);
   std::uniform_real_distribution<float> dist(-0.06f, 0.06f);
 
@@ -81,7 +81,7 @@ void build_mini_dit(const fs::path& path, int upscale) {
   add_bf16("head.modulation", {1, 2, D}, 0.0f);
   add_lin("head.head", 192, D);
 
-  for (int i = 0; i < DEPTH; ++i) {
+  for (int i = 0; i < depth; ++i) {
     const std::string bp = "blocks." + std::to_string(i) + ".";
     add_bf16(bp + "modulation", {1, 6, D}, 0.0f);
     add_bf16(bp + "self_attn.norm_q.weight", {D}, 1.0f);
@@ -230,7 +230,7 @@ class Pass2TruncatingSource final : public engine::FrameSource {
   int cursor_ = 0;
 };
 
-void test_flash_vae_streaming_window_boundaries(const fs::path& vae_path) {
+void test_flash_vae_streaming_window_boundaries(const fs::path& vae_path, bool fast) {
   const Safetensors vae_st(vae_path);
   const FlashConfig fc = probe_flash_config(vae_st, 2);
   gpu::Stream st = gpu::Stream::create();
@@ -243,7 +243,8 @@ void test_flash_vae_streaming_window_boundaries(const fs::path& vae_path) {
   const std::size_t in_fbytes = os::checked_rgb_bytes(1, h_in, w_in);
   const std::size_t out_fbytes = os::checked_rgb_bytes(1, h_out, w_out);
 
-  for (int t_in : {1, 15, 16, 17, 33}) {
+  const std::vector<int> lengths = fast ? std::vector<int>{17} : std::vector<int>{1, 15, 16, 17, 33};
+  for (int t_in : lengths) {
     const std::vector<int> kfs = relay_keyframes(t_in, 8);
     std::vector<__nv_bfloat16> z0(kfs.size() * h_lat * w_lat * 48);
     for (std::size_t i = 0; i < z0.size(); ++i) z0[i] = __float2bfloat16_rn(0.04f * float(int(i % 23) - 11));
@@ -286,6 +287,112 @@ void test_flash_vae_streaming_window_boundaries(const fs::path& vae_path) {
       require(rctx.calls == t_in, "read_frame called strictly t_in times for t_in=" + std::to_string(t_in));
       require(wctx.calls == t_in, "write_frame called strictly t_in times for t_in=" + std::to_string(t_in));
       require(stream_out == mat_out, "0-byte diff vs materialized Flash VAE decode for t_in=" + std::to_string(t_in));
+    }
+  }
+}
+
+void test_flash_vae_odd_res_and_async_u8_parity(const fs::path& vae_path, bool fast) {
+  const Safetensors vae_st(vae_path);
+  const FlashConfig fc = probe_flash_config(vae_st, 2);
+  gpu::Stream st = gpu::Stream::create();
+  RelayFlashVae vae;
+  vae.load(vae_st, 2, st.get());
+
+  struct Case {
+    int t_in, h_in, w_in;
+  };
+  const std::vector<Case> cases = fast ? std::vector<Case>{{9, 33, 35}}
+                                       : std::vector<Case>{{1, 33, 35}, {9, 33, 35}, {17, 33, 35}, {25, 45, 51}};
+  for (const Case& c : cases) {
+    const int h_out = c.h_in * 2, w_out = c.w_in * 2;
+    const auto [h_lat, w_lat] = relay_latent_size(c.h_in, c.w_in, fc.latent_stride);
+    const std::size_t out_fbytes = os::checked_rgb_bytes(1, h_out, w_out);
+    const std::vector<int> kfs = relay_keyframes(c.t_in, 8);
+    std::vector<__nv_bfloat16> z0(kfs.size() * h_lat * w_lat * 48);
+    for (std::size_t i = 0; i < z0.size(); ++i) z0[i] = __float2bfloat16_rn(0.05f * float(int(i % 29) - 14));
+    const std::vector<std::uint8_t> lr = make_lr_clip(c.t_in, c.h_in, c.w_in);
+
+    std::vector<std::uint8_t> ref_sync_u8(std::size_t(c.t_in) * out_fbytes);
+    std::vector<float> ref_f32(std::size_t(c.t_in) * out_fbytes);
+    vae.decode(z0.data(), lr.data(), c.t_in, c.h_in, c.w_in, kfs, 1.0f, plan::CudaGraph::off, ref_sync_u8.data(),
+               st.get(), nullptr, nullptr, ref_f32.data());
+    CUDA_CHECK(cudaStreamSynchronize(st.get()));
+
+    for (plan::CudaGraph gmode : {plan::CudaGraph::off, plan::CudaGraph::on}) {
+      std::vector<std::uint8_t> async_u8_out(std::size_t(c.t_in) * out_fbytes);
+      vae.decode(z0.data(), lr.data(), c.t_in, c.h_in, c.w_in, kfs, 1.0f, gmode, async_u8_out.data(), st.get());
+      CUDA_CHECK(cudaStreamSynchronize(st.get()));
+      require(async_u8_out == ref_sync_u8,
+              "RelayFlashVae async_u8 vs sync_u8 parity mismatch at t=" + std::to_string(c.t_in) + " " +
+                  std::to_string(c.w_in) + "x" + std::to_string(c.h_in) +
+                  " graph=" + std::to_string(int(gmode)));
+    }
+    for (float v : ref_f32) require(std::isfinite(v), "RelayFlashVae f32 output has non-finite value");
+  }
+}
+
+void test_dit_streamed_vs_resident_parity(const fs::path& root) {
+  constexpr int k_depth = 9;
+  constexpr int k_frames = 3;
+  constexpr int h_in = 32, w_in = 32;
+  const fs::path dit9_path = root / "diffusion_models" / "relayvsr_x2_lightx2v_mini9.safetensors";
+  build_mini_dit(dit9_path, 2, k_depth);
+  auto st_owner = std::make_shared<Safetensors>(dit9_path);
+  const std::optional<ArchConfig> arch_opt = probe_arch(*st_owner);
+  require(arch_opt.has_value() && arch_opt->depth == k_depth, "probed depth=9 mini RelayDit");
+  ArchConfig arch = *arch_opt;
+  arch.upscale_factor = 2;
+
+  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, arch.latent_stride);
+  const std::vector<std::uint8_t> lr = make_lr_clip(k_frames, h_in, w_in);
+  const std::size_t x1_elems = std::size_t(48) * k_frames * h_lat * w_lat;
+  std::vector<float> x1_h(x1_elems);
+  for (std::size_t i = 0; i < x1_elems; ++i) x1_h[i] = 0.03f * float(int(i % 19) - 9);
+
+  gpu::Stream st = gpu::Stream::create();
+  Arena io_arena;
+  const std::size_t lr_bytes = round_up(lr.size(), std::size_t(256));
+  const std::size_t x1_bytes = round_up(x1_elems * sizeof(float), std::size_t(256));
+  const std::size_t z0_bytes = round_up(x1_elems * sizeof(__nv_bfloat16), std::size_t(256));
+  const std::size_t v_bytes = round_up(x1_elems * sizeof(float), std::size_t(256));
+  io_arena.resize(lr_bytes + x1_bytes + z0_bytes + v_bytes);
+  auto* lr_dev = reinterpret_cast<std::uint8_t*>(io_arena.at(0));
+  auto* x1_dev = reinterpret_cast<float*>(io_arena.at(0) + lr_bytes);
+  auto* z0_dev = reinterpret_cast<__nv_bfloat16*>(io_arena.at(0) + lr_bytes + x1_bytes);
+  auto* v_dev = reinterpret_cast<float*>(io_arena.at(0) + lr_bytes + x1_bytes + z0_bytes);
+  CUDA_CHECK(cudaMemcpyAsync(lr_dev, lr.data(), lr.size(), cudaMemcpyHostToDevice, st.get()));
+  CUDA_CHECK(cudaMemcpyAsync(x1_dev, x1_h.data(), x1_elems * sizeof(float), cudaMemcpyHostToDevice, st.get()));
+  CUDA_CHECK(cudaStreamSynchronize(st.get()));
+
+  for (linear::Format fmt : {linear::Format::bf16, linear::Format::int8}) {
+    RelayDit dit_res;
+    dit_res.load(st_owner, arch, fmt, 0, {}, st.get());
+    require(dit_res.resident_blocks() == k_depth, "resident RelayDit expected 0 streamed blocks");
+
+    RelayDit dit_str;
+    dit_str.load(st_owner, arch, fmt, std::size_t(1) << 20, {}, st.get());
+    require(dit_str.resident_blocks() == 0,
+            "streamed RelayDit expected 9 streamed blocks, got resident=" + std::to_string(dit_str.resident_blocks()));
+
+    for (plan::CudaGraph gmode : {plan::CudaGraph::off, plan::CudaGraph::on}) {
+      dit_res.forward(lr_dev, x1_dev, z0_dev, v_dev, k_frames, h_in, w_in, 500.0f, gmode, 0, st.get());
+      CUDA_CHECK(cudaStreamSynchronize(st.get()));
+      std::vector<float> v_res(x1_elems);
+      CUDA_CHECK(cudaMemcpy(v_res.data(), v_dev, x1_elems * sizeof(float), cudaMemcpyDeviceToHost));
+
+      dit_str.forward(lr_dev, x1_dev, z0_dev, v_dev, k_frames, h_in, w_in, 500.0f, gmode, std::size_t(1) << 20, st.get());
+      CUDA_CHECK(cudaStreamSynchronize(st.get()));
+      std::vector<float> v_str(x1_elems);
+      CUDA_CHECK(cudaMemcpy(v_str.data(), v_dev, x1_elems * sizeof(float), cudaMemcpyDeviceToHost));
+
+      double max_abs = 0.0;
+      for (std::size_t i = 0; i < x1_elems; ++i) {
+        require(std::isfinite(v_res[i]) && std::isfinite(v_str[i]), "RelayDit streamed/resident non-finite");
+        max_abs = std::max(max_abs, std::fabs(double(v_res[i]) - double(v_str[i])));
+      }
+      require(max_abs == 0.0,
+              "RelayDit streamed(9) vs resident(0) mismatch fmt=" + std::to_string(int(fmt)) +
+                  " graph=" + std::to_string(int(gmode)) + " max_abs=" + std::to_string(max_abs));
     }
   }
 }
@@ -463,8 +570,9 @@ void test_pipeline_streaming_end_to_end(const fs::path& root, const fs::path& di
 
 }
 
-int main() {
-  return check::run("relayvsr_streaming_parity", [] {
+int main(int argc, char** argv) {
+  const bool fast = argc > 1 && std::string_view(argv[1]) == "--fast";
+  return check::run("relayvsr_streaming_parity", [fast] {
     check::ScratchDir scratch("relayvsr_streaming_l0");
     fs::create_directories(scratch.dir / "diffusion_models");
     fs::create_directories(scratch.dir / "vae");
@@ -473,7 +581,9 @@ int main() {
     build_mini_dit(dit_path, 2);
     build_mini_flash_vae(vae_path, 2);
 
-    test_flash_vae_streaming_window_boundaries(vae_path);
-    test_pipeline_streaming_end_to_end(scratch.dir, dit_path);
+    test_flash_vae_streaming_window_boundaries(vae_path, fast);
+    test_flash_vae_odd_res_and_async_u8_parity(vae_path, fast);
+    test_dit_streamed_vs_resident_parity(scratch.dir);
+    if (!fast) test_pipeline_streaming_end_to_end(scratch.dir, dit_path);
   });
 }

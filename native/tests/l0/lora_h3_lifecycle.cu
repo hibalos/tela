@@ -1,15 +1,15 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
 #include "core/safetensors.h"
 #include "kernels/linear/blas.h"
 #include "lora/lora.h"
-#include "lora_oracle.h"
+#include "common/lora_oracle.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/lora_policy.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -243,10 +243,10 @@ void test_streamed_parked_borrowed_rollback_clear_hotswap(const fs::path& dir, c
     model::Model mb;
     const fs::path raw_file = dir / "borrowed_adaln.bin";
     {
-      FILE* f = std::fopen(raw_file.string().c_str(), "wb");
-      require(f != nullptr, "fopen borrowed_adaln.bin");
-      std::fwrite(ad0.data(), sizeof(bf16), ad0.size(), f);
-      std::fclose(f);
+      FILE* f = os::open_file_write(raw_file);
+      require(f != nullptr, "open_file_write borrowed_adaln.bin");
+      require(std::fwrite(ad0.data(), sizeof(bf16), ad0.size(), f) == ad0.size(), "fwrite borrowed_adaln.bin");
+      require(std::fclose(f) == 0, "fclose borrowed_adaln.bin");
     }
     auto mapped = std::make_shared<os::MappedFile>(raw_file);
     mb.heap.ensure_granularity();

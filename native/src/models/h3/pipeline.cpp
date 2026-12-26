@@ -1,6 +1,7 @@
 #include "models/h3/pipeline.h"
 #include "models/h3/pipeline/internal.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/fetch.h"
 #include "core/log.h"
@@ -15,7 +16,8 @@
 #include "lora/lora.h"
 #include "models/common/liteca.h"
 #include "models/common/sampler.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
+#include "gpu/profile.h"
 #include "models/h3/adaln_prune.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
@@ -32,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <format>
@@ -63,6 +66,7 @@ struct ConfigureStage {
   model::Options next_options;
   gpu::Profile next_profile;
   std::string next_gpu_name;
+  models::h3::DitReloadSpec next_reload_spec;
   std::optional<plan::Resources> next_plan;
   std::optional<lora::Stack> lora_stack;
   std::optional<std::unique_ptr<model::RefLora>> next_ref_lora;
@@ -344,6 +348,13 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   model.stream_pieces = {}, model.weights.reset(), model.buffers = {}, model.resident_blocks = 0;
 }
 
+std::size_t decode_host_need_bytes(int frames, int video_t, int h, int w, int audio_t, bool streamed) {
+  const std::size_t audio_pcm = audio_t > 0 ? (std::size_t(audio_t) * 1104u * 2u * sizeof(float)) : 0;
+  if (!streamed) return os::checked_rgb_bytes(frames, h, w);
+  const std::size_t chunk_b = vae::Decoder::chunk_host_bytes(video_t, h / 16, w / 16);
+  return vram::sat_add(vram::sat_add(chunk_b, chunk_b), audio_pcm);
+}
+
 std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
   return model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model) +
          model.arena.capacity() + (model.liteca_cache ? model.liteca_cache->vram_bytes() : 0);
@@ -357,6 +368,7 @@ void unpin_dit_hosts(model::Model& model) noexcept {
 void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = nullptr) {
   if (stream) gpu::sync_setup(stream);
   plan::release_caches(model.plan);
+  models::h3::reset_graph_cache(model, stream, true);
   model.liteca_cache.reset();
   model.arena.release();
   bool parked = false;
@@ -494,14 +506,28 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
           const std::size_t fbytes = std::size_t(vr.width) * std::size_t(vr.height) * 3;
           ev.decoded_rgb = vr.rgb + std::size_t(mid) * fbytes;
           ev.decoded_w = vr.width, ev.decoded_h = vr.height;
-          if (r->tae_view)
-            *r->tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
-                            .height = vr.height, .fps = vr.fps};
+          if (r->tae_view) {
+            if (r->tae_view_mu) {
+              std::lock_guard<std::mutex> lk(*r->tae_view_mu);
+              *r->tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
+                              .height = vr.height, .fps = vr.fps};
+            } else {
+              *r->tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
+                              .height = vr.height, .fps = vr.fps};
+            }
+          }
         }
       } catch (const std::exception& err) {
         log("preview", std::format("disabling TAE preview for this render: {}", err.what()));
         if (st) gpu::drain_teardown(st);
-        if (r->tae_view) *r->tae_view = {};
+        if (r->tae_view) {
+          if (r->tae_view_mu) {
+            std::lock_guard<std::mutex> lk(*r->tae_view_mu);
+            *r->tae_view = {};
+          } else {
+            *r->tae_view = {};
+          }
+        }
         r->tae->release_gpu();
         r->tae = nullptr;
       }
@@ -528,7 +554,7 @@ void emit_summary(const model::Model& model, const tela_inputs& in, RenderState&
   if (!in.request) line.encode_s = out.encode_ms / 1000.0, line.decode_s = out.decode_ms / 1000.0, line.vae = decoded.vae_label;
   notice(engine::render_line(line));
   perf::state().emit({
-      .streamed_blocks = model::block_count - model.resident_blocks,
+      .streamed_blocks = model::block_count - s.dit_resident_blocks,
       .total_blocks = model::block_count,
       .cc = model.profile.facts.cc,
       .enc_ms = in.request ? 0.0 : out.encode_ms,
@@ -562,7 +588,8 @@ class H3Pipeline final : public engine::Pipeline {
             .supports_controlnet = has_audio,
             .supports_dials = true,
             .supports_prompt_refs = true,
-            .supports_spectral_trace = true};
+            .supports_spectral_trace = true,
+            .supports_streaming_sink = has_audio};
   }
 
   engine::RenderMeta meta() const override {
@@ -647,22 +674,22 @@ class H3Pipeline final : public engine::Pipeline {
     warn_multistage_sampler_compat(stage.next_options, model_.weights);
     if (const std::string msg = model::low_step_no_lora_warning(stage.next_options, model_.weights.head); !msg.empty())
       warn("", msg);
+    if (const std::string msg = model::video_only_lora_audio_warning(stage.next_options, model_.weights.has_audio);
+        !msg.empty())
+      warn("", msg);
+    stage.next_reload_spec = {
+        .overlay = next_overlay, .eff_loras = next_eff, .cn_bytes = cn_bytes,
+        .has_audio = model_.weights.has_audio, .head = model_.weights.head};
     if (plan.reset_cache) stage.next_cache.emplace(identity_of(stage.next_options));
     stage_codecs(plan, stage, stream);
 
     commit_configure(plan, stage);
     if (plan.defer_dit_load) {
       dit_load_pending_ = true;
-      deferred_overlay_ = next_overlay;
-      deferred_eff_loras_ = next_eff;
-      deferred_cn_bytes_ = cn_bytes;
       banner_pending_ = plan.first_configure && options_.preview != engine::PreviewMode::on && !fn;
     } else if (plan.reloads_weights()) {
       dit_load_pending_ = false;
       banner_pending_ = false;
-      deferred_overlay_.clear();
-      deferred_eff_loras_.clear();
-      deferred_cn_bytes_ = 0;
     }
     committed = true;
     if (!plan.defer_dit_load && plan.first_configure && options_.preview != engine::PreviewMode::on && !fn)
@@ -670,6 +697,13 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
+    return render_stream(in, {}, stream, fn, ctx);
+  }
+
+  engine::RenderResult render_stream(const tela_inputs& in, const engine::RenderIO& io, cudaStream_t stream,
+                                     tela_progress_fn fn, void* ctx) override {
+    if (io.source != nullptr)
+      throw engine::ValidationError("h3: streaming FrameSource is not supported", "source");
     if (!is_ready_)
       throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
     models::h3::check_inputs(in);
@@ -693,7 +727,7 @@ class H3Pipeline final : public engine::Pipeline {
       b.cc = model_.profile.facts.cc, b.gpu_name = gpu_name_.c_str(), b.quant = model::quant_label(model_.profile.precision);
       b.vram_budget = options_.vram_budget_bytes, b.encode_ms = b.dit_ms = b.decode_ms = -1.0, b.cuda_stream = stream;
       b.latent_channels = model::latent_channels;
-      preview_tae_view_ = {};
+      clear_preview_view();
       start_auto_preview_fetch(s.relay.fn != nullptr, s.eff_pack.is_lock_video);
     }
     ScopeGuard cancel_preview_fetch{[&] {
@@ -711,11 +745,15 @@ class H3Pipeline final : public engine::Pipeline {
         models::h3::resolve_inputs(options_, model_, s);
         if (!options_.skips_decode() && !s.eff_pack.is_lock_video && s.geometry.frames > 0 && s.geometry.height > 0 &&
             s.geometry.width > 0) {
-          os::require_host_ram(os::checked_rgb_bytes(s.geometry.frames, s.geometry.height, s.geometry.width),
-                               "h3 decoded video frames");
+          gpu::require_host_memory(decode_host_need_bytes(s.geometry.frames, s.geometry.video_t, s.geometry.height,
+                                                          s.geometry.width, s.geometry.audio_t, io.sink != nullptr),
+                                   "h3 decoded video frames");
         }
         engine::Codecs& codecs = ensure_codecs(stream);
         stop_text_prefault();
+        plan_eviction_for_phase(gpu::Phase::encode, 0,
+                                codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(options_.text_encoder, options_.text_precision),
+                                stream, "encode_evict");
         models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out);
         if (!options_.save_request.empty()) {
           if (s.wplan.is_windowed())
@@ -776,7 +814,7 @@ class H3Pipeline final : public engine::Pipeline {
       }
     }
     engine::Decoded decoded;
-    if (!in.request && !skip_decode) decoded = decode_outputs(s, dit_result, stream, out);
+    if (!in.request && !skip_decode) decoded = decode_outputs(s, dit_result, io.sink, stream, out);
 
     out.peak_bytes = std::max({s.dit_peak_bytes, mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device)});
     if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(model_, stream);
@@ -809,15 +847,18 @@ class H3Pipeline final : public engine::Pipeline {
 
   void free_vram(cudaStream_t stream) override {
     if (stream) gpu::sync_setup(stream);
-    model_.graph_cache.reset();
-    park_heaps(model_, stream);
+    models::h3::reset_graph_cache(model_, stream, true);
+    if (!dit_load_pending_) park_heaps(model_, stream);
     codecs_.reset();
-    preview_tae_view_ = {};
+    clear_preview_view();
     if (preview_tae_) preview_tae_->release_gpu();
     if (stream) gpu::sync_setup(stream);
   }
 
-  engine::PreviewFramesView preview_frames() const noexcept override { return preview_tae_view_; }
+  engine::PreviewFramesView preview_frames() const noexcept override {
+    std::lock_guard<std::mutex> lk(preview_mu_);
+    return preview_tae_view_;
+  }
 
   void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
 
@@ -863,21 +904,19 @@ class H3Pipeline final : public engine::Pipeline {
     if (stream) gpu::drain_teardown(stream);
     cache_ = engine::Cache{}, codecs_.reset();
     preview_fetch_.reset();
-    preview_tae_view_ = {};
+    clear_preview_view();
     preview_tae_.reset();
     preview_tae_failed_ = false;
     clear_model_state(model_, true);
     dit_load_pending_ = false;
     banner_pending_ = false;
-    deferred_overlay_.clear();
-    deferred_eff_loras_.clear();
-    deferred_cn_bytes_ = 0;
+    dit_reload_spec_ = {};
     is_ready_ = false;
   }
 
   void stop_text_prefault() noexcept { text_prefaulter_.stop(), prefault_text_.reset(); }
 
-  void start_text_prefault(const fs::path& text_encoder, int device) {
+  void start_text_prefault(const fs::path& text_encoder, const model::Options& opts) {
     stop_text_prefault();
     if (text_encoder.empty()) return;
     std::error_code ec;
@@ -885,7 +924,17 @@ class H3Pipeline final : public engine::Pipeline {
     try {
       Safetensors st(text_encoder);
       const std::size_t total = st.total_bytes();
-      if (total == 0 || os::plan_host_tier(total, 0, vram::probe_host_budget(device)) == os::HostTier::disk) return;
+      if (total == 0) return;
+      const os::HostBudget hb = cuda::probe_host_budget(opts.device);
+      if (hb.total_bytes > 0) {
+        const std::size_t total_need = vram::sat_add(dit_peer_host_need(opts), total);
+        const gpu::Snapshot snap = gpu::make_host_snapshot({hb.total_bytes, hb.avail_bytes, hb.avail_bytes, 0}, hb.budget_cap_bytes);
+        if (!gpu::plan_memory(snap, std::array<gpu::PhaseCost, 2>{{
+                {gpu::Phase::load, 0, {gpu::ResourceKind::ram, 0}, total_need, 0},
+                {gpu::Phase::load, 1, {gpu::ResourceKind::commit, 0}, total_need, 0},
+            }}))
+          return;
+      }
       std::vector<os::PrefaultRange> ranges;
       ranges.reserve(st.shard_count());
       for (std::size_t i = 0; i < st.shard_count(); ++i) {
@@ -909,7 +958,7 @@ class H3Pipeline final : public engine::Pipeline {
             : 0;
     if (!opts.controlnet.empty() && fs::is_regular_file(opts.controlnet.path, ec) && !ec)
       dit_est = vram::sat_add(dit_est, static_cast<std::size_t>(fs::file_size(opts.controlnet.path, ec)));
-    const std::size_t vram_avail = vram::usable_bytes_or_fallback(opts.device, 0, opts.vram_budget_bytes);
+    const std::size_t vram_avail = vram::usable_bytes(opts.device, 0, opts.vram_budget_bytes);
     return vram::sat_sub(dit_est, vram_avail);
   }
 
@@ -1002,15 +1051,76 @@ class H3Pipeline final : public engine::Pipeline {
     if (stream) gpu::sync_setup(stream);
     model_.arena.release();
     const Safetensors ckpt_probe(options_.checkpoint);
-    const lora::Stack stack = lora::open(deferred_eff_loras_, model::linears_for(ckpt_probe).all, model::lora_policy());
+    const lora::Stack stack =
+        lora::open(dit_reload_spec_.eff_loras, model::linears_for(ckpt_probe).all, model::lora_policy());
     const model::W4A4LoadOptions w4a4_opts =
-        prepare_dit_load_opts(options_, model_.profile, gpu_name_, deferred_overlay_, stream, fn, ctx);
-    load_dit_and_controlnet(options_, stack, deferred_eff_loras_, w4a4_opts, deferred_cn_bytes_, true, stream);
+        prepare_dit_load_opts(options_, model_.profile, gpu_name_, dit_reload_spec_.overlay, stream, fn, ctx);
+    load_dit_and_controlnet(options_, stack, dit_reload_spec_.eff_loras, w4a4_opts, dit_reload_spec_.cn_bytes, true, stream);
     dit_load_pending_ = false;
     loaded = true;
     if (banner_pending_) {
       banner_pending_ = false;
       write_banner(since_ms(t0) / 1000.0);
+    }
+  }
+
+  void evict_dit_for_reload(cudaStream_t stream, const char* reason = "dit_evict_for_reload") {
+    models::h3::evict_model_for_reload(model_, dit_reload_spec_, stream, reason);
+    dit_load_pending_ = true;
+    is_ready_ = true;
+  }
+
+  void plan_eviction_for_phase(gpu::Phase phase, std::size_t need_vram, std::size_t need_host, cudaStream_t stream,
+                               const char* reason) {
+    if (model_.heap.used() == 0 && model_.branch_heap.used() == 0 && !model_.controlnet) return;
+    const std::size_t floor_v = vram::steady_floor_bytes(model_.profile.facts.is_wddm, model_.profile.facts.vram);
+    const std::size_t mapped = mapped_vram_bytes(model_);
+    const std::size_t free_v = vram::usable_bytes(options_.device, mapped, options_.vram_budget_bytes);
+    cuda::refresh_host_memory();
+    const os::HostCapacity hcap = os::host_capacity();
+    gpu::Snapshot snap = gpu::make_host_snapshot(hcap.memory, hcap.budget_cap_bytes, hcap.cgroup_available_bytes,
+                                                 os::process_private_rss_bytes());
+    snap.limits.push_back({{gpu::ResourceKind::device, options_.device},
+                           {.free_bytes = vram::sat_add(vram::sat_sub(free_v, mapped), floor_v),
+                            .floor_bytes = floor_v, .owned_bytes = mapped},
+                           true, model_.profile.facts.is_integrated});
+    const std::size_t dit_host = model_.heap.host_shadow_bytes() +
+                                 (model_.refiner_pinned ? model_.refiner_pinned->size() : 0);
+    const std::array<gpu::EvictableStage, 4> stages{{
+        {0u, gpu::StageRole::scratch, model_.arena.capacity() + (model_.liteca_cache ? model_.liteca_cache->vram_bytes() : 0),
+         model_.liteca_cache ? model_.liteca_cache->host_bytes() : 0, 0.0, false},
+        {1u, gpu::StageRole::control_adapter, model::controlnet::mapped_bytes(model_),
+         model_.controlnet ? model_.controlnet->heap.host_shadow_bytes() : 0, 50.0, false},
+        {2u, gpu::StageRole::backbone_shadow, model_.branch_heap.mapped(), model_.branch_heap.host_shadow_bytes(), 100.0, false},
+        {3u, gpu::StageRole::backbone_resident, model_.heap.mapped(), dit_host, 500.0, false},
+    }};
+    std::vector<gpu::PhaseCost> incoming;
+    if (need_vram > 0) incoming.push_back({phase, 0, {gpu::ResourceKind::device, options_.device}, need_vram, 0});
+    if (need_host > 0) {
+      incoming.push_back({phase, 1, {gpu::ResourceKind::ram, 0}, need_host, 0});
+      incoming.push_back({phase, 2, {gpu::ResourceKind::commit, 0}, need_host, 0});
+      if (hcap.cgroup_available_bytes) incoming.push_back({phase, 3, {gpu::ResourceKind::cgroup, 0}, need_host, 0});
+    }
+    const gpu::EvictionPlan ep = gpu::pick_evictions(snap, stages, incoming, options_.device);
+    const auto picked = [&](std::uint32_t id) { return std::ranges::find(ep.stage_ids, id) != ep.stage_ids.end(); };
+    if (picked(3u)) {
+      if (options_.is_oneshot && phase == gpu::Phase::decode) {
+        if (stream) gpu::sync_setup(stream);
+        clear_model_state(model_, false), is_ready_ = false;
+      } else {
+        const std::size_t pn = vram::sat_add(need_host, mapped);
+        std::vector<gpu::PhaseCost> pc{{phase, 0, {gpu::ResourceKind::ram, 0}, pn, 0}, {phase, 1, {gpu::ResourceKind::commit, 0}, pn, 0}};
+        if (hcap.cgroup_available_bytes) pc.push_back({phase, 2, {gpu::ResourceKind::cgroup, 0}, pn, 0});
+        if (!options_.is_oneshot && need_vram > 0 && static_cast<bool>(gpu::plan_memory(snap, pc)))
+          models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, need_vram, std::size_t(256) << 20, reason);
+        else evict_dit_for_reload(stream, reason);
+      }
+    } else if (!ep.stage_ids.empty()) {
+      if (picked(0u)) { if (stream) gpu::sync_setup(stream); model_.liteca_cache.reset(), model_.arena.release(); }
+      if (picked(1u) || picked(2u)) {
+        if (need_host > 0) evict_dit_for_reload(stream, reason);
+        else if (need_vram > 0) models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, need_vram, std::size_t(256) << 20, reason);
+      }
     }
   }
 
@@ -1027,7 +1137,7 @@ class H3Pipeline final : public engine::Pipeline {
     const model::W4A4LoadOptions w4a4_opts =
         prepare_dit_load_opts(next, stage.next_profile, stage.next_gpu_name, overlay, stream, fn, ctx);
     reset_for_weight_reload(plan, stage, stream, weights_released);
-    if (!codecs_) start_text_prefault(next.text_encoder, next.device);
+    if (!codecs_) start_text_prefault(next.text_encoder, next);
     load_dit_and_controlnet(next, *stage.lora_stack, next_eff, w4a4_opts, 0, false, stream);
   }
 
@@ -1081,12 +1191,13 @@ class H3Pipeline final : public engine::Pipeline {
     else if (plan.codecs == CodecAction::reset) codecs_.reset();
     if (tae_changed) {
       preview_fetch_.reset();
-      preview_tae_view_ = {};
+      clear_preview_view();
       preview_tae_.reset();
       preview_tae_failed_ = false;
     }
     if (stage.next_cache) cache_ = std::move(*stage.next_cache);
     if (stage.next_controlnet) model_.controlnet = std::move(*stage.next_controlnet);
+    dit_reload_spec_ = std::move(stage.next_reload_spec);
     configured_ = true, is_ready_ = true;
   }
 
@@ -1156,7 +1267,7 @@ class H3Pipeline final : public engine::Pipeline {
     s.relay.tae = nullptr;
     s.relay.try_upgrade_tae = nullptr;
     s.relay.upgrade_ctx = nullptr;
-    preview_tae_view_ = {};
+    clear_preview_view();
     if (s.relay.fn && options_.preview != engine::PreviewMode::off &&
         options_.preview_vae.mode != engine::PreviewVaeMode::off && !s.eff_pack.is_lock_video) {
       const std::size_t usable =
@@ -1164,6 +1275,7 @@ class H3Pipeline final : public engine::Pipeline {
       const std::size_t tae_headroom = vram::sat_sub(usable, mapped_vram_bytes(model_));
       if (tae_headroom > 0) {
         s.relay.tae_view = &preview_tae_view_;
+        s.relay.tae_view_mu = &preview_mu_;
         s.relay.tae_fps = options_.preview_vae.fps;
         s.relay.tae_allow_graph = options_.cuda_graph != plan::CudaGraph::off;
         s.relay.tae_vram_budget = tae_headroom;
@@ -1179,7 +1291,8 @@ class H3Pipeline final : public engine::Pipeline {
       s.relay.tae = nullptr;
       s.relay.try_upgrade_tae = nullptr;
       s.relay.upgrade_ctx = nullptr;
-      preview_tae_view_ = {};
+      s.relay.tae_view_mu = nullptr;
+      clear_preview_view();
       if (preview_tae_) {
         if (stream) gpu::drain_teardown(stream);
         preview_tae_->release_gpu();
@@ -1206,12 +1319,13 @@ class H3Pipeline final : public engine::Pipeline {
       hessian_cap->finalize(stream);
       log("hessian", std::format("finalized Hessians in {}", options_.capture_hessians.string()));
     }
+    s.dit_resident_blocks = model_.resident_blocks;
     s.dit_peak_bytes = std::max({s.dit_peak_bytes, mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device)});
     return dit_res;
   }
 
-  engine::Decoded decode_outputs(RenderState& s, const model::Result& dit_res, cudaStream_t stream,
-                                 engine::RenderResult& out) {
+  engine::Decoded decode_outputs(RenderState& s, const model::Result& dit_res, engine::FrameSink* io_sink,
+                                 cudaStream_t stream, engine::RenderResult& out) {
     engine::Codecs& codecs = ensure_codecs();
     ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
     const std::size_t decode_scratch =
@@ -1220,55 +1334,63 @@ class H3Pipeline final : public engine::Pipeline {
                                           s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
     if (options_.is_oneshot) model_.liteca_cache.reset();
-    if (decode_scratch > model_.arena.capacity()) {
-      const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
-      const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
-      if (options_.is_oneshot && mapped + decode_scratch + (std::size_t(256) << 20) > budget) {
-        if (stream) gpu::sync_setup(stream);
-        model_.graph_cache.reset();
-        plan::release_caches(model_.plan);
-        model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-        model_.controlnet.reset();
-        is_ready_ = false;
-      } else {
-        models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, decode_scratch,
-                                std::size_t(256) << 20, "decode_vram");
-      }
-    }
-    models::h3::release_dit_host_pins(model_, stream);
-    if (s.relay.fn) {
-      s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
-      s.relay.emit(TELA_STAGE_DECODE_START);
-    }
+    std::size_t decode_host_need = 0;
     if (!s.eff_pack.is_lock_video && dit_res.dwd_frames.empty() && s.request.video_t > 0 && s.request.video_h > 0 &&
         s.request.video_w > 0) {
       const int dec_frames = (s.request.video_t == 1 && !options_.image_vae.empty())
                                  ? 1
                                  : vae::Decoder::output_frames(s.request.video_t);
-      os::require_host_ram(os::checked_rgb_bytes(dec_frames, s.request.video_h * 16, s.request.video_w * 16),
-                           "h3 decoded video frames");
+      decode_host_need = decode_host_need_bytes(dec_frames, s.request.video_t, s.request.video_h * 16,
+                                                s.request.video_w * 16, s.request.audio_t, io_sink != nullptr);
     }
+    plan_eviction_for_phase(gpu::Phase::decode, decode_scratch > model_.arena.capacity() ? decode_scratch : 0,
+                            decode_host_need, stream, "decode_evict");
+    models::h3::release_dit_host_pins(model_, stream);
+    if (s.relay.fn) {
+      s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
+      s.relay.emit(TELA_STAGE_DECODE_START);
+    }
+    if (decode_host_need > 0) gpu::require_host_memory(decode_host_need, "h3 decoded video frames");
     const auto mark = Clock::now();
     engine::Decoded decoded;
+    std::vector<std::uint8_t> mid_frame_rgb;
     {
       perf::Range nvtx_vae("vae_decode");
-      decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
-                              s.eff_pack.audio_window, s.eff_pack.is_lock_video);
+      if (s.eff_pack.is_lock_video) {
+        decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
+                                s.eff_pack.audio_window, true, nullptr, cancel_flag_);
+      } else {
+        std::optional<engine::MemoryFrameSink> mem_sink;
+        engine::FrameSink* base_sink = io_sink;
+        if (!base_sink) {
+          mem_sink.emplace();
+          base_sink = &*mem_sink;
+        }
+        models::h3::CanvasCompositeSink comp_sink(*base_sink, s.canvas, options_.mask,
+                                                  s.relay.fn ? &mid_frame_rgb : nullptr);
+        decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
+                                s.eff_pack.audio_window, false, &comp_sink, cancel_flag_);
+        decoded.width = comp_sink.out_width();
+        decoded.height = comp_sink.out_height();
+        decoded.frame_count = comp_sink.out_frames();
+        if (!comp_sink.adjusted_audio().empty()) {
+          decoded.audio = comp_sink.adjusted_audio();
+          decoded.audio_rate = comp_sink.adjusted_audio_rate();
+        }
+        if (mem_sink) decoded.frames = std::move(mem_sink->frames());
+        else out.streamed_output = true;
+      }
     }
     s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
-    if (!s.eff_pack.is_lock_video) models::h3::composite_canvas(s.canvas, options_.mask, decoded);
     out.decode_ms = since_ms(mark);
     if (s.relay.fn) {
       s.relay.base.decode_ms = out.decode_ms;
-      if (!decoded.frames.empty() && decoded.frame_count > 0 && decoded.width > 0 && decoded.height > 0) {
-        const int idx = decoded.frame_count / 2;
-        const std::size_t fbytes = std::size_t(decoded.width) * std::size_t(decoded.height) * 3;
-        if (std::size_t(idx + 1) * fbytes <= decoded.frames.size()) {
-          s.relay.base.decoded_rgb = decoded.frames.data() + std::size_t(idx) * fbytes;
-          s.relay.base.decoded_w = decoded.width, s.relay.base.decoded_h = decoded.height;
-        }
+      if (!mid_frame_rgb.empty() && decoded.width > 0 && decoded.height > 0) {
+        s.relay.base.decoded_rgb = mid_frame_rgb.data();
+        s.relay.base.decoded_w = decoded.width, s.relay.base.decoded_h = decoded.height;
       }
       s.relay.emit(TELA_STAGE_DECODE_DONE, out.decode_ms);
+      s.relay.base.decoded_rgb = nullptr;
     }
     return decoded;
   }
@@ -1341,10 +1463,16 @@ class H3Pipeline final : public engine::Pipeline {
     }
   }
 
+  void clear_preview_view() noexcept {
+    std::lock_guard<std::mutex> lk(preview_mu_);
+    preview_tae_view_ = {};
+  }
+
   model::Options options_;
   model::Model model_;
   std::unique_ptr<engine::Codecs> codecs_;
   std::unique_ptr<tae::Decoder> preview_tae_;
+  mutable std::mutex preview_mu_;
   engine::PreviewFramesView preview_tae_view_{};
   bool preview_tae_failed_ = false;
   model::AsyncPreviewFetch preview_fetch_;
@@ -1352,9 +1480,7 @@ class H3Pipeline final : public engine::Pipeline {
   std::optional<Safetensors> prefault_text_;
   os::AsyncPrefaulter text_prefaulter_;
   std::string gpu_name_;
-  fs::path deferred_overlay_;
-  std::vector<lora::File> deferred_eff_loras_;
-  std::size_t deferred_cn_bytes_ = 0;
+  models::h3::DitReloadSpec dit_reload_spec_;
   bool configured_ = false;
   bool is_ready_ = false;
   bool dit_load_pending_ = false;
@@ -1430,6 +1556,27 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
 
 namespace models::h3 {
 
+void reset_graph_cache(model::Model& model, cudaStream_t stream, bool trim) noexcept {
+  if (model.graph_cache) {
+    model.graph_cache->clear(stream, false);
+    model.graph_cache.reset();
+  }
+  if (trim) model::detail::trim_graph_mem_pool(stream);
+}
+
+void evict_model_for_reload(model::Model& model, const DitReloadSpec& spec, cudaStream_t stream, const char* reason) {
+  if (stream) gpu::sync_setup(stream);
+  reset_graph_cache(model, stream, true);
+  auto saved_ref_lora = std::move(model.ref_lora);
+  clear_model_state(model, false);
+  model.ref_lora = std::move(saved_ref_lora);
+  model.weights.has_audio = spec.has_audio, model.weights.head = spec.head, model.branch_resident_blocks = 0;
+  if (reason) {
+    model.heap_parks.fetch_add(1, std::memory_order_relaxed);
+    perf::state().record_heap_park(reason);
+  }
+}
+
 bool same_file_path(const fs::path& a, const fs::path& b) {
   if (a == b) return true;
   std::error_code ec;
@@ -1458,6 +1605,7 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
       model.liteca_cache.reset();
     return;
   }
+  reset_graph_cache(model, stream, true);
   model.liteca_cache.reset();
   model.arena.release();
   const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
@@ -1514,7 +1662,8 @@ const engine::Family& family() {
                                  .supports_controlnet = has_audio,
                                  .supports_dials = true,
                                  .supports_prompt_refs = true,
-                                 .supports_spectral_trace = true};
+                                 .supports_spectral_trace = true,
+                                 .supports_streaming_sink = has_audio};
       },
       .options = &model::option_defs,
       .validate = &validate_options,

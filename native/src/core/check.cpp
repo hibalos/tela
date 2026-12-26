@@ -362,13 +362,17 @@ void check(cudaError_t error, const char* expr, const char* file, int line) {
     }
     throw std::runtime_error(oom_message(dev, expr));
   }
-  throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " + cudaGetErrorString(error));
+  const char* fatal_tag = is_fatal_error(error) ? " [fatal CUDA context error]" : "";
+  throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " +
+                           cudaGetErrorString(error) + fatal_tag);
 }
 
 void verify_device_select(cudaError_t error, int device, const char* expr, const char* file, int line) {
   if (error == cudaSuccess) return;
   if (error == cudaErrorMemoryAllocation) throw std::runtime_error(oom_message(device, expr));
-  throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " + cudaGetErrorString(error));
+  const char* fatal_tag = is_fatal_error(error) ? " [fatal CUDA context error]" : "";
+  throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " +
+                           cudaGetErrorString(error) + fatal_tag);
 }
 
 }

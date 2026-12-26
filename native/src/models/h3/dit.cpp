@@ -488,6 +488,16 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
     throw std::logic_error("evaluate: SLG layer skipping cannot be combined with ControlNet");
   // Avoid aliasing race: controlnet::begin writes b.video_rows, which aliases b.stream_ring.
   if (control) controlnet::begin(model, request, layout, stream);
+  std::optional<Ring> control_ring;
+  if (control && model.controlnet && model.controlnet->resident_blocks < model.controlnet->header.blocks) {
+    const ControlNet& net = *model.controlnet;
+    const std::size_t expected_ctrl = std::size_t(net.header.blocks - net.resident_blocks);
+    if (b.control_stream_ring == nullptr || net.ring_slots < 1 || net.stream_pieces.copies.size() != expected_ctrl)
+      throw std::logic_error("evaluate: control_stream_ring or stream_pieces not prepared for streamed control blocks");
+    control_ring.emplace(net.stream_pieces, net.ring_slots, static_cast<std::byte*>(b.control_stream_ring), stream,
+                         net.heap.stream_uploader());
+    control_ring->prefetch();
+  }
   std::optional<Ring> ring;
   const bool linear_2slot = b.ring_mode == RingMode::linear_2slot;
   const std::size_t pieces_per_block = linear_2slot ? 4 : 1;
@@ -530,7 +540,8 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
       }
       run_block_impl(model, local, at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
     }
-    if (control) controlnet::inject(model, request, block, at, mod, layout, stream);
+    if (control)
+      controlnet::inject(model, request, block, at, mod, layout, stream, control_ring ? &*control_ring : nullptr);
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {

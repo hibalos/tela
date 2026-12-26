@@ -1,5 +1,6 @@
 #include "models/relayvsr/options.h"
 
+#include "engine/upscaler_lifecycle.h"
 #include "models/common/quantize.h"
 
 #include <nlohmann/json.hpp>
@@ -18,17 +19,6 @@ using parse::ascii_lower;
 using parse::fail;
 using parse::number;
 
-std::string detect_prefix(const Safetensors& st) {
-  for (const char* pfx : {"", "model.diffusion_model.", "diffusion_model."}) {
-    const std::string p(pfx);
-    if (st.has(p + "lq_proj_in.conv1.weight") && st.has(p + "positive_conditioning") &&
-        st.has(p + "patch_embedding.weight") && st.has(p + "blocks.0.self_attn.q.weight")) {
-      return p;
-    }
-  }
-  return "\x01";
-}
-
 [[noreturn]] void bad_ckpt(const Safetensors& st, const std::string& msg) {
   throw parse::ValidationError(st.path().string() + ": " + msg, "upscaler");
 }
@@ -44,8 +34,11 @@ int isqrt_exact(std::int64_t v) noexcept {
 std::span<const engine::OptionDef> option_defs() noexcept { return {}; }
 
 std::optional<ArchConfig> probe_arch(const Safetensors& st) {
-  const std::string pfx = detect_prefix(st);
-  if (pfx == "\x01") return std::nullopt;
+  static constexpr std::string_view k_req[] = {
+      "lq_proj_in.conv1.weight", "positive_conditioning", "patch_embedding.weight", "blocks.0.self_attn.q.weight"};
+  const std::optional<std::string> pfx_opt = quant::detect_safetensors_prefix(st, k_req);
+  if (!pfx_opt) return std::nullopt;
+  const std::string& pfx = *pfx_opt;
 
   ArchConfig cfg;
   cfg.prefix = pfx;
@@ -218,14 +211,12 @@ FlashConfig probe_flash_config(const Safetensors& st, int expected_upscale_facto
   return cfg;
 }
 
-std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
-  const auto arch = probe_arch(st);
-  if (!arch) return std::nullopt;
+engine::ModelSpec probe_model_spec(const ArchConfig& arch) noexcept {
   engine::ModelSpec ms;
   ms.family = "relayvsr";
-  ms.total_blocks = arch->depth;
+  ms.total_blocks = arch.depth;
   ms.spatial_multiple = 16;
-  ms.latent_channels = arch->in_channels;
+  ms.latent_channels = arch.in_channels;
   ms.default_fps = 0.f;
   ms.supports_video = true;
   ms.supports_audio = false;
@@ -237,21 +228,20 @@ std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
   return ms;
 }
 
+std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
+  const auto arch = probe_arch(st);
+  if (!arch) return std::nullopt;
+  return probe_model_spec(*arch);
+}
+
 Options parse(const engine::Options& base) {
   Options opts;
-  if (base.overrides.weights) {
-    const linear::Format wf = *base.overrides.weights;
-    if (wf == linear::Format::int8 || wf == linear::Format::bf16) opts.quant = wf;
-  }
+  const engine::upscaler::CommonOptions common = engine::upscaler::parse_common_options(base);
+  opts.quant = common.quant;
   if (!base.upscaler) return opts;
-
+  opts.vae = common.vae;
+  opts.scale = common.scale;
   const engine::UpscalerSpec& us = *base.upscaler;
-  opts.vae = us.vae;
-  if (us.scale) {
-    if (!std::isfinite(*us.scale) || *us.scale <= 0.f || *us.scale > 8.f)
-      fail("upscaler", std::to_string(*us.scale), "scale must be in (0, 8]");
-    opts.scale = *us.scale;
-  }
 
   for (const auto& [k, v] : us.params) {
     if (k == "detail") {
@@ -329,13 +319,7 @@ fs::path resolve_vae_path(const engine::Options& base, const Options& opts, int 
 }
 
 void validate(const engine::Options& base) {
-  if (!base.loras.empty()) throw parse::ValidationError("relayvsr: --lora is not supported", "lora");
-  if (!base.extra.empty())
-    throw parse::ValidationError("relayvsr: unsupported extra option '" + base.extra.front() + "'");
-  if (base.overrides.weights && *base.overrides.weights != linear::Format::int8 &&
-      *base.overrides.weights != linear::Format::bf16) {
-    throw parse::ValidationError("relayvsr: --quant dit only supports int8 or bf16", "quant");
-  }
+  engine::upscaler::validate_common_options(base, "relayvsr");
 
   const Options opts = parse(base);
   if (!base.checkpoint.empty()) {

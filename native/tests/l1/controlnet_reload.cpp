@@ -1,5 +1,5 @@
-#include "test_gpu_utils.h"
-#include "controlnet_synth.h"
+#include "common/gpu_support.h"
+#include "common/controlnet_synth.h"
 #include "core/check.h"
 #include "tela/engine.h"
 

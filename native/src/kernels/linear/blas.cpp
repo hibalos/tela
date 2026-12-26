@@ -241,6 +241,8 @@ int device_sm(int dev) { return kernels::device_cc(dev); }
 
 int device_smem_optin_bytes(int dev) { return kernels::device_smem_per_block_optin(dev); }
 
+bool device_has_fp4(int dev) { return kernels::device_has_fp4(dev); }
+
 std::size_t device_l2_bytes(int dev) { return kernels::device_l2_bytes(dev); }
 
 bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {

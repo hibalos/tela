@@ -50,6 +50,7 @@ ANON_NS_DEMANGLED_RE = re.compile(r"(?:\(anonymous namespace\)|_GLOBAL__N_[A-Za-
 NM_LINE_RE = re.compile(r"^[0-9a-fA-F]+\s+([A-Za-z?])\s+(.+)$")
 INTERNAL_SYM_TOKENS = ("(anonymous namespace)", "{lambda", ".cold", ".constprop", ".isra", ".part", ".lto_priv", "[clone ")
 CONSERVED_MARKERS = ("perf_note", "nvtx", "register_model")
+CONSERVED_CTEST_LABELS = frozenset({"cpu", "mt", "l0", "l1", "sanitizer_fast", "bench"})
 
 
 def norm_posix_path(raw: str) -> str:
@@ -257,6 +258,61 @@ def collect_ctest_tests(build_dir: Path | None, ctest_bin: str = "ctest") -> lis
     return sorted({m.group(1) for line in proc.stdout.splitlines() if (m := CTEST_LINE_RE.match(line))})
 
 
+def collect_ctest_metadata(build_dir: Path | None, ctest_bin: str = "ctest") -> dict[str, dict[str, object]] | None:
+    if build_dir is None or not (build_dir / "CTestTestfile.cmake").is_file():
+        return None
+    cmd = [
+        ctest_bin,
+        "--test-dir",
+        str(build_dir),
+        *premerge_gate._ctest_cfg_flags(build_dir),
+        "--show-only=json-v1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        return None
+    try:
+        doc = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    tests = doc.get("tests")
+    if not isinstance(tests, list):
+        return None
+    out: dict[str, dict[str, object]] = {}
+    for item in tests:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        props = {
+            p.get("name"): p.get("value")
+            for p in (item.get("properties") or [])
+            if isinstance(p, dict) and p.get("name")
+        }
+        raw_labels = props.get("LABELS") or []
+        labels = sorted(
+            {
+                str(lbl)
+                for lbl in (raw_labels if isinstance(raw_labels, list) else [raw_labels])
+                if str(lbl) in CONSERVED_CTEST_LABELS
+            }
+        )
+        raw_locks = props.get("RESOURCE_LOCK") or []
+        locks = sorted(
+            {
+                str(lk)
+                for lk in (raw_locks if isinstance(raw_locks, list) else [raw_locks])
+                if str(lk)
+            }
+        )
+        timeout = props.get("TIMEOUT")
+        timeout_val = float(timeout) if isinstance(timeout, (int, float)) else None
+        out[str(item["name"])] = {
+            "labels": labels,
+            "timeout": timeout_val,
+            "resource_lock": locks,
+        }
+    return dict(sorted(out.items()))
+
+
 def collect_cuda_kernels(build_dir: Path | None, skip: bool, cuobjdump_arg: str | None, jobs: int) -> dict[str, dict[str, int]] | None:
     if build_dir is None or skip or not build_dir.exists():
         return None
@@ -398,6 +454,61 @@ def compare_snapshots(
     else:
         lines.append("[SKIP] ctest_tests: not present in before snapshot")
 
+    b_lbls, a_lbls = before.get("ctest_labels"), after.get("ctest_labels")
+    if b_lbls is not None:
+        checked += 1
+        if a_lbls is None:
+            ok = False
+            lines.append(f"[FAIL] ctest_labels: present in before ({len(b_lbls)}) but missing in after")
+        else:
+            errs = []
+            for tname, old_labs in sorted(b_lbls.items()):
+                old_set = {l for l in old_labs if l in CONSERVED_CTEST_LABELS}
+                if not old_set:
+                    continue
+                new_set = set(a_lbls.get(tname, []))
+                dropped = sorted(old_set - new_set)
+                if dropped:
+                    errs.append(f"  {tname}: dropped conserved label(s) {dropped}")
+            ok &= not errs
+            lines.extend(
+                [f"[FAIL] ctest_labels: {len(errs)} violation(s)", *errs[:30]]
+                if errs
+                else [f"[PASS] ctest_labels: {len(b_lbls)} test(s) conserved ({'/'.join(sorted(CONSERVED_CTEST_LABELS))})"]
+            )
+    else:
+        lines.append("[SKIP] ctest_labels: not present in before snapshot")
+
+    b_meta, a_meta = before.get("ctest_properties"), after.get("ctest_properties")
+    if b_meta is not None:
+        checked += 1
+        if a_meta is None:
+            ok = False
+            lines.append(f"[FAIL] ctest_properties: present in before ({len(b_meta)}) but missing in after")
+        else:
+            errs = []
+            for tname, old_info in sorted(b_meta.items()):
+                new_info = a_meta.get(tname) or {}
+                old_locks = set(old_info.get("resource_lock") or [])
+                new_locks = set(new_info.get("resource_lock") or [])
+                if missing_locks := sorted(old_locks - new_locks):
+                    errs.append(f"  {tname}: dropped RESOURCE_LOCK {missing_locks}")
+                old_to = old_info.get("timeout")
+                new_to = new_info.get("timeout")
+                if old_to is not None:
+                    if new_to is None:
+                        errs.append(f"  {tname}: dropped TIMEOUT ({old_to}s)")
+                    elif float(new_to) < float(old_to):
+                        errs.append(f"  {tname}: shrank TIMEOUT ({old_to}s -> {new_to}s)")
+            ok &= not errs
+            lines.extend(
+                [f"[FAIL] ctest_properties: {len(errs)} violation(s)", *errs[:30]]
+                if errs
+                else [f"[PASS] ctest_properties: {len(b_meta)} test(s) conserved TIMEOUT & RESOURCE_LOCK"]
+            )
+    else:
+        lines.append("[SKIP] ctest_properties: not present in before snapshot")
+
     b_m, a_m = before.get("source_markers"), after.get("source_markers")
     if b_m:
         checked += 1
@@ -476,12 +587,17 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "snapshot":
         repo_root, build_dir, scopes = Path(args.repo), Path(args.build) if args.build else None, args.scope or ["native/src/models"]
+        ctest_meta = collect_ctest_metadata(build_dir, args.ctest)
         payload = {
             "schema_version": 1,
             "scope": scopes,
             "compile_flags": collect_compile_flags(repo_root, build_dir),
             "source_markers": collect_source_markers(repo_root, scopes),
             "ctest_tests": collect_ctest_tests(build_dir, args.ctest),
+            "ctest_labels": (
+                {name: list(info["labels"]) for name, info in ctest_meta.items()} if ctest_meta is not None else None
+            ),
+            "ctest_properties": ctest_meta,
             "cuda_kernels": collect_cuda_kernels(build_dir, args.skip_kernels, args.cuobjdump, args.jobs),
             "exported_symbols": collect_exported_symbols(build_dir, args.binary, args.nm),
         }

@@ -110,12 +110,13 @@ std::vector<double> eval_time_embeddings(const Safetensors& file, std::string_vi
   const double log_max = std::log(10000.0);
   for (int j = 0; j < k_half; ++j) freqs[static_cast<std::size_t>(j)] = std::exp(-log_max * double(j) / double(k_half));
 
+  constexpr int k_tile = 16;
   std::vector<double> emb_out(std::size_t(curve_rows) * k_time_out_dim, 0.0);
-  run_parallel(curve_rows, 64, 4, [&](int k_begin, int k_end) {
+  run_parallel(curve_rows, 64, k_tile, [&](int k_begin, int k_end) {
     std::array<double, k_time_freq_dim> sin_emb{};
-    std::vector<double> h1(std::size_t(4) * k_time_hidden_dim);
-    for (int kb = k_begin; kb < k_end; kb += 4) {
-      const int kn = std::min(4, k_end - kb);
+    std::vector<double> h1(std::size_t(k_time_hidden_dim) * k_tile, 0.0);
+    for (int kb = k_begin; kb < k_end; kb += k_tile) {
+      const int kn = std::min(k_tile, k_end - kb);
       for (int r = 0; r < kn; ++r) {
         const double t = double(kb + r) / double(curve_rows - 1);
         for (int j = 0; j < k_half; ++j) {
@@ -123,24 +124,25 @@ std::vector<double> eval_time_embeddings(const Safetensors& file, std::string_vi
           sin_emb[static_cast<std::size_t>(j)] = std::cos(ang);
           sin_emb[static_cast<std::size_t>(k_half + j)] = std::sin(ang);
         }
-        double* h_row = h1.data() + std::size_t(r) * k_time_hidden_dim;
         for (int m = 0; m < k_time_hidden_dim; ++m) {
           const float* wm = w_in.data() + std::size_t(m) * k_time_freq_dim;
           double acc = double(b_in[static_cast<std::size_t>(m)]);
           for (int j = 0; j < k_time_freq_dim; ++j) acc += sin_emb[static_cast<std::size_t>(j)] * double(wm[j]);
-          h_row[m] = silu(acc);
+          h1[std::size_t(m) * k_tile + r] = silu(acc);
         }
       }
       for (int d = 0; d < k_time_out_dim; ++d) {
         const float* wd = w_out.data() + std::size_t(d) * k_time_hidden_dim;
         const double bd = double(b_out[static_cast<std::size_t>(d)]);
-        double acc[4] = {bd, bd, bd, bd};
+        double acc[k_tile];
+        for (int r = 0; r < k_tile; ++r) acc[r] = bd;
         for (int m = 0; m < k_time_hidden_dim; ++m) {
           const double wv = double(wd[m]);
-          for (int r = 0; r < kn; ++r) acc[r] += h1[std::size_t(r) * k_time_hidden_dim + m] * wv;
+          if (wv == 0.0) continue;
+          const double* hm = h1.data() + std::size_t(m) * k_tile;
+          for (int r = 0; r < k_tile; ++r) acc[r] += hm[r] * wv;
         }
-        for (int r = 0; r < kn; ++r)
-          emb_out[std::size_t(kb + r) * k_time_out_dim + d] = silu(acc[r]);
+        for (int r = 0; r < kn; ++r) emb_out[std::size_t(kb + r) * k_time_out_dim + d] = silu(acc[r]);
       }
     }
   });

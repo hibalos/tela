@@ -1,16 +1,23 @@
-#include "check.h"
+#include "common/test_kernels.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
-#include "test_gpu_utils.h"
+#include "lora/lora.h"
+#include "models/h3/qkv.h"
+#include "nn/ctx.h"
+#include "nn/linear.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -59,7 +66,7 @@ void check_w4a8_vs_w4a4_accuracy_gain(Rng& rng) {
   const DeviceBuf<float> d_wf(wf);
   DeviceBuf<std::uint8_t> d_qw(sz(n, k / 2)), w_mem(linear::int4::weight_bytes(n, k, 0, grp));
   DeviceBuf<__half> d_ws_nk(sz(n, k / grp));
-  linear::int4::quantize_residual_weight(d_wf.ptr, n, k, 0.95f, d_qw.ptr, d_ws_nk.ptr, 0, grp);
+  test_kernels::quantize_residual_weight(d_wf.ptr, n, k, 0.95f, d_qw.ptr, d_ws_nk.ptr, 0, grp);
 
   const linear::Weight w = linear::int4::place_weight(w_mem.ptr, n, k, 0, grp);
   CUDA_CHECK(cudaMemcpy(const_cast<void*>(w.codes), d_qw.ptr, d_qw.bytes(), cudaMemcpyDeviceToDevice));
@@ -194,6 +201,103 @@ void check_gelu_tanh(Rng& rng) {
   require(rel < 1.5e-2, "w4a8 quantize(Input::gelu_tanh) drifted from gelu_tanh + plain quantize: rel_l2=" + std::to_string(rel));
 }
 
+void check_hoisted_qkv_narrow_audio(Rng& rng, bool fast) {
+  constexpr int k_stride = 512;
+  constexpr int k_n = 3 * k_stride;
+  constexpr int k_k = 1024;
+  constexpr int k_grp = 256;
+  constexpr int k_rank = 32;
+  constexpr int k_groups = 4;
+  constexpr int k_width = k_stride / k_groups;
+  constexpr int k_lora_rank = 32;
+  constexpr float k_lora_scale = 0.25f;
+
+  const Int4HostWeight hw = test_gpu::make_int4_weight(rng, k_n, k_k, k_rank, k_grp, true);
+  const Int4DeviceWeight dw(hw);
+  const auto lora_a_h = test_gpu::rand_bf16_g4(rng, sz(k_lora_rank, k_k), 0.15);
+  const auto lora_b_h = test_gpu::rand_bf16_g4(rng, sz(k_n, k_lora_rank), 0.15);
+  const DeviceBuf<__nv_bfloat16> lora_a_d(lora_a_h), lora_b_d(lora_b_h);
+
+  const std::array<lora::Factors, 1> branch_factors{
+      lora::Factors::make_lora(lora_a_d.ptr, lora_b_d.ptr, k_lora_rank, k_n, k_lora_scale, k_lora_scale, 1.0f)};
+
+  nn::Linear qkv{};
+  qkv.format = linear::Format::int4;
+  qkv.path = linear::Path::w4a8;
+  qkv.w = dw.view;
+  qkv.branch = branch_factors;
+
+  const std::vector<int> audio_ms = fast ? std::vector<int>{25, 65} : std::vector<int>{25, 42, 65, 129};
+  for (int m : audio_ms) {
+    const auto x_h = test_gpu::rand_bf16_g4(rng, sz(m, k_k), 0.7);
+    const DeviceBuf<__nv_bfloat16> x_d(x_h);
+    const nn::Tensor<const __nv_bfloat16> x_ten{x_d.ptr, m, k_k};
+
+    auto run_ctx = [&](auto&& body) {
+      nn::Ctx meas = nn::Ctx::measure();
+      body(meas);
+      DeviceBuf<std::byte> scratch(std::max<std::size_t>(meas.total_bytes(), 256u));
+      nn::Ctx exec = nn::Ctx::over(scratch.ptr, scratch.bytes(), 0);
+      body(exec);
+      CUDA_CHECK(cudaDeviceSynchronize());
+    };
+
+    DeviceBuf<__nv_bfloat16> y_g1_d(sz(m, k_n)), y_g4_d(sz(m, k_n));
+    run_ctx([&](nn::Ctx& c) {
+      const nn::CodedTensor coded = qkv.quantize(c, x_ten, linear::Input::plain);
+      qkv.forward_coded(c, coded, nn::Tensor<__nv_bfloat16>{y_g1_d.ptr, m, k_n});
+
+      std::array<std::vector<lora::Factors>, 3> branches;
+      for (int g = 0; g < k_groups; ++g) {
+        auto scope = c.scope();
+        model::QkvGroup qg{};
+        qg.slice(qkv, g * k_width, k_width, branches);
+        const auto parts = qg.forward(c, coded);
+        if (!c.is_measuring()) {
+          for (int p = 0; p < 3; ++p) {
+            const int col0 = p * k_stride + g * k_width;
+            CUDA_CHECK(cudaMemcpy2DAsync(y_g4_d.ptr + col0, sz(k_n) * sizeof(__nv_bfloat16), parts[p].data,
+                                         sz(k_width) * sizeof(__nv_bfloat16), sz(k_width) * sizeof(__nv_bfloat16), m,
+                                         cudaMemcpyDeviceToDevice, c.stream));
+          }
+        }
+      }
+    });
+
+    const auto y_g1 = y_g1_d.download();
+    const auto y_g4 = y_g4_d.download();
+    const double g_rel = test_gpu::rel_l2(y_g4, y_g1);
+
+    std::vector<double> ref_rows;
+    std::vector<double> got_g1, got_g4;
+    const int sample_rows[3] = {0, m / 2, m - 1};
+    for (int r : sample_rows) {
+      std::vector<double> ref = test_gpu::oracle_row_int4(x_h.data() + sz(r, k_k), hw, linear::Path::w4a8);
+      std::vector<double> mid(sz(k_lora_rank), 0.0);
+      for (int j = 0; j < k_lora_rank; ++j) {
+        double acc = 0.0;
+        for (int c = 0; c < k_k; ++c)
+          acc += test_gpu::scalar_f64(x_h[sz(r, k_k) + sz(c)]) * test_gpu::scalar_f64(lora_a_h[sz(j, k_k) + sz(c)]);
+        mid[sz(j)] = acc;
+      }
+      for (int o = 0; o < k_n; ++o) {
+        double delta = 0.0;
+        for (int j = 0; j < k_lora_rank; ++j)
+          delta += mid[sz(j)] * test_gpu::scalar_f64(lora_b_h[sz(o, k_lora_rank) + sz(j)]);
+        ref[sz(o)] += double(k_lora_scale) * delta;
+        ref_rows.push_back(ref[sz(o)]);
+        got_g1.push_back(test_gpu::scalar_f64(y_g1[sz(r, k_n) + sz(o)]));
+        got_g4.push_back(test_gpu::scalar_f64(y_g4[sz(r, k_n) + sz(o)]));
+      }
+    }
+    const double rel_g1 = check::rel_l2(got_g1, ref_rows);
+    const double rel_g4 = check::rel_l2(got_g4, ref_rows);
+    std::printf("  [PASS] hoisted_qkv_audio M=%-3d G1_vs_G4=%.3e G1_ref=%.3e G4_ref=%.3e\n", m, g_rel, rel_g1, rel_g4);
+    require(g_rel < 2e-3 && rel_g1 < 6e-3 && rel_g4 < 6e-3,
+            "narrow audio hoisted-QKV w4a8+branch parity mismatch at M=" + std::to_string(m));
+  }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -212,6 +316,7 @@ int main(int argc, char** argv) {
         check_swiglu_quantize_branch(rng, 33, 256, 256, 256, 32, {32});
       }
       check_gelu_tanh(rng);
+      check_hoisted_qkv_narrow_audio(rng, true);
       return;
     }
     for (int m : {1, 17, 255, 513}) check_plain(rng, m, 256, 512, 32, 256, false, m == 17);
@@ -242,5 +347,6 @@ int main(int argc, char** argv) {
     }
     check_w4a8_vs_w4a4_accuracy_gain(rng);
     check_gelu_tanh(rng);
+    check_hoisted_qkv_narrow_audio(rng, false);
   });
 }

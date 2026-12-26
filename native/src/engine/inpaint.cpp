@@ -444,24 +444,60 @@ std::vector<float> crop_and_resize_mask(std::span<const float> mask, int frames,
   return out;
 }
 
+void composite_full_frame(const std::uint8_t* orig_frame, const std::uint8_t* gen_frame, const float* mask_frame,
+                          int h, int w, int feather_px, std::uint8_t* dst_frame) {
+  const std::size_t pixels = std::size_t(h) * w;
+  std::memcpy(dst_frame, orig_frame, pixels * 3);
+  const std::vector<float> alpha = composite_alpha_plane(mask_frame, h, w, feather_px);
+  for (std::size_t i = 0; i < pixels; ++i) {
+    const float a = alpha[i];
+    if (a <= 0.f) continue;
+    if (a >= 1.f) {
+      dst_frame[3 * i] = gen_frame[3 * i];
+      dst_frame[3 * i + 1] = gen_frame[3 * i + 1];
+      dst_frame[3 * i + 2] = gen_frame[3 * i + 2];
+      continue;
+    }
+    for (int c = 0; c < 3; ++c) dst_frame[3 * i + c] = blend_u8(orig_frame[3 * i + c], gen_frame[3 * i + c], a);
+  }
+}
+
+void paste_back_crop_frame(const std::uint8_t* orig_frame, const std::uint8_t* gen_crop_frame,
+                           const float* full_mask_frame, const CropPlan& plan, int feather_px, std::uint8_t* dst_frame) {
+  const std::size_t full_pixels = std::size_t(plan.full_h) * plan.full_w;
+  std::memcpy(dst_frame, orig_frame, full_pixels * 3);
+  const std::vector<float> alpha = composite_alpha_plane(full_mask_frame, plan.full_h, plan.full_w, feather_px);
+  const std::uint8_t* gen_src = gen_crop_frame;
+  std::vector<std::uint8_t> scaled;
+  if (plan.render_w != plan.w || plan.render_h != plan.h) {
+    scaled = vae::fit_sheet(gen_src, plan.render_w, plan.render_h, plan.w, plan.h);
+    gen_src = scaled.data();
+  }
+  for (int y = 0; y < plan.h; ++y) {
+    for (int x = 0; x < plan.w; ++x) {
+      const std::size_t gi = std::size_t(y) * plan.w + x;
+      const std::size_t fi = std::size_t(plan.y + y) * plan.full_w + (plan.x + x);
+      const float a = border_ramp(x, y, plan) * alpha[fi];
+      if (a <= 0.f) continue;
+      if (a >= 1.f) {
+        dst_frame[3 * fi] = gen_src[3 * gi];
+        dst_frame[3 * fi + 1] = gen_src[3 * gi + 1];
+        dst_frame[3 * fi + 2] = gen_src[3 * gi + 2];
+        continue;
+      }
+      for (int c = 0; c < 3; ++c) dst_frame[3 * fi + c] = blend_u8(orig_frame[3 * fi + c], gen_src[3 * gi + c], a);
+    }
+  }
+}
+
 std::vector<std::uint8_t> composite_full(const std::uint8_t* orig_rgb, const std::uint8_t* gen_rgb,
                                          std::span<const float> pixel_mask, int frames, int h, int w, int feather_px) {
   const std::size_t pixels = std::size_t(h) * w;
-  std::vector<std::uint8_t> out(orig_rgb, orig_rgb + std::size_t(frames) * pixels * 3);
+  std::vector<std::uint8_t> out(std::size_t(frames) * pixels * 3);
   for (int f = 0; f < frames; ++f) {
-    const std::vector<float> alpha = composite_alpha_plane(pixel_mask.data() + std::size_t(f) * pixels, h, w, feather_px);
-    const std::uint8_t* orig = orig_rgb + std::size_t(f) * pixels * 3;
-    const std::uint8_t* gen = gen_rgb + std::size_t(f) * pixels * 3;
-    std::uint8_t* dst = out.data() + std::size_t(f) * pixels * 3;
-    for (std::size_t i = 0; i < pixels; ++i) {
-      const float a = alpha[i];
-      if (a <= 0.f) continue;
-      if (a >= 1.f) {
-        dst[3 * i] = gen[3 * i], dst[3 * i + 1] = gen[3 * i + 1], dst[3 * i + 2] = gen[3 * i + 2];
-        continue;
-      }
-      for (int c = 0; c < 3; ++c) dst[3 * i + c] = blend_u8(orig[3 * i + c], gen[3 * i + c], a);
-    }
+    composite_full_frame(orig_rgb + std::size_t(f) * pixels * 3, gen_rgb + std::size_t(f) * pixels * 3,
+                         pixel_mask.data() + std::size_t(f) * pixels, h, w, feather_px,
+                         out.data() + std::size_t(f) * pixels * 3);
   }
   return out;
 }
@@ -471,31 +507,11 @@ std::vector<std::uint8_t> paste_back_crop(const std::uint8_t* orig_rgb, const st
                                           int feather_px) {
   const std::size_t full_pixels = std::size_t(plan.full_h) * plan.full_w;
   const std::size_t render_bytes = std::size_t(plan.render_h) * plan.render_w * 3;
-  std::vector<std::uint8_t> out(orig_rgb, orig_rgb + std::size_t(frames) * full_pixels * 3);
+  std::vector<std::uint8_t> out(std::size_t(frames) * full_pixels * 3);
   for (int f = 0; f < frames; ++f) {
-    const std::vector<float> alpha =
-        composite_alpha_plane(full_mask.data() + std::size_t(f) * full_pixels, plan.full_h, plan.full_w, feather_px);
-    const std::uint8_t* gen_src = gen_crop_rgb + std::size_t(f) * render_bytes;
-    std::vector<std::uint8_t> scaled;
-    if (plan.render_w != plan.w || plan.render_h != plan.h) {
-      scaled = vae::fit_sheet(gen_src, plan.render_w, plan.render_h, plan.w, plan.h);
-      gen_src = scaled.data();
-    }
-    const std::uint8_t* orig = orig_rgb + std::size_t(f) * full_pixels * 3;
-    std::uint8_t* dst = out.data() + std::size_t(f) * full_pixels * 3;
-    for (int y = 0; y < plan.h; ++y) {
-      for (int x = 0; x < plan.w; ++x) {
-        const std::size_t gi = std::size_t(y) * plan.w + x;
-        const std::size_t fi = std::size_t(plan.y + y) * plan.full_w + (plan.x + x);
-        const float a = border_ramp(x, y, plan) * alpha[fi];
-        if (a <= 0.f) continue;
-        if (a >= 1.f) {
-          dst[3 * fi] = gen_src[3 * gi], dst[3 * fi + 1] = gen_src[3 * gi + 1], dst[3 * fi + 2] = gen_src[3 * gi + 2];
-          continue;
-        }
-        for (int c = 0; c < 3; ++c) dst[3 * fi + c] = blend_u8(orig[3 * fi + c], gen_src[3 * gi + c], a);
-      }
-    }
+    paste_back_crop_frame(orig_rgb + std::size_t(f) * full_pixels * 3, gen_crop_rgb + std::size_t(f) * render_bytes,
+                          full_mask.data() + std::size_t(f) * full_pixels, plan, feather_px,
+                          out.data() + std::size_t(f) * full_pixels * 3);
   }
   return out;
 }

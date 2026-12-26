@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/capacity_host.h"
+
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -54,6 +56,31 @@ std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail = {}
 std::string oom_message(int device, std::string_view detail = {});
 bool is_preflight_oom(const GpuVramSnapshot& snap, std::uint64_t min_free_mib, std::uint64_t self_pid = 0) noexcept;
 void require_free_vram(int device, std::uint64_t min_free_mib = 4096);
+static_assert(static_cast<int>(cudaSuccess) == 0);
+static_assert(static_cast<int>(cudaErrorMemoryAllocation) == 2);
+static_assert(static_cast<int>(cudaErrorDevicesUnavailable) == 46);
+static_assert(static_cast<int>(cudaErrorNoDevice) == 100);
+static_assert(static_cast<int>(cudaErrorDeviceUninitialized) == 201);
+static_assert(static_cast<int>(cudaErrorECCUncorrectable) == 214);
+static_assert(static_cast<int>(cudaErrorOperatingSystem) == 304);
+static_assert(static_cast<int>(cudaErrorIllegalAddress) == 700);
+static_assert(static_cast<int>(cudaErrorLaunchTimeout) == 702);
+static_assert(static_cast<int>(cudaErrorContextIsDestroyed) == 709);
+static_assert(static_cast<int>(cudaErrorAssert) == 710);
+static_assert(static_cast<int>(cudaErrorHardwareStackError) == 714);
+static_assert(static_cast<int>(cudaErrorIllegalInstruction) == 715);
+static_assert(static_cast<int>(cudaErrorMisalignedAddress) == 716);
+static_assert(static_cast<int>(cudaErrorInvalidAddressSpace) == 717);
+static_assert(static_cast<int>(cudaErrorInvalidPc) == 718);
+static_assert(static_cast<int>(cudaErrorLaunchFailure) == 719);
+static_assert(static_cast<int>(cudaErrorNotSupported) == 801);
+static_assert(static_cast<int>(cudaErrorSystemNotReady) == 802);
+static_assert(static_cast<int>(cudaErrorUnknown) == 999);
+
+constexpr bool is_fatal_error(cudaError_t error) noexcept {
+  return cuda::is_fatal_cuda_error_code(static_cast<int>(error));
+}
+
 void check(cudaError_t error, const char* expr, const char* file, int line);
 void verify_device_select(cudaError_t error, int device, const char* expr, const char* file, int line);
 

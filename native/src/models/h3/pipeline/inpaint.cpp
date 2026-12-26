@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <span>
 #include <stdexcept>
@@ -235,29 +236,95 @@ void encode_canvas(const model::Options& opts, model::Model& model, engine::Code
   out.encode_ms += since_ms(c0);
 }
 
+void CanvasCompositeSink::open(int width, int height, int expected_frames, double fps,
+                               const engine::VideoAudioSource& audio, int fps_num, int fps_den) {
+  dec_w_ = width, dec_h_ = height, out_w_ = width, out_h_ = height, out_f_ = expected_frames, frame_idx_ = 0;
+  adjusted_audio_.clear(), adjusted_audio_rate_ = 0;
+  engine::VideoAudioSource eff_audio = audio;
+  if (canvas_.active) {
+    if (canvas_.refvsr_framing.active) {
+      const RefvsrFraming& f = canvas_.refvsr_framing;
+      if (width != f.stage2_width || height != f.stage2_height || expected_frames != f.native_frames)
+        throw std::runtime_error("refvsr: decoded output geometry does not match framing plan");
+      out_w_ = f.out_width, out_h_ = f.out_height, out_f_ = f.src_frames;
+      if (audio.kind == engine::AudioSourceKind::pcm_f32 && audio.pcm.pcm && audio.pcm.samples > 0 && audio.pcm.rate > 0) {
+        const bool use_orig =
+            canvas_.encode_audio_locked && !canvas_.audio.empty() && canvas_.audio_samples > 0 && canvas_.audio_rate > 0;
+        const float* src_pcm = use_orig ? canvas_.audio.data() : audio.pcm.pcm;
+        const int src_rate = use_orig ? canvas_.audio_rate : audio.pcm.rate;
+        const std::size_t src_n = use_orig ? std::min(std::size_t(canvas_.audio_samples), canvas_.audio.size() / 2)
+                                           : std::size_t(audio.pcm.samples);
+        const std::size_t keep = std::min(src_n, std::size_t(std::max<long long>(0, std::llround(double(f.src_frames) / 24.0 * double(src_rate)))));
+        adjusted_audio_.assign(src_pcm, src_pcm + keep * 2u);
+        adjusted_audio_rate_ = src_rate;
+        eff_audio.pcm = {adjusted_audio_.data(), int(adjusted_audio_.size() / 2), adjusted_audio_rate_};
+      }
+    } else if (!canvas_.orig_mask.empty()) {
+      const int exp_w = canvas_.crop_plan.active ? canvas_.crop_plan.render_w : canvas_.width;
+      const int exp_h = canvas_.crop_plan.active ? canvas_.crop_plan.render_h : canvas_.height;
+      if (width != exp_w || height != exp_h || expected_frames != canvas_.frames)
+        throw std::runtime_error(canvas_.crop_plan.active ? "inpaint: decoded facefix crop size does not match canvas plan"
+                                                          : "inpaint: decoded size does not match canvas size");
+      out_w_ = canvas_.crop_plan.active ? canvas_.crop_plan.full_w : canvas_.width;
+      out_h_ = canvas_.crop_plan.active ? canvas_.crop_plan.full_h : canvas_.height;
+      out_f_ = canvas_.frames;
+    }
+  }
+  mid_idx_ = (mid_frame_rgb_ && out_f_ > 0) ? (out_f_ / 2) : -1;
+  inner_.open(out_w_, out_h_, out_f_, fps, eff_audio, fps_num, fps_den);
+}
+
+void CanvasCompositeSink::write_frame(const std::uint8_t* rgb) {
+  const int fi = frame_idx_++;
+  const std::uint8_t* emit = rgb;
+  if (canvas_.active) {
+    if (canvas_.refvsr_framing.active) {
+      const RefvsrFraming& f = canvas_.refvsr_framing;
+      if (fi >= f.src_frames) return;
+      if (f.crop_x != 0 || f.crop_y != 0 || f.out_width != dec_w_ || f.out_height != dec_h_) {
+        const std::size_t src_s = std::size_t(dec_w_) * 3, dst_s = std::size_t(f.out_width) * 3;
+        scratch_.resize(std::size_t(f.out_height) * dst_s);
+        for (int y = 0; y < f.out_height; ++y)
+          std::memcpy(scratch_.data() + std::size_t(y) * dst_s, rgb + std::size_t(f.crop_y + y) * src_s + std::size_t(f.crop_x) * 3, dst_s);
+        emit = scratch_.data();
+      }
+    } else if (!canvas_.orig_mask.empty()) {
+      const std::size_t px = std::size_t(out_h_) * out_w_;
+      scratch_.resize(px * 3);
+      if (canvas_.crop_plan.active)
+        engine::inpaint::paste_back_crop_frame(canvas_.orig_rgb.data() + std::size_t(fi) * px * 3, rgb,
+                                               canvas_.orig_mask.data() + std::size_t(fi) * px, canvas_.crop_plan,
+                                               mask_.feather_px, scratch_.data());
+      else
+        engine::inpaint::composite_full_frame(canvas_.orig_rgb.data() + std::size_t(fi) * px * 3, rgb,
+                                              canvas_.orig_mask.data() + std::size_t(fi) * px, canvas_.height,
+                                              canvas_.width, mask_.feather_px, scratch_.data());
+      emit = scratch_.data();
+    }
+  }
+  if (mid_frame_rgb_ && fi == mid_idx_) mid_frame_rgb_->assign(emit, emit + std::size_t(out_w_) * out_h_ * 3);
+  inner_.write_frame(emit);
+}
+
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded) {
   if (!canvas.active || decoded.frames.empty()) return;
-  if (canvas.refvsr_framing.active) {
-    const std::span<const float> orig_audio =
-        canvas.encode_audio_locked ? std::span<const float>(canvas.audio) : std::span<const float>{};
-    crop_refvsr_decoded(canvas.refvsr_framing, orig_audio, canvas.encode_audio_locked ? canvas.audio_samples : 0,
-                        canvas.encode_audio_locked ? canvas.audio_rate : 0, decoded);
-    return;
+  engine::MemoryFrameSink sink;
+  CanvasCompositeSink comp(sink, canvas, mask);
+  engine::VideoAudioSource audio{};
+  if (!decoded.audio.empty() && decoded.audio_rate > 0) {
+    audio.kind = engine::AudioSourceKind::pcm_f32;
+    audio.pcm = {decoded.audio.data(), int(decoded.audio.size() / 2), decoded.audio_rate};
   }
-  if (canvas.orig_mask.empty()) return;
-  if (canvas.crop_plan.active) {
-    if (decoded.width != canvas.crop_plan.render_w || decoded.height != canvas.crop_plan.render_h ||
-        decoded.frame_count != canvas.frames)
-      throw std::runtime_error("inpaint: decoded facefix crop size does not match canvas plan");
-    decoded.frames = engine::inpaint::paste_back_crop(canvas.orig_rgb.data(), decoded.frames.data(), canvas.orig_mask,
-                                                      canvas.frames, canvas.crop_plan, mask.feather_px);
-    decoded.width = canvas.crop_plan.full_w;
-    decoded.height = canvas.crop_plan.full_h;
-  } else {
-    if (decoded.width != canvas.width || decoded.height != canvas.height || decoded.frame_count != canvas.frames)
-      throw std::runtime_error("inpaint: decoded size does not match canvas size");
-    decoded.frames = engine::inpaint::composite_full(canvas.orig_rgb.data(), decoded.frames.data(), canvas.orig_mask,
-                                                     canvas.frames, canvas.height, canvas.width, mask.feather_px);
+  comp.open(decoded.width, decoded.height, decoded.frame_count, 24.0, audio);
+  const std::size_t fbytes = os::checked_rgb_bytes(1, decoded.height, decoded.width);
+  for (int fi = 0; fi < decoded.frame_count; ++fi)
+    comp.write_frame(decoded.frames.data() + std::size_t(fi) * fbytes);
+  comp.finish();
+  decoded.frames = std::move(sink.frames());
+  decoded.width = comp.out_width(), decoded.height = comp.out_height(), decoded.frame_count = comp.out_frames();
+  if (!comp.adjusted_audio().empty()) {
+    decoded.audio = comp.adjusted_audio();
+    decoded.audio_rate = comp.adjusted_audio_rate();
   }
 }
 

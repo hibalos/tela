@@ -271,11 +271,12 @@ inline std::size_t budget_bytes(std::string_view key, std::string_view value) {
   }
   if (num.empty()) fail(key, value, "missing numeric amount before unit");
   const double amount = number<double>(key, value, num);
-  if (amount <= 0.0) fail(key, value, "must be positive");
-  const double bytes = amount * double(unit);
-  if (!(bytes > 0.0 && bytes <= double(std::size_t(1024) << 30)))
-    fail(key, value, "budget out of range (must be <= 1024 GiB)");
-  return static_cast<std::size_t>(std::llround(bytes));
+  if (!std::isfinite(amount) || amount <= 0.0) fail(key, value, "must be positive");
+  constexpr double k_size_limit = static_cast<double>(std::numeric_limits<std::size_t>::max() / 2 + 1) * 2.0;
+  const double bytes = std::round(amount * double(unit));
+  if (!std::isfinite(bytes) || bytes < 1.0 || bytes >= k_size_limit)
+    fail(key, value, "budget out of range (overflows size_t)");
+  return static_cast<std::size_t>(bytes);
 }
 
 inline std::size_t byte_env(const char* name) {

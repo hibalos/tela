@@ -45,7 +45,7 @@ struct RenderCli {
 };
 
 bool is_latent_output_ext(const fs::path& path) {
-  return !path.empty() && ascii_lower(path.extension().string()) == ".safetensors";
+  return !path.empty() && ascii_lower(parse::utf8_from_path(path.extension())) == ".safetensors";
 }
 
 void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
@@ -233,7 +233,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
 
   for (const fs::path& list : guide_lists) {
     std::ifstream in(list);
-    if (!in) throw std::runtime_error("cannot read " + list.string());
+    if (!in) throw std::runtime_error("cannot read " + parse::utf8_from_path(list));
     bool first_line = true;
     for (std::string line; std::getline(in, line); first_line = false) {
       if (first_line && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
@@ -370,9 +370,9 @@ void run_dry_run(const RenderCli& cli) {
       {"version", TELA_VERSION},
       {"preset", parse::utf8_from_path(parsed.preset)},
       {"preset_auto", parsed.is_auto_preset},
-      {"checkpoint", resolved_ckpt.string()},
+      {"checkpoint", parse::utf8_from_path(resolved_ckpt)},
       {"family", probed && probed->family ? std::string(probed->family->name) : std::string{}},
-      {"format", checkpoint_format_label(resolved_ckpt.filename().string())},
+      {"format", checkpoint_format_label(parse::utf8_from_path(resolved_ckpt.filename()))},
       {"device", parsed.device},
       {"vram_budget_bytes", parsed.vram_budget_bytes},
       {"ram_budget_bytes", parsed.ram_budget_bytes},
@@ -385,7 +385,7 @@ void run_dry_run(const RenderCli& cli) {
       {"cfg", cli.spec.cfg},
       {"refs", cli.spec.refs},
       {"options", cli.spec.options},
-      {"output", cli.output.string()},
+      {"output", parse::utf8_from_path(cli.output)},
       {"metadata", metadata_mode_name(cli.metadata)},
       {"shots_count", shots.size()},
   };
@@ -469,7 +469,7 @@ struct HudRelay {
         r->fields.width = ev->width;
         r->fields.height = ev->height;
         r->fields.frames = ev->frames;
-        r->hud->set_output_name(output_name::preview(*r->spec, r->fields).filename().string());
+        r->hud->set_output_name(parse::utf8_from_path(output_name::preview(*r->spec, r->fields).filename()));
       } catch (...) {}
     }
     PreviewHud::callback(r->hud, ev);
@@ -523,13 +523,14 @@ void run_request(const RenderCli& cli) {
   const auto scalar = [&](const char* name) { return *reinterpret_cast<const std::int32_t*>(request.at(name).data); };
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
-    open_hud = std::make_unique<PreviewHud>(cli.output.filename().string(), cli.preview_scale);
+    open_hud = std::make_unique<PreviewHud>(parse::utf8_from_path(cli.output.filename()), cli.preview_scale);
   const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   tela_inputs inputs{};
   inputs.request = cli.request.c_str();
   bool had_preview = false;
-  const tela_outputs out = render_with_hud(engine, inputs, cli.output.filename().string(), cli.preview_scale, detach, had_preview);
+  const tela_outputs out =
+      render_with_hud(engine, inputs, parse::utf8_from_path(cli.output.filename()), cli.preview_scale, detach, had_preview);
   tela_output_spec spec{};
   tela_get_output_spec(engine.handle, &spec);
   const std::vector<std::int64_t> shape = {
@@ -589,14 +590,14 @@ void run_clips(const RenderCli& cli) {
   if (is_image_out && !dub_source_video(cli.spec.options).empty())
     throw std::runtime_error("dub: --dub cannot write to image output " + parse::utf8_from_path(cli.output));
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
-    throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " + cli.output.string() +
-                             " is not allowed; use an .mp4 output)");
+    throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " +
+                             parse::utf8_from_path(cli.output) + " is not allowed; use an .mp4 output)");
   const int est_frames = (cli.spec.frames == 0 && !cli.spec.seconds &&
                           (is_image_out || image_only_model || upscaler_image_in))
                              ? 1
                              : resolve_frames_for_fps(cli.spec, 24.0);
   if (is_image_out && est_frames > 1)
-    throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
+    throw std::runtime_error("image output " + parse::utf8_from_path(cli.output) + " requires --frames 1");
   const int max_clip_frames = cli.spec.frames > 0 ? cli.spec.frames + 32 : 0;
   const double clip_target_fps = is_upscaler ? 0.0 : 24.0;
 
@@ -621,9 +622,9 @@ void run_clips(const RenderCli& cli) {
     f.height = h;
     f.frames = frames;
     if (!refmods.empty()) f.ref = asset_stem(refmods[0]);
-    else if (!cli.refs.sheets.empty()) f.ref = cli.refs.sheets[0].path.stem().string();
-    if (is_batch) f.guide = cli.batch_guides[idx].stem().string();
-    else if (!cli.refs.guides.empty()) f.guide = cli.refs.guides[0].path.stem().string();
+    else if (!cli.refs.sheets.empty()) f.ref = parse::utf8_from_path(cli.refs.sheets[0].path.stem());
+    if (is_batch) f.guide = parse::utf8_from_path(cli.batch_guides[idx].stem());
+    else if (!cli.refs.guides.empty()) f.guide = parse::utf8_from_path(cli.refs.guides[0].path.stem());
     return f;
   };
 
@@ -666,20 +667,14 @@ void run_clips(const RenderCli& cli) {
 
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(engine_options), 2))
-    open_hud = std::make_unique<PreviewHud>(cli.output.empty() ? std::string("render") : cli.output.filename().string(),
-                                            cli.preview_scale);
+    open_hud = std::make_unique<PreviewHud>(
+        cli.output.empty() ? std::string("render") : parse::utf8_from_path(cli.output.filename()), cli.preview_scale);
   const Engine engine(engine_options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
   const engine::ModelSpec live_spec = engine::active_model_spec(engine.handle);
   const std::optional<engine::ModelSpec> live_up_spec = engine::active_upscaler_spec(engine.handle);
   const fs::path remux_src = dub_source_video(cli.spec.options);
-  const bool can_stream_source =
-      live_spec.supports_streaming_source && !is_image_out && !is_latent_out && has_single_video_guide;
-  const bool can_stream_sink =
-      (live_up_spec ? live_up_spec->supports_streaming_sink : live_spec.supports_streaming_sink) &&
-      !is_image_out && !is_latent_out && remux_src.empty();
-
   tela_output_spec init_spec{};
   tela_get_output_spec(engine.handle, &init_spec);
   const double model_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
@@ -688,7 +683,13 @@ void run_clips(const RenderCli& cli) {
                              ? 1
                              : resolve_frames_for_fps(cli.spec, model_fps);
   if (is_image_out && eff_frames > 1)
-    throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
+    throw std::runtime_error("image output " + parse::utf8_from_path(cli.output) + " requires --frames 1");
+  const bool can_stream_source =
+      live_spec.supports_streaming_source && !is_image_out && !is_latent_out && has_single_video_guide;
+  const bool can_stream_sink =
+      (live_up_spec ? live_up_spec->supports_streaming_sink : live_spec.supports_streaming_sink) &&
+      !is_image_out && !is_latent_out && remux_src.empty() && eff_frames != 1 && !image_only_model &&
+      live_spec.supports_video;
 
   LoadedRefs init = init_fut.get();
   std::future<void> pending_write;
@@ -727,7 +728,7 @@ void run_clips(const RenderCli& cli) {
           i, meta, cli.spec.width > 0 ? cli.spec.width : (stream_reader ? stream_reader->width() : 0),
           cli.spec.height > 0 ? cli.spec.height : (stream_reader ? stream_reader->height() : 0),
           eff_frames > 0 ? eff_frames : (stream_reader ? stream_reader->frame_count() : 0));
-      const std::string hud_name = output_name::preview(out_spec, pre_fields).filename().string();
+      const std::string hud_name = parse::utf8_from_path(output_name::preview(out_spec, pre_fields).filename());
       const tela_inputs inputs = build_inputs(guide_views, init.sheet_views, init.audio_views, cli.spec.prompt,
                                             cli.spec.width, cli.spec.height, eff_frames, cli.spec.seed,
                                             cli.spec.prompt_neg, cli.spec.cfg);
@@ -738,16 +739,38 @@ void run_clips(const RenderCli& cli) {
         engine::VideoWriterOptions base_opts;
         std::shared_ptr<output_name::ReservedPath> reserved;
         std::optional<engine::VideoWriter> writer;
+        bool image_mode = false;
+        int img_w = 0, img_h = 0, img_frames = 0;
+        std::string img_meta;
         void open(int w, int h, int expected_frames, double fps, const engine::VideoAudioSource& audio,
                   int fps_num, int fps_den) override {
           reserved = std::make_shared<output_name::ReservedPath>(reserve_fn(w, h, expected_frames));
+          const std::string meta_json = metadata_fn ? metadata_fn(w, h, expected_frames) : std::string{};
+          if (expected_frames == 1 && is_image_output_ext(reserved->path())) {
+            image_mode = true, img_w = w, img_h = h, img_frames = 0, img_meta = meta_json;
+            return;
+          }
           engine::VideoWriterOptions wopts = base_opts;
-          if (metadata_fn) wopts.metadata_comment = metadata_fn(w, h, expected_frames);
+          wopts.metadata_comment = meta_json;
           writer.emplace(reserved->path(), std::move(wopts));
           writer->open(w, h, expected_frames, fps, audio, fps_num, fps_den);
         }
-        void write_frame(const std::uint8_t* rgb) override { writer->write_frame(rgb); }
+        void write_frame(const std::uint8_t* rgb) override {
+          if (image_mode) {
+            if (!rgb) throw std::runtime_error("DeferredCliVideoSink: null image frame");
+            if (++img_frames > 1) throw std::runtime_error("DeferredCliVideoSink: image output received >1 frame");
+            tela_outputs view{};
+            view.frames = rgb, view.frame_count = 1, view.width = img_w, view.height = img_h;
+            engine::write_image(view, reserved->path(), img_meta);
+            return;
+          }
+          writer->write_frame(rgb);
+        }
         void finish() override {
+          if (image_mode) {
+            if (img_frames != 1) throw std::runtime_error("DeferredCliVideoSink: image output wrote 0 frames");
+            return;
+          }
           if (writer) writer->finish();
         }
       };
@@ -839,14 +862,15 @@ void run_clips(const RenderCli& cli) {
       }
       if (!had_preview) {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        const std::string guide_str = is_batch ? cli.batch_guides[i].string()
-                                               : (!cli.refs.guides.empty() ? cli.refs.guides[0].path.string() : "none");
+        const std::string guide_str =
+            is_batch ? parse::utf8_from_path(cli.batch_guides[i])
+                     : (!cli.refs.guides.empty() ? parse::utf8_from_path(cli.refs.guides[0].path) : "none");
         log("clip", "i=" + std::to_string(i + 1) + "/" + std::to_string(run_count) + " guide=" + guide_str +
-                        " out=" + dst.string() + " hit=" + std::to_string(out.is_cache_hit) +
+                        " out=" + parse::utf8_from_path(dst) + " hit=" + std::to_string(out.is_cache_hit) +
                         " encode_ms=" + std::to_string(out.encode_ms) + " sample_ms=" + std::to_string(out.sample_ms) +
                         " decode_ms=" + std::to_string(out.decode_ms) + " s=" + std::to_string(seconds));
       } else {
-        log("saved", dst.string());
+        log("saved", parse::utf8_from_path(dst));
       }
     }
     flush_write();
@@ -896,7 +920,7 @@ void run_shots(const RenderCli& cli) {
   fs::path saved_path;
 
   (void)execute_shots(
-      cli.spec, cli.refs, shots, shot_fps, {}, cli.spec.video_encode, {}, nullptr, {},
+      cli.spec, cli.refs, shots, shot_fps, {}, {}, nullptr, {},
       [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
         engine.set(ctx.spec.options);
         const LoadedRefs media = load_refs(ctx.eff_refs, ctx.spec.frames <= 0 ? 0 : ctx.spec.frames + 32);
@@ -955,12 +979,12 @@ void run_shots(const RenderCli& cli) {
         RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, stats.width, stats.height, stats.frames);
         if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
         const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
-        engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
+        engine::concat_clips(shot_mp4s, reserved.path(), embed_json);
         reserved.commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
         saved_path = reserved.path();
       });
-  log("saved", saved_path.string());
+  log("saved", parse::utf8_from_path(saved_path));
 }
 
 }

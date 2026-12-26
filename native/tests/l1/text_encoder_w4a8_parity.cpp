@@ -1,11 +1,11 @@
-#include "check.h"
+#include "common/test_kernels.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "models/common/hessian.h"
 #include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <algorithm>
 #include <chrono>
@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -148,20 +149,15 @@ std::vector<te::Clip> calib_clips() {
 }
 
 bool load_ppm_rgb(const fs::path& path, int& w, int& h, std::vector<std::uint8_t>& rgb) {
-  std::FILE* fp = std::fopen(path.string().c_str(), "rb");
-  if (!fp) return false;
-  char magic[3] = {};
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::string magic;
   int maxv = 0;
-  if (std::fscanf(fp, "%2s %d %d %d", magic, &w, &h, &maxv) != 4 || std::string(magic) != "P6" || maxv != 255 ||
-      w <= 0 || h <= 0) {
-    std::fclose(fp);
-    return false;
-  }
-  (void)std::fgetc(fp);
+  if (!(in >> magic >> w >> h >> maxv) || magic != "P6" || maxv != 255 || w <= 0 || h <= 0) return false;
+  (void)in.get();
   rgb.resize(std::size_t(w) * h * 3);
-  const bool ok = std::fread(rgb.data(), 1, rgb.size(), fp) == rgb.size();
-  std::fclose(fp);
-  return ok;
+  in.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+  return static_cast<std::size_t>(in.gcount()) == rgb.size();
 }
 
 struct CalibCaptureCtx {
@@ -211,7 +207,7 @@ struct CalibCaptureCtx {
   static void on_observe(void* ctx_ptr, int layer, int proj_idx, const __nv_bfloat16* x, int rows, int cols,
                          cudaStream_t stream) {
     auto* self = static_cast<CalibCaptureCtx*>(ctx_ptr);
-    te::detail::accumulate_col_sq_bf16(x, rows, cols, self->d_sum_sq[layer][proj_idx], stream);
+    test_kernels::accumulate_col_sq_bf16(x, rows, cols, self->d_sum_sq[layer][proj_idx], stream);
     self->row_counts[layer][proj_idx] += static_cast<std::uint64_t>(rows);
     if (self->hess_cap && proj_idx < 3) {
       const model::hessian::GroupSpan span{0, rows, 0};

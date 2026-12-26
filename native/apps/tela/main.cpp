@@ -6,6 +6,7 @@
 #include "preview.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,6 +14,18 @@
 int main(int argc, char** argv) {
   tela::os::init_console_utf8();
   tela::cli::install_cli_signal_handlers();
+  if (tela::os::env_var("TELA_RAM_BUDGET").empty()) {
+    if (const std::string legacy = tela::os::env_var("H3_HOST_RAM_MB"); !legacy.empty()) {
+      char* end = nullptr;
+      const long long mb = std::strtoll(legacy.c_str(), &end, 10);
+      if (end != legacy.c_str() && *end == '\0' && mb > 0)
+        tela::os::set_env("TELA_RAM_BUDGET", (std::to_string(mb) + "mb").c_str());
+    }
+  }
+  if (tela::os::env_var("TELA_HOST_PIN_LIMIT_MB").empty()) {
+    if (const std::string legacy = tela::os::env_var("H3_HOST_PIN_LIMIT_MB"); !legacy.empty())
+      tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", legacy.c_str());
+  }
   try {
     const std::vector<std::string> args = tela::os::command_line_args(argc, argv);
     std::size_t cmd_i = 1;

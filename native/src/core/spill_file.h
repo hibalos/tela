@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/admission.h"
 #include "core/os.h"
 #include "core/ring.h"
 
@@ -63,6 +64,7 @@ class SpillSession {
     std::shared_ptr<const os::MappedFile> mapped;
     std::size_t capacity = 0;
     std::size_t cursor = 0;
+    admission::Ledger::Grant disk_grant;
   };
   struct Reservation {
     SpillSession* owner = nullptr;
@@ -130,7 +132,7 @@ class LayerTable {
   int count() const noexcept { return static_cast<int>(sizes_.size()); }
   std::size_t slot_bytes() const noexcept { return slot_bytes_; }
   std::size_t total_bytes() const noexcept { return total_bytes_; }
-  std::size_t stage_bytes() const noexcept { return stage_.capacity(); }
+  std::size_t stage_bytes() const noexcept { return stage_ ? stage_->size() : 0; }
   Pinned* ram() const noexcept { return ram_.get(); }
 
  private:
@@ -140,7 +142,7 @@ class LayerTable {
   std::shared_ptr<SpillSession> session_;
   std::vector<SpillRange> spilled_;
   std::unique_ptr<Pinned> ram_;
-  std::vector<std::byte> stage_;
+  std::unique_ptr<Pinned> stage_;
   std::vector<std::size_t> sizes_;
   std::vector<std::size_t> offsets_;
   std::vector<std::uint8_t> done_;

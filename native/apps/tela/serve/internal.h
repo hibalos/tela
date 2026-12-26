@@ -124,6 +124,7 @@ struct ServerCore {
   bool unload_in_progress = false;
   Clock::time_point last_idle_tp = Clock::now();
   std::uint64_t render_start_epoch = 0;
+  std::uint64_t clock_tick = 0;
   std::map<std::string, std::shared_ptr<VideoRecord>> jobs;
   std::deque<std::string> job_order, queue;
   std::thread worker;
@@ -148,6 +149,20 @@ struct ServerCore {
   void set_default_model(std::string model) {
     std::lock_guard<std::mutex> lk(model_mu);
     default_model = std::move(model);
+  }
+  Clock::time_point steady_now() const noexcept {
+    return backend.clock.steady_now ? backend.clock.steady_now() : Clock::now();
+  }
+  std::int64_t now_unix() const noexcept {
+    return backend.clock.unix_now ? backend.clock.unix_now() : unix_now();
+  }
+  void notify_clock_advanced() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(jobs_mu);
+      ++clock_tick;
+    }
+    jobs_cv.notify_all();
+    events_cv.notify_all();
   }
 
   std::pair<int, int> count_active_jobs();

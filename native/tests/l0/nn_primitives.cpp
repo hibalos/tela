@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -12,7 +12,7 @@
 #include "nn/mlp.h"
 #include "nn/norm.h"
 #include "nn/tensor.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

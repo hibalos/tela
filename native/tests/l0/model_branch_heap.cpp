@@ -1,11 +1,11 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/safetensors.h"
 #include "lora/lora.h"
 #include "models/h3/dit.h"
 #include "models/h3/lora_policy.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

@@ -1,16 +1,15 @@
 #include "models/h3/video_vae_fast.h"
 
 #include "models/common/quantize.h"
-#include "models/common/vram.h"
 #include "models/h3/kernels/video_vae_fast_kernels.h"
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/video_vae_config.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
-#include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -18,6 +17,7 @@
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "core/spill_file.h"
+#include "gpu/memory_plan.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
@@ -37,7 +37,6 @@
 #include <cstring>
 #include <format>
 #include <limits>
-#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -70,6 +69,7 @@ constexpr int k_max_f_depth = 16;
 constexpr int k_max_dilation = 32;
 constexpr std::size_t k_upload_slot_bytes = std::size_t(32) << 20;
 constexpr std::size_t k_pinned_io_bytes = std::size_t(64) << 20;
+constexpr std::size_t k_max_pinned_io_bytes = std::size_t(256) << 20;
 
 int checked_mul_i32(std::int64_t a, std::int64_t b, const char* what) {
   constexpr std::int64_t k_max = std::numeric_limits<int>::max();
@@ -139,27 +139,18 @@ std::vector<std::pair<int, int>> build_spans(int n, int shift, int size) {
 void gemm_bf16(nn::Ctx& c, const __nv_bfloat16* w, const __nv_bfloat16* x, __nv_bfloat16* y,
                const __nv_bfloat16* bias, int m, int n, int k, void* blas_ws) {
   if (c.is_measuring() || m <= 0) return;
-  linear::DenseGemm g{};
-  g.w = w;
-  g.x = x;
-  g.y = y;
-  g.bias = bias;
-  g.m = m;
-  g.n = n;
-  g.k = k;
-  g.ab_type = CUDA_R_16BF;
-  g.cd_type = CUDA_R_16BF;
-  g.compute = CUBLAS_COMPUTE_32F;
-  g.workspace = blas_ws;
-  g.workspace_bytes = k_blas_ws_bytes;
-  if (linear::try_dense_gemm(g, c.stream)) return;
-  static std::once_flag fallback_once;
-  std::call_once(fallback_once, [m, n, k] {
-    log("perf", std::format("[tela:perf] fast_vae gemm_bf16 unfused bias fallback m={} n={} k={}", m, n, k));
-  });
-  g.bias = nullptr;
-  linear::dense_gemm(g, c.stream);
-  if (bias) norm::add_bias(y, bias, m, n, c.stream);
+  nn::dense_gemm(c, {.w = w,
+                     .x = x,
+                     .y = y,
+                     .bias = bias,
+                     .m = m,
+                     .n = n,
+                     .k = k,
+                     .ab_type = CUDA_R_16BF,
+                     .cd_type = CUDA_R_16BF,
+                     .compute = CUBLAS_COMPUTE_32F,
+                     .workspace = blas_ws,
+                     .workspace_bytes = k_blas_ws_bytes});
 }
 
 nn::Linear carve_int8_linear(Bump& b, int rows, int cols) {
@@ -499,7 +490,7 @@ void run_post_bf16(nn::Ctx& c, int l, const FastStaticWeights& sw, const VitBf16
       auto w1_scope = c.scope();
       auto w1 = c.alloc<__nv_bfloat16>(sr, k_dec_ff_w1_dim);
       gemm_bf16(c, lw.w1_w, tmp.data, w1.data, lw.w1_b, sr, k_dec_ff_w1_dim, k_dec_dim, pers.dev_blas_ws);
-      if (!c.is_measuring()) norm::swiglu(w1.data, mid.data, sr, k_dec_ff_dim, c.stream);
+      if (!c.is_measuring()) norm::swiglu_strip(w1.data, 0, sr, k_dec_ff_dim, mid.data, c.stream);
     }
     gemm_bf16(c, lw.w2_w, mid.data, tmp.data, lw.w2_b, sr, k_dec_dim, k_dec_ff_dim, pers.dev_blas_ws);
     if (!c.is_measuring()) norm::gate_broadcast(x_sub.data, tmp.data, sw.scale2 + vec_off, sr, k_dec_dim, c.stream);
@@ -580,7 +571,7 @@ void run_global_attention(nn::Ctx& c, nn::Tensor<__nv_bfloat16> ring_qkv,
 void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo,
                          const FastStaticWeights& sw, const FastPersistent& pers, Ring* ring,
                          RingFeeder* resident_feeder, const gpu::Event* layer_ready,
-                         std::size_t slot_bytes, int ff_rows) {
+                         std::size_t slot_bytes, int ff_rows, const std::atomic<bool>* cancel) {
   auto scope = c.scope();
   const int ring_rows = checked_mul_i32(k_fast_ring, geo.slot_rows, "ring_rows");
   auto ring_qkv = c.alloc<__nv_bfloat16>(ring_rows, k_dec_qkv_dim);
@@ -609,6 +600,7 @@ void run_backbone_stream(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& 
 
   gpu::PaceWindow pace_window;
   for (int l = 0; l < cfg.num_layers; ++l) {
+    throw_if_cancelled(cancel);
     if (cfg.use_anchor && l == cfg.tap_at) run_tap(c, cfg, sw, pers, geo, 0);
 
     if (resident_feeder) resident_feeder->wait_issued(l);
@@ -805,7 +797,8 @@ void run_detail_chunk(nn::Ctx& c, const FastConfig& cfg, const DetailWeights& dw
 
 void run_decode_head(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo, const FastStaticWeights& sw,
                      const FastPersistent& pers, bool only_first_frame, D2hStager* stager,
-                     std::uint8_t* host_u8, float* host_f32) {
+                     std::uint8_t* host_u8, float* host_f32, Decoder::FrameCallback on_frame, void* on_frame_ctx,
+                     const std::atomic<bool>* cancel, std::vector<std::uint8_t>& chunk_u8) {
   if (cfg.use_anchor) run_tap(c, cfg, sw, pers, geo, 1);
 
   auto scope = c.scope();
@@ -847,6 +840,7 @@ void run_decode_head(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo,
 
   int f_write = 0;
   for (int b = 0; b < geo.nb; ++b) {
+    throw_if_cancelled(cancel);
     const int r0 = geo.rows[std::size_t(b)].first;
     const int tok_rows = (geo.rows[std::size_t(b)].second - r0) - geo.S;
     const int n_t = tok_rows / hw;
@@ -876,6 +870,7 @@ void run_decode_head(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo,
                          ? c.alloc<__nv_bfloat16>(checked_mul_i32(chunk_f, Hf, "delta_rows"), Wf * k_rgb_channels)
                          : nn::Tensor<__nv_bfloat16>{};
     for (int f0 = 0; f0 < F_b; f0 += step_f) {
+      throw_if_cancelled(cancel);
       const int fn = std::min(step_f, F_b - f0);
       const __nv_bfloat16* base_slice = base_buf.data + std::size_t(f0) * Hf * Wf * k_rgb_channels;
       const __nv_bfloat16* delta_ptr = nullptr;
@@ -891,10 +886,22 @@ void run_decode_head(nn::Ctx& c, const FastConfig& cfg, const FastGeometry& geo,
             host_f32 ? c.alloc<float>(checked_mul_i32(fn, Hf, "f32_rows"), Wf * k_rgb_channels) : nn::Tensor<float>{};
         launch_fast_finalize_nhwc_bf16(base_slice, delta_ptr, fn, Hf, Wf, out_u8_dev.data,
                                        host_f32 ? out_f32_dev.data : nullptr, c.stream);
-        const std::size_t frame_elems = std::size_t(fn) * Hf * Wf * k_rgb_channels;
-        const std::size_t dst_off = std::size_t(f_write) * Hf * Wf * k_rgb_channels;
-        stager->copy_async(host_u8 + dst_off, out_u8_dev.data, frame_elems * sizeof(std::uint8_t), c.stream);
-        if (host_f32) stager->copy_async(host_f32 + dst_off, out_f32_dev.data, frame_elems * sizeof(float), c.stream);
+        const std::size_t frame_bytes = std::size_t(Hf) * Wf * k_rgb_channels;
+        const std::size_t chunk_bytes = std::size_t(fn) * frame_bytes;
+        if (on_frame != nullptr) {
+          if (chunk_u8.size() < chunk_bytes) chunk_u8.resize(chunk_bytes);
+          stager->copy_async(chunk_u8.data(), out_u8_dev.data, chunk_bytes, c.stream);
+          stager->flush_all();
+          if (!stager->is_pinned()) gpu::sync_download(c.stream);
+          for (int fi = 0; fi < fn; ++fi) {
+            throw_if_cancelled(cancel);
+            on_frame(on_frame_ctx, chunk_u8.data() + std::size_t(fi) * frame_bytes, f_write + fi);
+          }
+        } else {
+          const std::size_t dst_off = std::size_t(f_write) * frame_bytes;
+          stager->copy_async(host_u8 + dst_off, out_u8_dev.data, chunk_bytes, c.stream);
+          if (host_f32) stager->copy_async(host_f32 + dst_off, out_f32_dev.data, chunk_bytes * sizeof(float), c.stream);
+        }
       }
       f_write += fn;
     }
@@ -911,9 +918,11 @@ std::size_t measure_fast_decode(const FastConfig& cfg, const FastGeometry& geo, 
   Bump sb = Bump::measure();
   const FastStaticWeights dummy_sw = carve_fast_static(sb, cfg);
   if (cfg.use_anchor) run_anchor_2d(c, cfg, geo, dummy_sw, pers);
-  run_backbone_stream(c, cfg, geo, dummy_sw, pers, nullptr, nullptr, nullptr, slot_bytes, ff_rows);
+  run_backbone_stream(c, cfg, geo, dummy_sw, pers, nullptr, nullptr, nullptr, slot_bytes, ff_rows, nullptr);
   float dummy_f32 = 0.f;
-  run_decode_head(c, cfg, geo, dummy_sw, pers, only_first, nullptr, nullptr, need_f32 ? &dummy_f32 : nullptr);
+  std::vector<std::uint8_t> dummy_chunk;
+  run_decode_head(c, cfg, geo, dummy_sw, pers, only_first, nullptr, nullptr, need_f32 ? &dummy_f32 : nullptr, nullptr,
+                  nullptr, nullptr, dummy_chunk);
   return c.total_bytes();
 }
 
@@ -953,12 +962,13 @@ struct FastHeaderInfo {
 };
 
 FastHeaderInfo inspect_fast_header(const Safetensors& st, const std::filesystem::path& path) {
-  if (!has_fast_probe(st)) throw std::runtime_error(path.string() + ": not a Sol/CrispVAE checkpoint");
+  const std::string path_u8 = parse::utf8_from_path(path);
+  if (!has_fast_probe(st)) throw std::runtime_error(path_u8 + ": not a Sol/CrispVAE checkpoint");
   const std::string pref = detect_fast_prefix(st);
   const TensorView& probe_w = st.at(pref + "blocks.0.attn.to_qkv.weight");
   const bool is_i8 = (probe_w.dtype == Dtype::i8);
   if (!is_i8 && !is_float_dtype(probe_w.dtype))
-    throw std::runtime_error(path.string() + ": unsupported Sol/CrispVAE weight dtype");
+    throw std::runtime_error(path_u8 + ": unsupported Sol/CrispVAE weight dtype");
   FastHeaderInfo info;
   info.cfg = parse_fast_config(st.names(), st.metadata(), is_i8);
   info.cfg.prefix = pref;
@@ -972,18 +982,19 @@ FastHeaderInfo cached_fast_header(const std::filesystem::path& path) {
 }
 
 void validate_precision_for_fast(const std::filesystem::path& path, DecodePrecision prec, bool ckpt_is_int8) {
+  const std::string path_u8 = parse::utf8_from_path(path);
   if (prec == DecodePrecision::int4) {
-    throw std::runtime_error(path.string() +
+    throw std::runtime_error(path_u8 +
                              ": --quant vae-video-dec=int4 is not supported for Sol/CrispVAE checkpoints; "
                              "use int8 (for int8_convrot) or fp16 (for bf16/f32)");
   }
   if (prec == DecodePrecision::fp16 && ckpt_is_int8) {
-    throw std::runtime_error(path.string() +
+    throw std::runtime_error(path_u8 +
                              ": quantized INT8 Sol/CrispVAE checkpoint cannot run with --quant vae-video-dec=fp16; "
                              "pass --quant vae-video-dec=int8 or a BF16/F32 checkpoint");
   }
   if (prec != DecodePrecision::fp16 && !ckpt_is_int8) {
-    throw std::runtime_error(path.string() +
+    throw std::runtime_error(path_u8 +
                              ": floating-point Sol/CrispVAE checkpoint requires --quant vae-video-dec=fp16 "
                              "(or pass an int8_convrot checkpoint for int8)");
   }
@@ -1261,6 +1272,7 @@ FastConfig parse_fast_config(const std::vector<std::string>& keys,
   return cfg;
 }
 
+// dead-wiring-ok: test-hook
 std::size_t measure_fast_scratch(const FastConfig& cfg, int t, int h, int w, bool resident, bool need_f32) {
   if (t <= 0 || h <= 0 || w <= 0) throw std::invalid_argument("measure_fast_scratch: invalid dims");
   const bool still = (t == 1);
@@ -1284,10 +1296,17 @@ struct FastDecoder::Impl {
   explicit Impl(int threads = PinnedUploader::k_default_threads)
       : uploader("fast_vae_dec_uploader", k_upload_slot_bytes, threads) {}
 
-  void ensure_pinned_io() const {
-    if (pinned_io && pinned_io->is_pinned()) return;
-    pinned_io = try_pin(k_pinned_io_bytes, os::host_pin_headroom_bytes());
-    if (pinned_io && !pinned_io->is_pinned()) pinned_io.reset();
+  void ensure_pinned_io(std::size_t min_io_bytes = k_pinned_io_bytes) const {
+    const std::size_t headroom = os::host_pin_headroom_bytes();
+    const std::size_t want_io =
+        std::clamp(round_up(min_io_bytes, std::size_t(8192)), k_pinned_io_bytes, k_max_pinned_io_bytes);
+    if (!pinned_io || pinned_io->size() < want_io) {
+      pinned_io.reset();
+      pinned_io = try_pin(want_io, headroom);
+      if (want_io > k_pinned_io_bytes && (!pinned_io || !pinned_io->is_pinned()))
+        pinned_io = try_pin(k_pinned_io_bytes, headroom);
+      if (pinned_io && !pinned_io->is_pinned()) pinned_io.reset();
+    }
   }
 
   bool populate_host(const Safetensors& st, DecodePrecision prec, const std::atomic<bool>* cancel,
@@ -1356,6 +1375,137 @@ struct FastDecoder::Impl {
     os::trim_working_set(std::size_t(256) << 20);
     return !cancelled();
   }
+
+  void decode_impl(const float* latent, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
+                   cudaStream_t stream, std::vector<std::uint8_t>& out_u8, std::vector<float>* frames_f32,
+                   Decoder::FrameCallback on_frame, void* on_frame_ctx, const std::atomic<bool>* cancel) const {
+    if (!latent || t <= 0 || h <= 0 || w <= 0) throw std::invalid_argument("FastDecoder::decode: invalid input");
+    if (!scratch || scratch_bytes == 0) throw std::invalid_argument("FastDecoder::decode: missing scratch");
+    throw_if_cancelled(cancel);
+
+    const bool still = (t == 1);
+    const int t_eff = still ? cfg.block : t;
+    const FastGeometry geo = FastGeometry::build(t_eff, h, w, cfg.window, cfg.block, cfg.time_shift,
+                                                 cfg.num_registers + 1, k_fast_ring, k_fast_max_windows);
+    const bool need_f32 = (frames_f32 != nullptr);
+    const std::size_t limit_bytes =
+        std::min(scratch_bytes, usable_decode_budget(vram_budget_bytes, scratch_bytes));
+    const FastDecodePlan plan =
+        select_fast_plan(cfg, geo, static_bytes, slot_bytes, limit_bytes, still, need_f32);
+    if (plan.bytes > scratch_bytes) {
+      throw std::runtime_error(std::format("FastDecoder::decode: scratch {} B < required {} B", scratch_bytes,
+                                           plan.bytes));
+    }
+
+    const int max_n_t = std::min(cfg.block, geo.T);
+    const int max_fb = still ? 1 : (max_n_t * k_vae_ratio_t - cfg.frames_to_trim);
+    const int chunk_f = cfg.use_detail ? std::min(k_detail_frames_chunk, max_fb) : max_fb;
+    const std::size_t chunk_u8_bytes = std::size_t(chunk_f) * (std::size_t(h) * k_vae_ratio) *
+                                       (std::size_t(w) * k_vae_ratio) * k_rgb_channels;
+    ensure_pinned_io(chunk_u8_bytes * 2);
+    if (!plan.resident) (void)layers.pin(os::host_pin_headroom_bytes(), "fast_vae_pin");
+    Pinned::UnpinGuard unpin_guard(!plan.resident ? layers.ram() : nullptr);
+
+    const int out_frames = Decoder::output_frames(t);
+    const std::size_t out_elems = std::size_t(out_frames) * (std::size_t(h) * k_vae_ratio) *
+                                  (std::size_t(w) * k_vae_ratio) * k_rgb_channels;
+
+    std::vector<float> still_z;
+    const float* z_host = latent;
+    if (still) {
+      const std::size_t hw = std::size_t(h) * w;
+      still_z.resize(std::size_t(k_latent_channels) * t_eff * hw);
+      for (int ch = 0; ch < k_latent_channels; ++ch)
+        for (int ti = 0; ti < t_eff; ++ti)
+          std::memcpy(still_z.data() + (std::size_t(ch) * t_eff + ti) * hw,
+                      latent + std::size_t(ch) * hw, hw * sizeof(float));
+      z_host = still_z.data();
+    }
+
+    gpu::Stream copy_stream;
+    gpu::Event start_ev;
+    std::vector<gpu::Event> layer_ready;
+    std::vector<std::uint8_t> chunk_u8;
+    D2hStager stager(pinned_io ? pinned_io->data() : nullptr, pinned_io ? pinned_io->size() : 0,
+                     pinned_io && pinned_io->is_pinned());
+    PinnedUploader::DrainGuard drain_guard(uploader, &copy_stream);
+    gpu::StreamSyncGuard stream_guard{stream};
+    std::unique_ptr<RingFeeder> resident_feeder;
+
+    nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
+    const FastPersistent pers =
+        carve_fast_persistent(c, cfg, geo, static_bytes, slot_bytes, plan.resident);
+
+    uploader.upload(pers.dev_static, static_buf->data(), static_bytes, stream);
+    Bump sb = Bump::over(pers.dev_static, static_bytes);
+    const FastStaticWeights sw = carve_fast_static(sb, cfg);
+
+    const std::size_t z_bytes = std::size_t(k_latent_channels) * t_eff * h * w * sizeof(float);
+    uploader.upload(pers.dev_z, z_host, z_bytes, stream);
+    uploader.upload(pers.dev_starts, geo.starts.data(), geo.starts.size() * sizeof(int), stream);
+    if (!geo.flat_qi.empty())
+      uploader.upload(pers.dev_qi, geo.flat_qi.data(), geo.flat_qi.size() * sizeof(int), stream);
+    if (!geo.flat_segs.empty())
+      uploader.upload(pers.dev_segs, geo.flat_segs.data(), geo.flat_segs.size() * sizeof(int), stream);
+    if (!geo.flat_gk.empty())
+      uploader.upload(pers.dev_gk, geo.flat_gk.data(), geo.flat_gk.size() * sizeof(int), stream);
+
+    Pieces ring_pieces;
+    std::unique_ptr<Ring> ring;
+    if (plan.resident) {
+      copy_stream = gpu::Stream::create(true, true);
+      start_ev = gpu::Event::create();
+      start_ev.record(stream);
+      start_ev.wait_on(copy_stream);
+      layer_ready.resize(std::size_t(cfg.num_layers));
+      for (int l = 0; l < cfg.num_layers; ++l) layer_ready[std::size_t(l)] = gpu::Event::create();
+      int dev_id = 0;
+      CUDA_CHECK(cudaGetDevice(&dev_id));
+      resident_feeder = std::make_unique<RingFeeder>(
+          cfg.num_layers, cfg.num_layers,
+          [this, dev_id, dev_layers = pers.dev_layers, &copy_stream, &layer_ready](int l) {
+            CUDA_CHECK(cudaSetDevice(dev_id));
+            uploader.upload(dev_layers + std::size_t(l) * slot_bytes, layers.source(l), copy_stream);
+            layer_ready[std::size_t(l)].record(copy_stream);
+          });
+      resident_feeder->prefetch();
+    } else {
+      ring_pieces = layers.pieces(1);
+      ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &uploader);
+      ring->prefetch();
+    }
+
+    for (int p = 0; p < 2; ++p) {
+      launch_fast_build_rope(geo.T, geo.H, geo.W, cfg.block, cfg.window, geo.shifts[p].s, geo.shifts[p].st, geo.S,
+                             pers.dev_starts, geo.nb, pers.dev_rope[p], stream);
+    }
+    const int hw = h * w;
+    for (int b = 0; b < geo.nb; ++b) {
+      const int r0 = geo.rows[std::size_t(b)].first;
+      const int n_t = (geo.rows[std::size_t(b)].second - r0 - geo.S) / hw;
+      launch_fast_embed_block(pers.dev_z, t_eff, b * cfg.block, n_t, h, w, sw.lat_mean, sw.lat_std, sw.post_q_w,
+                              sw.post_q_b, sw.x_emb_w, sw.x_emb_b, sw.reg_tokens, geo.S, pers.dev_x.row(r0), stream);
+    }
+    if (cfg.use_anchor) run_anchor_2d(c, cfg, geo, sw, pers);
+
+    run_backbone_stream(c, cfg, geo, sw, pers, ring.get(), resident_feeder.get(),
+                        plan.resident ? layer_ready.data() : nullptr, slot_bytes, plan.ff_rows, cancel);
+
+    if (on_frame == nullptr) {
+      out_u8.resize(out_elems);
+      if (frames_f32) frames_f32->resize(out_elems);
+    }
+    if (resident_feeder) resident_feeder->stop();
+
+    run_decode_head(c, cfg, geo, sw, pers, still, &stager, on_frame ? nullptr : out_u8.data(),
+                    frames_f32 ? frames_f32->data() : nullptr, on_frame, on_frame_ctx, cancel, chunk_u8);
+
+    stager.flush_all();
+    gpu::sync_download(stream);
+    if (copy_stream) gpu::sync_download(copy_stream);
+    uploader.drain();
+    stream_guard.dismiss();
+  }
 };
 
 bool FastDecoder::is_fast_checkpoint(const Safetensors& st) noexcept { return has_fast_probe(st); }
@@ -1414,8 +1564,6 @@ std::size_t FastDecoder::host_bytes() const noexcept {
   return impl_->static_bytes + LayerTable::ram_bytes(impl_->slot_bytes, impl_->cfg.num_layers);
 }
 
-const FastConfig& FastDecoder::config() const noexcept { return impl_->cfg; }
-
 std::string FastDecoder::label() const {
   const char* arch = (impl_->cfg.use_anchor || impl_->cfg.use_detail) ? "CrispVAE" : "Sol-H3-VAE";
   const char* prec = impl_->cfg.is_int8 ? "int8" : "bf16";
@@ -1437,129 +1585,17 @@ std::size_t FastDecoder::scratch_bytes(int t, int h, int w) const {
 std::vector<std::uint8_t> FastDecoder::decode(const float* latent, int t, int h, int w, void* scratch,
                                               std::size_t scratch_bytes, cudaStream_t stream,
                                               std::vector<float>* frames_f32) const {
-  if (!latent || t <= 0 || h <= 0 || w <= 0) throw std::invalid_argument("FastDecoder::decode: invalid input");
-  if (!scratch || scratch_bytes == 0) throw std::invalid_argument("FastDecoder::decode: missing scratch");
-
-  const bool still = (t == 1);
-  const int t_eff = still ? impl_->cfg.block : t;
-  const FastGeometry geo = FastGeometry::build(t_eff, h, w, impl_->cfg.window, impl_->cfg.block,
-                                               impl_->cfg.time_shift, impl_->cfg.num_registers + 1, k_fast_ring,
-                                               k_fast_max_windows);
-  const bool need_f32 = (frames_f32 != nullptr);
-  const std::size_t limit_bytes =
-      std::min(scratch_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes));
-  const FastDecodePlan plan =
-      select_fast_plan(impl_->cfg, geo, impl_->static_bytes, impl_->slot_bytes, limit_bytes, still, need_f32);
-  if (plan.bytes > scratch_bytes) {
-    throw std::runtime_error(std::format("FastDecoder::decode: scratch {} B < required {} B", scratch_bytes,
-                                         plan.bytes));
-  }
-
-  impl_->ensure_pinned_io();
-  if (!plan.resident) (void)impl_->layers.pin(os::host_pin_headroom_bytes(), "fast_vae_pin");
-  Pinned::UnpinGuard unpin_guard(!plan.resident ? impl_->layers.ram() : nullptr);
-
-  const int out_frames = Decoder::output_frames(t);
-  const std::size_t out_elems = std::size_t(out_frames) * (std::size_t(h) * k_vae_ratio) *
-                                (std::size_t(w) * k_vae_ratio) * k_rgb_channels;
   std::vector<std::uint8_t> out_u8;
-
-  std::vector<float> still_z;
-  const float* z_host = latent;
-  if (still) {
-    const std::size_t hw = std::size_t(h) * w;
-    still_z.resize(std::size_t(k_latent_channels) * t_eff * hw);
-    for (int ch = 0; ch < k_latent_channels; ++ch)
-      for (int ti = 0; ti < t_eff; ++ti)
-        std::memcpy(still_z.data() + (std::size_t(ch) * t_eff + ti) * hw,
-                    latent + std::size_t(ch) * hw, hw * sizeof(float));
-    z_host = still_z.data();
-  }
-
-  gpu::Stream copy_stream;
-  gpu::Event start_ev;
-  std::vector<gpu::Event> layer_ready;
-  gpu::StreamSyncGuard stream_guard{stream};
-  PinnedUploader::DrainGuard drain_guard(impl_->uploader, &copy_stream);
-  std::unique_ptr<RingFeeder> resident_feeder;
-
-  nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
-  const FastPersistent pers =
-      carve_fast_persistent(c, impl_->cfg, geo, impl_->static_bytes, impl_->slot_bytes, plan.resident);
-
-  impl_->uploader.upload(pers.dev_static, impl_->static_buf->data(), impl_->static_bytes, stream);
-  Bump sb = Bump::over(pers.dev_static, impl_->static_bytes);
-  const FastStaticWeights sw = carve_fast_static(sb, impl_->cfg);
-
-  const std::size_t z_bytes = std::size_t(k_latent_channels) * t_eff * h * w * sizeof(float);
-  impl_->uploader.upload(pers.dev_z, z_host, z_bytes, stream);
-  impl_->uploader.upload(pers.dev_starts, geo.starts.data(), geo.starts.size() * sizeof(int), stream);
-  if (!geo.flat_qi.empty())
-    impl_->uploader.upload(pers.dev_qi, geo.flat_qi.data(), geo.flat_qi.size() * sizeof(int), stream);
-  if (!geo.flat_segs.empty())
-    impl_->uploader.upload(pers.dev_segs, geo.flat_segs.data(), geo.flat_segs.size() * sizeof(int), stream);
-  if (!geo.flat_gk.empty())
-    impl_->uploader.upload(pers.dev_gk, geo.flat_gk.data(), geo.flat_gk.size() * sizeof(int), stream);
-
-  Pieces ring_pieces;
-  std::unique_ptr<Ring> ring;
-  if (plan.resident) {
-    copy_stream = gpu::Stream::create(true, true);
-    start_ev = gpu::Event::create();
-    start_ev.record(stream);
-    start_ev.wait_on(copy_stream);
-    layer_ready.resize(std::size_t(impl_->cfg.num_layers));
-    for (int l = 0; l < impl_->cfg.num_layers; ++l) layer_ready[std::size_t(l)] = gpu::Event::create();
-    int dev_id = 0;
-    CUDA_CHECK(cudaGetDevice(&dev_id));
-    resident_feeder = std::make_unique<RingFeeder>(
-        impl_->cfg.num_layers, impl_->cfg.num_layers,
-        [this, dev_id, dev_layers = pers.dev_layers, &copy_stream, &layer_ready](int l) {
-          CUDA_CHECK(cudaSetDevice(dev_id));
-          impl_->uploader.upload(dev_layers + std::size_t(l) * impl_->slot_bytes, impl_->layers.source(l),
-                                 copy_stream);
-          layer_ready[std::size_t(l)].record(copy_stream);
-        });
-    resident_feeder->prefetch();
-  } else {
-    ring_pieces = impl_->layers.pieces(1);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
-    ring->prefetch();
-  }
-
-  for (int p = 0; p < 2; ++p) {
-    launch_fast_build_rope(geo.T, geo.H, geo.W, impl_->cfg.block, impl_->cfg.window, geo.shifts[p].s,
-                           geo.shifts[p].st, geo.S, pers.dev_starts, geo.nb, pers.dev_rope[p], stream);
-  }
-  const int hw = h * w;
-  for (int b = 0; b < geo.nb; ++b) {
-    const int r0 = geo.rows[std::size_t(b)].first;
-    const int n_t = (geo.rows[std::size_t(b)].second - r0 - geo.S) / hw;
-    launch_fast_embed_block(pers.dev_z, t_eff, b * impl_->cfg.block, n_t, h, w, sw.lat_mean, sw.lat_std,
-                            sw.post_q_w, sw.post_q_b, sw.x_emb_w, sw.x_emb_b, sw.reg_tokens, geo.S,
-                            pers.dev_x.row(r0), stream);
-  }
-  if (impl_->cfg.use_anchor) run_anchor_2d(c, impl_->cfg, geo, sw, pers);
-
-  run_backbone_stream(c, impl_->cfg, geo, sw, pers, ring.get(), resident_feeder.get(),
-                      plan.resident ? layer_ready.data() : nullptr, impl_->slot_bytes, plan.ff_rows);
-
-  out_u8.resize(out_elems);
-  if (frames_f32) frames_f32->resize(out_elems);
-  if (resident_feeder) resident_feeder->stop();
-
-  D2hStager stager(impl_->pinned_io ? impl_->pinned_io->data() : nullptr,
-                   impl_->pinned_io ? impl_->pinned_io->size() : 0,
-                   impl_->pinned_io && impl_->pinned_io->is_pinned());
-  run_decode_head(c, impl_->cfg, geo, sw, pers, still, &stager, out_u8.data(),
-                  frames_f32 ? frames_f32->data() : nullptr);
-
-  stager.flush_all();
-  gpu::sync_download(stream);
-  impl_->uploader.drain();
-  if (copy_stream) gpu::sync_download(copy_stream);
-  stream_guard.dismiss();
+  impl_->decode_impl(latent, t, h, w, scratch, scratch_bytes, stream, out_u8, frames_f32, nullptr, nullptr, nullptr);
   return out_u8;
+}
+
+void FastDecoder::decode(const float* latent, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
+                         cudaStream_t stream, Decoder::FrameCallback on_frame, void* ctx,
+                         const std::atomic<bool>* cancel) const {
+  if (!on_frame) throw std::invalid_argument("FastDecoder::decode: null frame callback");
+  std::vector<std::uint8_t> unused_out;
+  impl_->decode_impl(latent, t, h, w, scratch, scratch_bytes, stream, unused_out, nullptr, on_frame, ctx, cancel);
 }
 
 }

@@ -7,7 +7,7 @@
 #include "models/common/liteca.h"
 #include "models/h3/dit_liteca.h"
 #include "models/h3/kernels/liteca_gate.h"
-#include "check.h"
+#include "common/bf16_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

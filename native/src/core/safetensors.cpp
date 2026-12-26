@@ -38,7 +38,7 @@ constexpr std::array<DtypeInfo, 9> k_dtypes = {{
 const DtypeInfo& info(Dtype dtype) { return k_dtypes[static_cast<std::size_t>(dtype)]; }
 
 [[noreturn]] void fail(const std::filesystem::path& file, const std::string& message) {
-  throw std::runtime_error(file.string() + ": " + message);
+  throw std::runtime_error(parse::utf8_from_path(file) + ": " + message);
 }
 
 bool byte_size_checked(const std::vector<std::int64_t>& shape, std::size_t elem_bytes, std::size_t& out) {
@@ -150,7 +150,7 @@ std::optional<fs::path> resolve_checkpoint_dir(const fs::path& dir, bool allow_s
   for (const auto& entry : fs::directory_iterator(dir, iter_ec)) {
     std::error_code entry_ec;
     if (!entry.is_regular_file(entry_ec)) continue;
-    const std::string fname = entry.path().filename().string();
+    const std::string fname = parse::utf8_from_path(entry.path().filename());
     if (ends_with_ci(fname, k_index_suffix)) index_files.push_back(entry.path());
     else if (ends_with_ci(fname, k_safetensors_suffix)) single_files.push_back(entry.path());
   }
@@ -191,7 +191,7 @@ std::optional<std::filesystem::path> Safetensors::try_resolve_checkpoint_path(
   try {
     std::error_code ec;
     if (fs::is_regular_file(path, ec)) {
-      if (is_checkpoint_filename(path.filename().string())) return path;
+      if (is_checkpoint_filename(parse::utf8_from_path(path.filename()))) return path;
       return std::nullopt;
     }
     if (fs::is_directory(path, ec)) return resolve_checkpoint_dir(path, true, nullptr);
@@ -214,7 +214,7 @@ std::filesystem::path Safetensors::resolve_checkpoint_path(const std::filesystem
 
 Safetensors::Safetensors(const std::filesystem::path& input, std::string_view key_prefix)
     : file_(resolve_checkpoint_path(input)) {
-  if (ends_with_ci(file_.filename().string(), k_index_suffix)) {
+  if (ends_with_ci(parse::utf8_from_path(file_.filename()), k_index_suffix)) {
     load_index(file_, key_prefix);
   } else {
     maps_.push_back(std::make_unique<os::MappedFile>(file_));
@@ -356,7 +356,7 @@ const os::MappedFile& Safetensors::mapped() const {
 
 const os::MappedFile& Safetensors::shard(std::size_t index) const {
   if (index >= maps_.size())
-    throw std::out_of_range(file_.string() + ": shard index " + std::to_string(index) + " out of range");
+    throw std::out_of_range(parse::utf8_from_path(file_) + ": shard index " + std::to_string(index) + " out of range");
   return *maps_[index];
 }
 
@@ -541,7 +541,7 @@ double read_scalar_f64(const Safetensors& file, std::string_view name) {
   const TensorView& v = file.at(name);
   const bool is_scalar = v.shape.empty() || (v.shape.size() == 1 && v.shape[0] == 1);
   if (!is_scalar)
-    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
+    throw std::runtime_error(parse::utf8_from_path(file.path()) + ": " + std::string(name) + " has shape " +
                              format_shape(v.shape) + ", expected scalar [] or [1]");
   switch (v.dtype) {
     case Dtype::f32: check_bytes(name, v, 1, 4); return double(load_unaligned<float>(v.data));
@@ -551,8 +551,8 @@ double read_scalar_f64(const Safetensors& file, std::string_view name) {
     case Dtype::i32: check_bytes(name, v, 1, 4); return double(load_unaligned<std::int32_t>(v.data));
     case Dtype::i64: check_bytes(name, v, 1, 8); return double(load_unaligned<std::int64_t>(v.data));
     default:
-      throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has unsupported scalar dtype " +
-                               dtype_name(v.dtype));
+      throw std::runtime_error(parse::utf8_from_path(file.path()) + ": " + std::string(name) +
+                               " has unsupported scalar dtype " + dtype_name(v.dtype));
   }
 }
 
@@ -570,7 +570,7 @@ namespace {
 void check_shape(const Safetensors& file, std::string_view name, const TensorView& view,
                  std::span<const std::int64_t> shape) {
   if (view.shape.size() != shape.size() || !std::equal(view.shape.begin(), view.shape.end(), shape.begin()))
-    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
+    throw std::runtime_error(parse::utf8_from_path(file.path()) + ": " + std::string(name) + " has shape " +
                              format_shape(view.shape) + ", expected " + format_shape(shape));
 }
 }
@@ -579,7 +579,7 @@ const TensorView& expect_tensor(const Safetensors& file, std::string_view name, 
                                 std::span<const std::int64_t> shape) {
   const TensorView& view = file.at(name);
   if (view.dtype != dtype)
-    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has dtype " +
+    throw std::runtime_error(parse::utf8_from_path(file.path()) + ": " + std::string(name) + " has dtype " +
                              dtype_name(view.dtype) + ", expected " + dtype_name(dtype));
   check_shape(file, name, view, shape);
   return view;
@@ -589,8 +589,8 @@ const TensorView& expect_float(const Safetensors& file, std::string_view name,
                                std::span<const std::int64_t> shape) {
   const TensorView& view = file.at(name);
   if (!is_float_dtype(view.dtype))
-    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has non-float dtype " +
-                             dtype_name(view.dtype));
+    throw std::runtime_error(parse::utf8_from_path(file.path()) + ": " + std::string(name) +
+                             " has non-float dtype " + dtype_name(view.dtype));
   check_shape(file, name, view, shape);
   return view;
 }

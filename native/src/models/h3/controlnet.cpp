@@ -1,10 +1,12 @@
 #include "models/h3/controlnet.h"
 
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "gpu/memory_plan.h"
 #include "models/common/sampler.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/kernels/dit_embed.h"
@@ -17,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -208,16 +211,30 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
     l.stage = scratch.alloc(bytes.stage);
     l.values = static_cast<float*>(scratch.alloc(bytes.values));
   }
-  for (int n = 0; n < net->header.blocks; ++n) {
-    net->blocks.push_back(load_block(l, format, n, net->header.injection_layers[std::size_t(n)]));
-    net->block_at_layer[std::size_t(net->blocks.back().inject_layer)] = n;
-  }
   net->before_proj = detail::load_linear(l, {"diffusion_model." + at_block(0) + "before_proj", hidden, hidden},
                                          linear::Format::bf16);
   net->before_bias = detail::upload<float>(l, at_block(0) + "before_proj.bias", {hidden});
   l.root = "";
   net->proj_in = load_proj_in(l, net->header.in_channels);
   net->proj_in_bias = detail::upload<float>(l, std::string(k_root) + "proj_in.bias", {hidden});
+  net->heap.align_granularity();
+  net->non_block_bytes = net->heap.used();
+
+  l.root = k_root;
+  net->blocks.reserve(std::size_t(net->header.blocks));
+  net->block_offset.reserve(std::size_t(net->header.blocks));
+  net->block_bytes.reserve(std::size_t(net->header.blocks));
+  for (int n = 0; n < net->header.blocks; ++n) {
+    net->heap.align_granularity();
+    const std::size_t start = net->heap.used();
+    net->blocks.push_back(load_block(l, format, n, net->header.injection_layers[std::size_t(n)]));
+    net->block_offset.push_back(start);
+    net->block_bytes.push_back(net->heap.used() - start);
+    net->block_at_layer[std::size_t(net->blocks.back().inject_layer)] = n;
+  }
+  net->heap.align_granularity();
+  net->resident_blocks = net->header.blocks;
+  net->ring_slots = 0;
   gpu::sync_setup(stream);
   log("controlnet", std::format("loaded {} blocks={} in_channels={} post_norm={} format={} vram_mib={:.0f}",
                                 parse::utf8_from_path(path.filename()), net->header.blocks, net->header.in_channels,
@@ -253,7 +270,121 @@ std::size_t buffer_bytes(int rows, std::size_t video_floats) noexcept {
   return std::size_t(rows) * hidden * sizeof(bf16) + video_floats * sizeof(float);
 }
 
-void prepare(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
+ControlRingPlan plan_ring(std::size_t avail_bytes, std::size_t non_block_bytes,
+                          std::span<const std::size_t> block_vmm_bytes,
+                          std::span<const std::size_t> block_payload_bytes, double pcie_gbps,
+                          double block_compute_ms) noexcept {
+  const int n = static_cast<int>(block_vmm_bytes.size());
+  if (n <= 0) return {0, 0, non_block_bytes, 0, 0};
+  const auto payload = block_payload_bytes.empty() ? block_vmm_bytes : block_payload_bytes;
+  std::size_t max_payload = 0, total_vmm = 0;
+  for (std::size_t b : payload) max_payload = std::max(max_payload, b);
+  for (std::size_t b : block_vmm_bytes) total_vmm = vram::sat_add(total_vmm, b);
+  const std::size_t slot_bytes = round_up(max_payload, std::size_t(256));
+  const std::size_t avail_blocks = vram::sat_sub(avail_bytes, non_block_bytes);
+  vram::RingPlan rp = vram::pick_ring_plan(avail_blocks, block_vmm_bytes, slot_bytes, pcie_gbps, block_compute_ms);
+  const int resident = std::clamp(rp.resident_layers, 0, n);
+  const int streamed = n - resident;
+  const int slots = streamed > 0 ? std::clamp(rp.ring_slots, 1, std::min(2, streamed)) : 0;
+  std::size_t keep_bytes = non_block_bytes;
+  if (resident >= n) {
+    keep_bytes = vram::sat_add(non_block_bytes, total_vmm);
+  } else {
+    for (int i = 0; i < resident; ++i) keep_bytes = vram::sat_add(keep_bytes, block_vmm_bytes[std::size_t(i)]);
+  }
+  const std::size_t ring_bytes = streamed > 0 ? std::size_t(slots) * slot_bytes : 0;
+  return {resident, slots, keep_bytes, slot_bytes, ring_bytes};
+}
+
+JointControlPlan plan_joint_budget(std::size_t total_budget_bytes, std::size_t dit_full_need_bytes,
+                                   std::size_t dit_min_bytes, std::size_t dit_blocks_total_bytes,
+                                   std::size_t control_non_block_bytes,
+                                   std::span<const std::size_t> control_block_vmm_bytes,
+                                   std::span<const std::size_t> control_block_payload_bytes, double pcie_gbps,
+                                   double block_compute_ms) noexcept {
+  std::size_t cn_blocks_total = 0;
+  for (std::size_t b : control_block_vmm_bytes) cn_blocks_total = vram::sat_add(cn_blocks_total, b);
+  const std::size_t cn_total = vram::sat_add(control_non_block_bytes, cn_blocks_total);
+  const std::size_t pool = vram::sat_sub(total_budget_bytes, vram::sat_add(dit_min_bytes, control_non_block_bytes));
+  const auto payload = control_block_payload_bytes.empty() ? control_block_vmm_bytes : control_block_payload_bytes;
+  std::size_t max_payload = 0;
+  for (std::size_t b : payload) max_payload = std::max(max_payload, b);
+  const std::size_t slot_bytes = round_up(max_payload, std::size_t(256));
+  const std::size_t denom = vram::sat_add(dit_blocks_total_bytes, cn_blocks_total);
+  const std::size_t share =
+      denom > 0 ? static_cast<std::size_t>(double(pool) * (double(cn_blocks_total) / double(denom))) : 0;
+  const std::size_t ring_floor = std::min(pool, vram::sat_add(slot_bytes, slot_bytes));
+  const std::size_t max_cn_avail = vram::sat_sub(total_budget_bytes, dit_min_bytes);
+  const std::size_t prop_avail =
+      std::min(max_cn_avail, vram::sat_add(control_non_block_bytes, std::max(share, ring_floor)));
+  const std::size_t surplus_avail = vram::sat_sub(total_budget_bytes, dit_full_need_bytes);
+  const std::size_t cn_avail = std::min(cn_total, std::max(prop_avail, surplus_avail));
+  const ControlRingPlan cn = plan_ring(cn_avail, control_non_block_bytes, control_block_vmm_bytes,
+                                       control_block_payload_bytes, pcie_gbps, block_compute_ms);
+  return {cn, vram::sat_sub(total_budget_bytes, cn.keep_bytes)};
+}
+
+std::vector<std::size_t> block_vmm_spans(const ControlNet& net) {
+  const int n = net.header.blocks;
+  std::vector<std::size_t> spans(std::size_t(std::max(0, n)), 0);
+  if (n <= 0 || net.block_offset.size() != std::size_t(n)) return spans;
+  const std::size_t used = net.heap.used();
+  for (int i = 0; i < n; ++i) {
+    const std::size_t start = net.block_offset[std::size_t(i)];
+    const std::size_t end = (i + 1 < n) ? net.block_offset[std::size_t(i + 1)] : used;
+    spans[std::size_t(i)] = end > start ? end - start : 0;
+  }
+  return spans;
+}
+
+bool apply_plan(ControlNet& net, const ControlRingPlan& plan, cudaStream_t stream) {
+  const int n = net.header.blocks;
+  const bool can_stream = !net.heap.is_fallback() && net.block_offset.size() == std::size_t(n) &&
+                          net.block_bytes.size() == std::size_t(n) && net.heap.used() > net.non_block_bytes;
+  const int resident = can_stream ? std::clamp(plan.resident_blocks, 0, n) : n;
+  const int streamed = n - resident;
+  const int slots = streamed > 0 ? std::clamp(plan.ring_slots, 1, std::min(2, streamed)) : 0;
+  const std::size_t used = net.heap.used();
+  const std::size_t keep_bytes =
+      (streamed > 0) ? (resident > 0 ? net.block_offset[std::size_t(resident)] : net.non_block_bytes) : used;
+  const bool changed = (keep_bytes == used) ? (net.heap.mapped() < used || net.heap.is_parked())
+                                            : (net.heap.mapped() != keep_bytes || net.heap.is_parked());
+  if (changed && used > 0) {
+    net.heap.set_resident(keep_bytes, stream, HostPin::unpinned);
+    gpu::sync_setup(stream);
+  }
+  if (used > 0) net.heap.pin_host_tail(keep_bytes);
+
+  net.resident_blocks = resident;
+  net.ring_slots = slots;
+  net.stream_pieces = {};
+  if (streamed > 0) {
+    net.stream_pieces.slot_bytes = plan.slot_bytes;
+    net.stream_pieces.copies.reserve(std::size_t(streamed));
+    for (int i = resident; i < n; ++i) {
+      net.stream_pieces.copies.push_back(
+          net.heap.host_copies(net.block_offset[std::size_t(i)], net.block_bytes[std::size_t(i)]));
+    }
+    log("controlnet_stream",
+        std::format("resident={}/{} streamed={} slots={} ring_mib={:.1f} heap_mib={:.1f}", resident, n, streamed, slots,
+                    double(std::size_t(slots) * plan.slot_bytes) / (1024.0 * 1024.0),
+                    double(net.heap.mapped()) / (1024.0 * 1024.0)));
+  }
+  return changed;
+}
+
+ControlBlock rebase_block(const ControlBlock& src, std::uintptr_t old_base, std::uintptr_t new_base) noexcept {
+  ControlBlock dst = src;
+  dst.base = model::rebase_block(src.base, old_base, new_base);
+  dst.after_proj = model::rebase_linear(src.after_proj, old_base, new_base);
+  if (src.after_bias != nullptr) {
+    const std::intptr_t delta = std::intptr_t(new_base) - std::intptr_t(old_base);
+    dst.after_bias = reinterpret_cast<const float*>(reinterpret_cast<std::uintptr_t>(src.after_bias) + delta);
+  }
+  return dst;
+}
+
+void prepare(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t) {
   if (request.control_latent.empty()) return;
   if (!model.controlnet) throw std::runtime_error("controlnet: the request carries a control latent but no --controlnet is loaded");
   if (!model.weights.has_audio)
@@ -275,7 +406,6 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   if (model.hessian_capture) throw std::runtime_error("controlnet: --capture-hessians is not supported with a ControlNet");
   if (attention.variant == plan::Variant::spark)
     perf::state().note("controlnet_dense_attention", "spark_plan_keyed_per_dit_block: control blocks run dense");
-  if (model.controlnet->heap.is_parked()) model.controlnet->heap.restore(stream);
 }
 
 void begin(Model& model, const Request& request, const layout::Layout& layout, cudaStream_t stream) {
@@ -298,21 +428,31 @@ void begin(Model& model, const Request& request, const layout::Layout& layout, c
 }
 
 void inject(Model& model, const Request& request, int block, const plan::Position& at, const Modulation& mod,
-            const layout::Layout& layout, cudaStream_t stream) {
+            const layout::Layout& layout, cudaStream_t stream, Ring* control_ring) {
   const ControlNet& net = *model.controlnet;
   const int n = net.block_at_layer[std::size_t(block)];
   if (n < 0) return;
   Buffers& b = model.buffers;
-  const ControlBlock& cb = net.blocks[std::size_t(n)];
+  Ring::Guard guard;
+  ControlBlock rebased;
+  const ControlBlock* cb = &net.blocks[std::size_t(n)];
+  if (n >= net.resident_blocks) {
+    if (control_ring == nullptr)
+      throw std::logic_error("controlnet::inject: streamed control block requires an active Ring");
+    guard = control_ring->lease(n - net.resident_blocks);
+    rebased = rebase_block(*cb, net.heap.base_address() + net.block_offset[std::size_t(n)],
+                           reinterpret_cast<std::uintptr_t>(guard.ptr));
+    cb = &rebased;
+  }
   const plan::Position control_at{.step = at.step, .steps = at.steps, .block = block_count + n, .blocks = block_count,
                                   .layout = at.layout};
-  run_block(model, cb.base, control_at, mod, plan::Settings{}, b.control_c, stream, &layout);
+  run_block(model, cb->base, control_at, mod, plan::Settings{}, b.control_c, stream, &layout);
   nn::Ctx c = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream);
-  dense(model, cb.after_proj).forward(c, {b.control_c, layout.rows, hidden}, {b.attn, layout.rows, hidden});
+  dense(model, cb->after_proj).forward(c, {b.control_c, layout.rows, hidden}, {b.attn, layout.rows, hidden});
   for (const layout::Segment& s : layout.segments) {
     if (!receives_skip(s.kind)) continue;
     const std::size_t offset = std::size_t(layout.engine_row[std::size_t(s.begin)]) * hidden;
-    embed::add_control_skip(b.attn + offset, cb.after_bias, request.control.strength, b.h + offset, s.end - s.begin,
+    embed::add_control_skip(b.attn + offset, cb->after_bias, request.control.strength, b.h + offset, s.end - s.begin,
                             b.h + offset, stream);
   }
 }

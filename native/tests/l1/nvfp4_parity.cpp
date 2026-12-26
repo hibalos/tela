@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
@@ -30,33 +30,8 @@ std::array<std::uint8_t, 32> sha256_bytes(const void* data, std::size_t bytes) {
   return Sha256::bytes(data, bytes);
 }
 
-struct EnvGuard {
-  std::string name;
-  std::string prev;
-  bool had_prev = false;
-  EnvGuard(std::string key, const std::string& val) : name(std::move(key)) {
-    prev = os::env_var(name.c_str());
-    had_prev = !prev.empty();
-    os::set_env(name.c_str(), val.c_str());
-  }
-  ~EnvGuard() {
-    if (had_prev) os::set_env(name.c_str(), prev.c_str());
-    else os::unset_env(name.c_str());
-  }
-};
-
-struct ScratchDir {
-  fs::path dir;
-  explicit ScratchDir(const std::string& name) : dir(check::scratch(name)) {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~ScratchDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::EnvGuard;
+using check::ScratchDir;
 
 struct StreamGuard {
   cudaStream_t stream = nullptr;

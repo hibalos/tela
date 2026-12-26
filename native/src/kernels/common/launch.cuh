@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #ifndef TELA_GRID_CONSTANT
 #if defined(__CUDACC__) && !defined(__clang__) && defined(__CUDACC_VER_MAJOR__) && \
@@ -65,10 +66,35 @@ struct FastDiv {
 };
 #endif
 
-template <class Fn>
-inline void dispatch_bool(bool flag, Fn&& fn) {
-  if (flag) fn(std::true_type{});
-  else fn(std::false_type{});
+namespace detail {
+
+template <class Fn, bool... Bs>
+inline void invoke_bool_dispatch(Fn&& fn) {
+  if constexpr (requires { std::forward<Fn>(fn).template operator()<Bs...>(); }) {
+    std::forward<Fn>(fn).template operator()<Bs...>();
+  } else {
+    std::forward<Fn>(fn)(std::bool_constant<Bs>{}...);
+  }
+}
+
+template <bool... Bs, class Fn>
+inline void dispatch_bool_rec(Fn&& fn) {
+  invoke_bool_dispatch<Fn, Bs...>(std::forward<Fn>(fn));
+}
+
+template <bool... Bs, class... Rest>
+  requires(sizeof...(Rest) >= 1)
+inline void dispatch_bool_rec(bool first, Rest&&... rest) {
+  if (first) dispatch_bool_rec<Bs..., true>(std::forward<Rest>(rest)...);
+  else dispatch_bool_rec<Bs..., false>(std::forward<Rest>(rest)...);
+}
+
+}  // namespace detail
+
+template <class... Args>
+  requires(sizeof...(Args) >= 1)
+inline void dispatch_bool(bool first, Args&&... rest) {
+  detail::dispatch_bool_rec<>(first, std::forward<Args>(rest)...);
 }
 
 template <auto Kernel, bool MaxCarveout = false>
@@ -127,8 +153,10 @@ inline int device_cc(int dev = -1) {
 inline bool device_has_fp8(int dev = -1) { return device_cc(dev) >= 89; }
 
 inline bool device_has_fp4(int dev = -1) {
-  const int cc = device_cc(dev);
-  return cc == 120 || cc == 121;
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  const int major = device_attr<cudaDevAttrComputeCapabilityMajor>(dev);
+  const int minor = device_attr<cudaDevAttrComputeCapabilityMinor>(dev);
+  return major == 12 && (minor == 0 || minor == 1);
 }
 
 inline bool device_supports_pdl(int dev = -1) { return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) >= 9; }

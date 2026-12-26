@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
@@ -6,8 +6,8 @@
 #include "kernels/linear/nvfp4_internal.h"
 #include "kernels/norm/norm.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "nvfp4_oracle.h"
-#include "test_gpu_utils.h"
+#include "common/nvfp4_oracle.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 

@@ -1,6 +1,8 @@
 #include "serve/internal.h"
 
 #include "core/check.h"
+#include "core/checked.h"
+#include "core/capacity.h"
 #include "core/fetch.h"
 #include "core/os.h"
 #include "engine/media.h"
@@ -148,12 +150,8 @@ std::string strip_ansi_escapes(std::string_view s) {
 void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
 
 std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
-  std::size_t free_b = 0, total_b = 0;
-  if (cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return {0, 0};
-  }
-  return {free_b >> 20, total_b >> 20};
+  if (const auto info = cuda::try_device_vram_info(device)) return {info->free_bytes >> 20, info->total_bytes >> 20};
+  return {0, 0};
 }
 
 struct ServerState {
@@ -167,6 +165,33 @@ struct ServerState {
   std::vector<std::string> last_options;
   std::mutex render_mu;
 };
+
+std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double clip_target_fps) {
+  std::size_t total = 0;
+  std::error_code ec;
+  const int max_clip = frames > 0 ? frames + 32 : 0;
+  for (const SheetRef& s : refs.sheets) {
+    const auto sz = fs::file_size(s.path, ec);
+    total = vram::sat_add(total, (!ec && sz > 0) ? std::max<std::size_t>(std::size_t(sz) * 4u, std::size_t(4) << 20)
+                                                 : (std::size_t(4) << 20));
+  }
+  for (const GuideRef& g : refs.guides) {
+    try {
+      const engine::ClipProbe p = engine::probe_clip(g.path);
+      const int exp_f = (max_clip > 0 && p.nb_frames > 0)
+                            ? int(std::min<std::int64_t>(p.nb_frames, max_clip))
+                            : (p.nb_frames > 0 ? int(std::min<std::int64_t>(p.nb_frames, 4096)) : std::max(1, max_clip));
+      const double scale =
+          (clip_target_fps > 0.0 && p.fps > 0.0) ? std::min(std::max(1.0, p.fps / clip_target_fps), 64.0) : 1.0;
+      total = vram::sat_add(total, os::checked_rgb_bytes(std::max(1, int(std::ceil(exp_f * scale))), p.height, p.width));
+    } catch (...) {}
+  }
+  for (const fs::path& a : refs.audios) {
+    const auto sz = fs::file_size(a, ec);
+    if (!ec && sz > 0) total = vram::sat_add(total, std::size_t(sz) * 2u);
+  }
+  return total;
+}
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress,
                             const PreviewFn& on_preview = {}) {
@@ -212,7 +237,21 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       pre_spec && pre_spec->supports_streaming_source && !is_image_out && has_single_video_guide;
   RefBundle eager_refs = refs;
   if (pre_stream_source) eager_refs.guides.clear();
-  LoadedRefs media = load_render_refs(eager_refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
+  const double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
+  const std::size_t est_ref_bytes = estimate_refs_host_bytes(eager_refs, job.frames, ref_fps);
+  admission::Ledger::Grant ref_grant;
+  LoadedRefs media;
+  ScopeGuard release_refs_grant([&] { ref_grant.teardown([&] { media = {}; }); });
+  if (est_ref_bytes > 0) {
+    try {
+      ref_grant = cuda::reserve_host_ram(est_ref_bytes);
+    } catch (const admission::Exhausted& ex) {
+      throw BadRequest(std::string("host RAM budget exceeded while loading request refs: ") + ex.what(), "refs");
+    }
+    ref_grant.back([&] { media = load_render_refs(eager_refs, job.frames, ref_fps); });
+  } else {
+    media = load_render_refs(eager_refs, job.frames, ref_fps);
+  }
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
@@ -339,7 +378,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
 serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int workers)
     : backend(std::move(b)), bind_host(std::move(h)), max_workers(std::max(2, workers)),
-      vram_loaded(!backend.start_free), last_idle_tp(Clock::now()), default_model(backend.default_model) {
+      vram_loaded(!backend.start_free), last_idle_tp(steady_now()), default_model(backend.default_model) {
   if (has_header_crlf(backend.cors_origin))
     throw BadRequest("cors_origin must not contain CR or LF characters", "cors_origin");
   if (has_header_crlf(backend.api_key))
@@ -416,6 +455,7 @@ bool HttpServer::is_ready() const noexcept {
   return impl_->ready.load(std::memory_order_acquire) && !impl_->draining.load(std::memory_order_acquire);
 }
 std::uint64_t HttpServer::renders() const noexcept { return impl_->renders.load(std::memory_order_relaxed); }
+void HttpServer::advance_clock_for_test() noexcept { impl_->notify_clock_advanced(); }
 
 void HttpServer::run(const std::atomic<bool>* external_stop) {
   start();

@@ -1,8 +1,11 @@
 #include "nn/mlp.h"
 
 #include "core/perf.h"
+#include "kernels/linear/blas.h"
 #include "kernels/norm/norm.h"
 #include "lora/lora.h"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -10,6 +13,17 @@
 
 namespace tela::nn {
 namespace {
+
+DeviceCaps query_device_caps() noexcept {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return {};
+  }
+  return {.cc = linear::device_sm(dev),
+          .smem_optin_bytes = static_cast<std::size_t>(std::max(0, linear::device_smem_optin_bytes(dev))),
+          .has_fp4 = linear::device_has_fp4(dev)};
+}
 
 constexpr perf::OffReason swiglu_gate_off(linear::SwiGLUQuantGate gate) noexcept {
   switch (gate) {
@@ -75,25 +89,29 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     }
     return true;
   };
-  const bool sq_128 = fc1.path != linear::Path::w4a8 && fc2.w.group_size == 128 && fc2.w.rank == 64 &&
-                      (fc1.w.rank == 0 || fc1.w.rank == 64);
-  const bool sq_256 = fc2.w.group_size == 256 && fc2.w.rank == 32 && (fc1.w.rank == 0 || fc1.w.rank == 32) &&
-                      (fc2.w.cols % 256 == 0) && (fc1.w.cols % 256 == 0);
-  const linear::SwiGLUQuantGate sq_gate = linear::swiglu_quant_gate(fc1.format, fc1.path, fc2.w.group_size);
-  const bool sq_hw = sq_gate == linear::SwiGLUQuantGate::ready;
-  const bool sq_int8 = swiglu_shape_ok && sq_hw && fc1.format == linear::Format::int8 &&
-                       branch_fusable(fc1.branch) && (fc2.in_features() % 256 == 0) &&
-                       (fc1.in_features() % 16 == 0);
-  const bool sq_format_ok = swiglu_shape_ok && fc1.format == linear::Format::int4 &&
-                            fc1.w.group_size == fc2.w.group_size && fc2.w.lora_down != nullptr &&
-                            fc1.w.bias == nullptr;
-  const bool sq_capable =
-      mlp.swiglu_quant &&
-      (sq_int8 ||
-       (sq_format_ok && sq_hw && ((sq_128 && !fc1.has_branch()) || (sq_256 && branch_fusable(fc1.branch)))));
-  const bool sq_fusable = sq_capable && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
+  const DeviceCaps caps = query_device_caps();
+  const EpilogueKind epi_kind = mlp.act == Activation::swiglu
+                                    ? (fc1.has_branch() ? EpilogueKind::branch_lora : EpilogueKind::swiglu)
+                                : mlp.act == Activation::gelu_tanh ? EpilogueKind::gelu_tanh
+                                                                   : EpilogueKind::plain;
+  const DispatchPath dispatched =
+      pick_dispatch_path(caps, fc1.format, fc1.path, epi_kind, total_rows, in_cols, fc2.in_features(),
+                         fc2.w.group_size, fc2.w.rank);
+  const linear::SwiGLUQuantGate sq_gate =
+      caps.cc > 0 ? linear::swiglu_quant_gate_for(fc1.format, fc1.path, fc2.w.group_size, caps.cc, caps.smem_optin_bytes)
+                  : linear::SwiGLUQuantGate::unknown;
+  const bool sq_int8 = swiglu_shape_ok && dispatched == DispatchPath::int8_swiglu_quant && branch_fusable(fc1.branch);
+  const bool sq_int4 = swiglu_shape_ok &&
+                       (dispatched == DispatchPath::int4_swiglu_quant || dispatched == DispatchPath::w4a8_swiglu_quant) &&
+                       fc1.w.group_size == fc2.w.group_size && fc2.w.lora_down != nullptr &&
+                       (fc1.w.rank == 0 || fc1.w.rank == fc2.w.rank) &&
+                       (fc2.w.group_size == 128 ? !fc1.has_branch() : branch_fusable(fc1.branch));
+  const bool sq_capable = mlp.swiglu_quant && (sq_int8 || sq_int4);
+  const bool sq_fusable = sq_capable && !c.tap.active() && (sq_int8 || fc2.w.group_size == 256 || !fc2.has_branch());
   const bool nvfp4_br_swiglu =
-      swiglu_shape_ok && fc1.format == linear::Format::nvfp4 && branch_fusable(fc1.branch);
+      swiglu_shape_ok &&
+      (dispatched == DispatchPath::nvfp4_swiglu || dispatched == DispatchPath::nvfp4a8_swiglu) &&
+      branch_fusable(fc1.branch);
 
   const int base_chunk = (mlp.chunk_rows > 0 && mlp.chunk_rows < total_rows) ? mlp.chunk_rows : total_rows;
   const int fused_step =
@@ -130,7 +148,8 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     const bool chunk_post_fc2 =
         hooks.post_fc2 != nullptr && chunk_r0 < hooks.post_end && (chunk_r0 + n) > hooks.post_begin;
     const bool use_fused_sq =
-        sq_capable && !chunk_post_fc1 && !chunk_post_fc2 && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
+        sq_capable && !chunk_post_fc1 && !chunk_post_fc2 && !c.tap.active() &&
+        (sq_int8 || fc2.w.group_size == 256 || !fc2.has_branch());
     const bool use_fused_swiglu =
         use_fused_sq || (swiglu_shape_ok && (!fc1.has_branch() || nvfp4_br_swiglu) && !chunk_post_fc1);
     const bool sq_emit_act = use_fused_sq && fc2.has_branch();
@@ -204,7 +223,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                           : c.tap.active()                       ? k_off_hessian_capture
                                           : fc2.has_branch()                     ? k_off_branch_lora
                                           : chunk_post_fc2                       ? k_off_post_input
-                                          : !sq_hw                               ? swiglu_gate_off(sq_gate)
+                                          : sq_gate != linear::SwiGLUQuantGate::ready ? swiglu_gate_off(sq_gate)
                                           : (fc1.format != linear::Format::int4) ? k_off_mode
                                                                                  : k_off_group_rank;
         perf::state().record_fusion("swiglu_quant", false, sq_reason);
@@ -284,6 +303,45 @@ void Mlp::add_to(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<__nv_bfloat1
 void Mlp::add_to(Ctx& c, const AdaNorm& norm, const Gate& gate, const MlpHooks& hooks) const {
   run_mlp(*this, c, detail::NormMode::ada, nullptr, &norm, {}, gate.h, detail::OutMode::add_gate,
           {}, &gate, hooks);
+}
+
+DispatchPath pick_dispatch_path(const DeviceCaps& caps, linear::Format format, linear::Path path,
+                                EpilogueKind epilogue, int rows, int hidden_dim, int ffn_dim,
+                                int group_size, int rank) noexcept {
+  if (rows <= 0 || hidden_dim <= 0 || ffn_dim <= 0) return DispatchPath::unsupported;
+  const bool is_sw = epilogue == EpilogueKind::swiglu || epilogue == EpilogueKind::branch_lora;
+  if (format == linear::Format::nvfp4) {
+    if (!caps.has_fp4 || (path != linear::Path::base && path != linear::Path::w4a8))
+      return DispatchPath::unsupported;
+    const bool a8 = path == linear::Path::w4a8;
+    const bool fused = is_sw && (ffn_dim % 128) == 0;
+    return fused ? (a8 ? DispatchPath::nvfp4a8_swiglu : DispatchPath::nvfp4_swiglu)
+                 : (a8 ? DispatchPath::nvfp4a8_split : DispatchPath::nvfp4_split);
+  }
+  if (format == linear::Format::int4) {
+    if (path == linear::Path::base) {
+      if (caps.cc >= 90) return DispatchPath::unsupported;
+      const bool sq_128 = epilogue == EpilogueKind::swiglu && group_size == 128 && rank == 64 && (ffn_dim % 128) == 0;
+      const bool sq_256 = is_sw && group_size == 256 && rank == 32 && (ffn_dim % 256) == 0 && (hidden_dim % 256) == 0;
+      const bool sq_ok = (sq_128 || sq_256) &&
+                         linear::swiglu_quant_gate_for(format, path, group_size, caps.cc, caps.smem_optin_bytes) ==
+                             linear::SwiGLUQuantGate::ready;
+      return sq_ok ? DispatchPath::int4_swiglu_quant : DispatchPath::int4_split;
+    }
+    if (path != linear::Path::w4a8) return DispatchPath::unsupported;
+    const bool sq_ok = is_sw && (ffn_dim % 256) == 0 && (hidden_dim % 256) == 0 && group_size == 256 && rank == 32 &&
+                       linear::swiglu_quant_gate_for(format, path, group_size, caps.cc, caps.smem_optin_bytes) ==
+                           linear::SwiGLUQuantGate::ready;
+    return sq_ok ? DispatchPath::w4a8_swiglu_quant : DispatchPath::w4a8_split;
+  }
+  if (format == linear::Format::int8) {
+    if (path != linear::Path::base) return DispatchPath::unsupported;
+    const bool sq_ok = is_sw && (ffn_dim % 256) == 0 && (hidden_dim % 16) == 0 &&
+                       linear::swiglu_quant_gate_for(format, path, 0, caps.cc, caps.smem_optin_bytes) ==
+                           linear::SwiGLUQuantGate::ready;
+    return sq_ok ? DispatchPath::int8_swiglu_quant : DispatchPath::int8_split;
+  }
+  return path == linear::Path::base ? DispatchPath::bf16_split : DispatchPath::unsupported;
 }
 
 }

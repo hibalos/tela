@@ -43,6 +43,95 @@ def _api_match(name: str, base: str) -> bool:
     return name == base or name.startswith(base + "_") or name.startswith(base + "With")
 
 
+def _detect_gpu_arch(con: sqlite3.Connection, arch_override: str | None = None) -> str:
+    if arch_override and arch_override.strip():
+        return arch_override.strip()
+    if _has_table(con, "TARGET_INFO_GPU"):
+        gcols = _cols(con, "TARGET_INFO_GPU")
+        if {"computeCapabilityMajor", "computeCapabilityMinor"} <= gcols:
+            row = con.execute(
+                "SELECT computeCapabilityMajor, computeCapabilityMinor "
+                "FROM TARGET_INFO_GPU WHERE computeCapabilityMajor IS NOT NULL LIMIT 1"
+            ).fetchone()
+            if row is not None and row[0] is not None and row[1] is not None:
+                return f"sm_{int(row[0])}{int(row[1])}"
+    return "unknown"
+
+
+def _analyze_startup(
+    con: sqlite3.Connection,
+    active_w0: int,
+) -> dict[str, Any]:
+    t0_candidates: list[int] = []
+    for tbl in (
+        "CUPTI_ACTIVITY_KIND_RUNTIME",
+        "CUPTI_ACTIVITY_KIND_DRIVER",
+        "CUPTI_ACTIVITY_KIND_KERNEL",
+        "NVTX_EVENTS",
+    ):
+        if not _has_table(con, tbl) or "start" not in _cols(con, tbl):
+            continue
+        row = con.execute(f"SELECT MIN(start) FROM {tbl} WHERE start IS NOT NULL").fetchone()
+        if row is not None and row[0] is not None:
+            t0_candidates.append(int(row[0]))
+
+    trace_t0 = min(t0_candidates) if t0_candidates else active_w0
+    host_register_calls = 0
+    host_register_ms = 0.0
+    if _has_table(con, "CUPTI_ACTIVITY_KIND_RUNTIME") and _has_table(con, "StringIds"):
+        for nm, cnt, ns in con.execute(
+            "SELECT s.value, COUNT(*), COALESCE(SUM(r.end - r.start), 0) "
+            "FROM CUPTI_ACTIVITY_KIND_RUNTIME r JOIN StringIds s ON r.nameId = s.id "
+            "WHERE r.start >= ? AND r.start < ? GROUP BY s.value",
+            (trace_t0, active_w0),
+        ):
+            if _api_match(str(nm or ""), "cudaHostRegister"):
+                host_register_calls += int(cnt)
+                host_register_ms += float(ns) / 1e6
+
+    has_driver = _has_table(con, "CUPTI_ACTIVITY_KIND_DRIVER")
+    vmm_create_calls = 0
+    vmm_map_calls = 0
+    vmm_set_access_calls = 0
+    vmm_api_ms = 0.0
+    warnings: list[str] = []
+    if has_driver and _has_table(con, "StringIds"):
+        for nm, cnt, ns in con.execute(
+            "SELECT s.value, COUNT(*), COALESCE(SUM(d.end - d.start), 0) "
+            "FROM CUPTI_ACTIVITY_KIND_DRIVER d JOIN StringIds s ON d.nameId = s.id "
+            "WHERE d.start >= ? AND d.start < ? GROUP BY s.value",
+            (trace_t0, active_w0),
+        ):
+            n = str(nm or "")
+            c, ms = int(cnt), float(ns) / 1e6
+            if _api_match(n, "cuMemCreate"):
+                vmm_create_calls += c
+                vmm_api_ms += ms
+            elif _api_match(n, "cuMemMap"):
+                vmm_map_calls += c
+                vmm_api_ms += ms
+            elif _api_match(n, "cuMemSetAccess"):
+                vmm_set_access_calls += c
+                vmm_api_ms += ms
+    elif not has_driver:
+        warnings.append("CUPTI_ACTIVITY_KIND_DRIVER table missing (VMM ioctl counts unavailable)")
+
+    load_and_capture_ms = max(0.0, (active_w0 - trace_t0) / 1e6)
+    return {
+        "trace_t0_ns": trace_t0,
+        "startup_window_ms": round(max(0.0, (active_w0 - trace_t0) / 1e6), 3),
+        "load_and_capture_ms": round(load_and_capture_ms, 3),
+        "host_register_calls": host_register_calls,
+        "host_register_ms": round(host_register_ms, 3),
+        "has_driver_table": has_driver,
+        "vmm_create_calls": vmm_create_calls,
+        "vmm_map_calls": vmm_map_calls,
+        "vmm_set_access_calls": vmm_set_access_calls,
+        "vmm_api_ms": round(vmm_api_ms, 3),
+        "warnings": warnings,
+    }
+
+
 def _in_spans(ts: int, spans: list[tuple[int, int]], starts: list[int]) -> bool:
     idx = bisect_right(starts, ts) - 1
     return idx >= 0 and ts <= spans[idx][1]
@@ -137,6 +226,7 @@ def analyze_sqlite(
     require_nvtx_range: bool = False,
     window_start_s: float | None = None,
     window_end_s: float | None = None,
+    arch: str | None = None,
     max_cuda_alloc: int = 0,
     max_pageable_h2d: int | None = 0,
     max_device_sync: int = 0,
@@ -146,6 +236,10 @@ def analyze_sqlite(
     max_eager_launches: int | None = None,
     require_graph: bool = True,
     min_gpu_busy_pct: float | None = None,
+    max_host_register_ms: float | None = None,
+    max_vmm_handles: int | None = None,
+    max_load_and_capture_ms: float | None = None,
+    strict_startup: bool = False,
 ) -> dict[str, Any]:
     if not sqlite_path.is_file():
         raise FileNotFoundError(f"SQLite file not found: {sqlite_path}")
@@ -178,6 +272,8 @@ def analyze_sqlite(
 
         starts = [s for s, _ in spans]
         span_min, span_max = spans[0][0], spans[-1][1]
+        detected_arch = _detect_gpu_arch(con, arch)
+        startup = _analyze_startup(con, span_min)
         is_nvtx_mode = window_mode.startswith("nvtx:")
         has_strings = _has_table(con, "StringIds")
 
@@ -342,9 +438,19 @@ def analyze_sqlite(
         viols.append({"gate": "graph_inactive", "detail": f"cudaGraphLaunch=0 in active window ({api['eager_launch']} eager launches)"})
     if min_gpu_busy_pct is not None and gpu_busy_pct < min_gpu_busy_pct:
         viols.append({"gate": "gpu_busy_pct", "detail": f"gpu_busy={gpu_busy_pct:.1f}% < min {min_gpu_busy_pct:.1f}%"})
+    if strict_startup and not startup["has_driver_table"]:
+        viols.append({"gate": "missing_driver_table", "detail": "CUPTI_ACTIVITY_KIND_DRIVER missing under --strict-startup"})
+    if max_host_register_ms is not None and startup["host_register_ms"] > max_host_register_ms:
+        viols.append({"gate": "startup_host_register_ms", "detail": f"startup cudaHostRegister={startup['host_register_ms']:.2f} ms > max {max_host_register_ms:.2f} ms"})
+    if max_vmm_handles is not None and startup["vmm_create_calls"] > max_vmm_handles:
+        viols.append({"gate": "startup_vmm_handles", "detail": f"startup cuMemCreate={startup['vmm_create_calls']} > max {max_vmm_handles}"})
+    if max_load_and_capture_ms is not None and startup["load_and_capture_ms"] > max_load_and_capture_ms:
+        viols.append({"gate": "startup_load_and_capture_ms", "detail": f"load_and_capture={startup['load_and_capture_ms']:.2f} ms > max {max_load_and_capture_ms:.2f} ms"})
 
     return {
         "sqlite": str(sqlite_path),
+        "gpu_arch": detected_arch,
+        "startup": startup,
         "window": {
             "mode": window_mode,
             "nvtx_range": nvtx_range or "",
@@ -401,8 +507,9 @@ def compare_baseline(
 
 def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
     w, a = r["window"], r["api"]
+    st = r.get("startup") or {}
     lines = [
-        f"SQLite     : {r['sqlite']}",
+        f"SQLite     : {r['sqlite']} (arch={r.get('gpu_arch', 'unknown')})",
         f"Window     : mode={w['mode']} [{w['window_start_s']:.3f}s .. {w['window_end_s']:.3f}s] spans={w['spans']} wall={w['wall_ms']:.2f} ms",
         f"GPU        : kernels={r['total_kernels']} (graph={r['graph_kernels']}, eager={r['eager_kernels']}) | gpu_sum={r['gpu_sum_ms']:.2f} ms | busy={r['gpu_busy_pct']:.1f}% ({r['gpu_busy_ms']:.2f} ms)",
         (
@@ -412,6 +519,12 @@ def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
             f"dev_sync={a['device_sync']} | stream_sync={a['stream_sync']} | ev_sync={a['event_sync']} ({a['event_sync_ms']:.2f} ms)"
         ),
     ]
+    if st:
+        lines.append(
+            f"Startup    : load+capture={st.get('load_and_capture_ms', 0.0):.2f} ms | "
+            f"host_reg={st.get('host_register_calls', 0)} ({st.get('host_register_ms', 0.0):.2f} ms) | "
+            f"vmm=create:{st.get('vmm_create_calls', 0)}/map:{st.get('vmm_map_calls', 0)}/access:{st.get('vmm_set_access_calls', 0)} ({st.get('vmm_api_ms', 0.0):.2f} ms)"
+        )
     if r["top_kernels"]:
         lines.append("\nTop Kernels:")
         for k in r["top_kernels"][:5]:
@@ -445,6 +558,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-eager-launches", type=int, default=None)
     ap.add_argument("--no-require-graph", action="store_true")
     ap.add_argument("--min-gpu-busy-pct", type=float, default=None)
+    ap.add_argument("--arch", default=None, help="Optional GPU arch override (e.g. sm_89)")
+    ap.add_argument("--max-host-register-ms", type=float, default=None)
+    ap.add_argument("--max-vmm-handles", type=int, default=None)
+    ap.add_argument("--max-load-and-capture-ms", type=float, default=None)
+    ap.add_argument("--strict-startup", action="store_true")
     ap.add_argument("--baseline", default=None)
     ap.add_argument("--save-baseline", default=None)
     ap.add_argument("--max-regress-pct", type=float, default=3.0)
@@ -469,6 +587,11 @@ def main(argv: list[str] | None = None) -> int:
             max_eager_launches=a.max_eager_launches,
             require_graph=not a.no_require_graph,
             min_gpu_busy_pct=a.min_gpu_busy_pct,
+            arch=a.arch,
+            max_host_register_ms=a.max_host_register_ms,
+            max_vmm_handles=a.max_vmm_handles,
+            max_load_and_capture_ms=a.max_load_and_capture_ms,
+            strict_startup=a.strict_startup,
         )
         diff: dict[str, Any] | None = None
         if a.baseline:

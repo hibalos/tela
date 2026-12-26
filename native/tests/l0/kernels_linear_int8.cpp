@@ -1,9 +1,9 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
-#include "int8_oracle.h"
+#include "common/int8_oracle.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <algorithm>
 #include <cmath>
@@ -263,21 +263,31 @@ void test_quantize_norm_emit(Rng& rng) {
     const std::size_t bytes = linear::coded_bytes(linear::Format::int8, linear::Input::plain, c.count, c.cols);
     DeviceBuf<std::uint8_t> fused(bytes), unfused(bytes);
 
+    const auto compare_coded = [&](const linear::Coded& ca, const linear::Coded& cb) {
+      const auto a_codes = test_gpu::download_vec<std::int8_t>(ca.codes, sz(c.count, c.cols));
+      const auto b_codes = test_gpu::download_vec<std::int8_t>(cb.codes, sz(c.count, c.cols));
+      const auto a_scale = test_gpu::download_vec<float>(ca.scale, sz(c.count));
+      const auto b_scale = test_gpu::download_vec<float>(cb.scale, sz(c.count));
+      return test_gpu::count_diff_bytes(a_codes.data(), b_codes.data(), a_codes.size()) +
+             test_gpu::count_diff_bytes(a_scale.data(), b_scale.data(), a_scale.size() * sizeof(float));
+    };
+
     linear::Norm cfg{.weight = weight.ptr, .eps = k_eps, .shift = shift, .scale = scale, .stride = stride,
                      .ranges = ranges.ptr, .count = int(range_host.size())};
     if (c.has_residual) cfg.residual = linear::Residual{.y = y.ptr, .gate = gate};
-    linear::int8::quantize_norm(cfg, h_fused.ptr, c.begin, c.count, c.cols, fused.ptr, 0, normed_got.ptr);
+    const linear::Coded c_fused =
+        linear::int8::quantize_norm(cfg, h_fused.ptr, c.begin, c.count, c.cols, fused.ptr, 0, normed_got.ptr);
 
     if (c.cols <= 6144) {
       DeviceBuf<__nv_bfloat16> normed_ref(sz(c.rows, c.cols));
       if (c.has_residual) norm::gate(h_unfused.ptr, y.ptr, gate, stride, ranges.ptr, int(range_host.size()), c.cols, 0);
       norm::modulate(h_unfused.ptr, weight.ptr, k_eps, shift, scale, stride, ranges.ptr, int(range_host.size()), c.cols,
                      normed_ref.ptr, 0);
-      linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain,
-                       normed_ref.ptr + sz(c.begin, c.cols), c.count, c.cols, unfused.ptr, 0);
+      const linear::Coded c_unfused =
+          linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain,
+                           normed_ref.ptr + sz(c.begin, c.cols), c.count, c.cols, unfused.ptr, 0);
       CUDA_CHECK(cudaDeviceSynchronize());
-      const auto a = fused.download(), b = unfused.download();
-      const std::size_t code_diffs = test_gpu::count_diff_bytes(a.data(), b.data(), a.size());
+      const std::size_t code_diffs = compare_coded(c_fused, c_unfused);
       const auto nr = normed_ref.download(), ng = normed_got.download();
       const std::size_t norm_diffs =
           test_gpu::count_diff_bytes(ng.data(), nr.data() + sz(c.begin, c.cols), ng.size() * sizeof(__nv_bfloat16));
@@ -286,11 +296,10 @@ void test_quantize_norm_emit(Rng& rng) {
       require(code_diffs == 0, "quantize_norm(EmitNorm): coded bytes differ from unfused");
       require(norm_diffs == 0, "quantize_norm(EmitNorm): emitted norm_out differs from norm::modulate");
     } else {
-      linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain, normed_got.ptr, c.count, c.cols,
-                       unfused.ptr, 0);
+      const linear::Coded c_unfused = linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain,
+                                                       normed_got.ptr, c.count, c.cols, unfused.ptr, 0);
       CUDA_CHECK(cudaDeviceSynchronize());
-      const auto a = fused.download(), b = unfused.download();
-      const std::size_t code_diffs = test_gpu::count_diff_bytes(a.data(), b.data(), a.size());
+      const std::size_t code_diffs = compare_coded(c_fused, c_unfused);
       const auto ng = normed_got.download();
       std::vector<double> ref(sz(c.count, c.cols)), got(sz(c.count, c.cols));
       for (int i = 0; i < c.count; ++i) {
@@ -421,6 +430,84 @@ void test_swiglu_quant_branches(Rng& rng, bool fast) {
   }
 }
 
+void test_direct_gemm_swizzle_parity(Rng& rng, bool fast) {
+  struct Nk {
+    int n, k;
+  };
+  const std::vector<Nk> shapes = fast ? std::vector<Nk>{{1536, 1536}}
+                                      : std::vector<Nk>{{1536, 1536}, {8960, 1536}, {1536, 8960}, {8960, 8960}};
+  const std::vector<int> ms = fast ? std::vector<int>{1, 129, 8192, 8487}
+                                   : std::vector<int>{1, 127, 128, 129, 4715, 8191, 8192, 8193, 8487, 9430};
+  const int max_m = *std::max_element(ms.begin(), ms.end());
+
+  int cases_checked = 0;
+  for (const Nk& nk : shapes) {
+    Weights weights(rng, nk.n, nk.k);
+    for (int r = 0; r < nk.n; ++r) {
+      const double exp_pow = -4.0 + 5.0 * (double(r % 17) / 16.0);
+      weights.scale[sz(r)] = static_cast<float>(std::pow(10.0, exp_pow) * (0.5 + rng.uniform()) * 1e-1);
+    }
+    weights.device_scale.upload(weights.scale);
+
+    const auto x_full = test_gpu::rand_outlier_rows(rng, max_m, nk.k, 1.0, 0, true);
+    const auto bias_host = test_gpu::rand_bf16_g4(rng, sz(nk.n), 5.0);
+    const DeviceBuf<__nv_bfloat16> x_dev(x_full);
+    const DeviceBuf<__nv_bfloat16> bias_dev(bias_host);
+    DeviceBuf<std::uint8_t> cm(linear::coded_bytes(linear::Format::int8, linear::Input::plain, max_m, nk.k));
+    DeviceBuf<__nv_bfloat16> y4(sz(max_m, nk.n));
+    DeviceBuf<__nv_bfloat16> y8(sz(max_m, nk.n));
+
+    for (int m : ms) {
+      const linear::Coded coded = linear::int8::quantize(linear::Input::plain, x_dev.ptr, m, nk.k, cm.ptr, 0);
+      for (bool use_bias : {false, true}) {
+        const linear::Weight wv = weights.view(use_bias ? bias_dev.ptr : nullptr);
+        linear::int8::multiply(coded, wv, y4.ptr, 0, linear::int8::Swizzle::s4);
+        linear::int8::multiply(coded, wv, y8.ptr, 0, linear::int8::Swizzle::s8);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        const std::size_t elems = sz(m, nk.n);
+        const auto h4 = test_gpu::download_vec<__nv_bfloat16>(y4.ptr, elems);
+        const auto h8 = test_gpu::download_vec<__nv_bfloat16>(y8.ptr, elems);
+        double max_abs = 0.0;
+        std::size_t diffs = 0;
+        for (std::size_t i = 0; i < elems; ++i) {
+          std::uint16_t b4 = 0, b8 = 0;
+          std::memcpy(&b4, &h4[i], sizeof(b4));
+          std::memcpy(&b8, &h8[i], sizeof(b8));
+          if (b4 != b8) {
+            ++diffs;
+            max_abs = std::max(max_abs, std::fabs(double(__bfloat162float(h4[i])) - double(__bfloat162float(h8[i]))));
+          }
+        }
+        require(diffs == 0 && max_abs == 0.0,
+                "Swizzle<4> vs Swizzle<8> mismatch for M=" + std::to_string(m) + " N=" + std::to_string(nk.n) +
+                    " K=" + std::to_string(nk.k) + " bias=" + std::to_string(int(use_bias)) +
+                    " diffs=" + std::to_string(diffs) + " max_abs=" + std::to_string(max_abs));
+
+        const int sample_n = std::min(m, 4);
+        std::vector<std::vector<double>> rows;
+        std::vector<double> got;
+        for (int i = 0; i < sample_n; ++i) {
+          const int r = static_cast<int>(std::int64_t(i) * m / sample_n);
+          rows.push_back(test_gpu::to_f64(x_full.data() + sz(r, nk.k), sz(nk.k)));
+          for (int c = 0; c < nk.n; ++c) got.push_back(test_gpu::scalar_f64(h4[sz(r, nk.n) + sz(c)]));
+        }
+        const auto ref = oracle::products(rows, weights.codes.data(), weights.scale.data(), nk.n, nk.k,
+                                          use_bias ? test_gpu::to_f64(bias_host.data(), bias_host.size())
+                                                   : std::vector<double>{});
+        const double ours = check::rel_l2(got, ref.exact);
+        const double floor = check::rel_l2(ref.floor, ref.exact);
+        require(ours <= k_floor_margin * std::max(floor, 1e-6),
+                "Swizzle<4> oracle drift for M=" + std::to_string(m) + " N=" + std::to_string(nk.n) +
+                    " K=" + std::to_string(nk.k) + " ours=" + std::to_string(ours) +
+                    " floor=" + std::to_string(floor));
+        ++cases_checked;
+      }
+    }
+  }
+  std::printf("  swizzle_parity: %d cases exact (Swizzle<4> == Swizzle<8>, max_abs=0.0)\n", cases_checked);
+}
+
 void test_fast_shapes(Rng& rng) {
   const Shape fast_shapes[] = {
       {"fast_plain", 256, 512, false},
@@ -467,11 +554,13 @@ int main(int argc, char** argv) {
       test_fast_shapes(rng);
       test_quantize_norm_emit(rng);
       test_swiglu_quant_branches(rng, true);
+      test_direct_gemm_swizzle_parity(rng, true);
       return;
     }
     test_weight_round_trip(rng);
     test_bias(rng);
     test_direct_gemm_narrow(rng);
+    test_direct_gemm_swizzle_parity(rng, false);
     test_quantize_norm_emit(rng);
     test_swiglu_quant_branches(rng, false);
     const std::uint64_t hash = lock_case();

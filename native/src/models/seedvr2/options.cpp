@@ -1,5 +1,6 @@
 #include "models/seedvr2/options.h"
 
+#include "engine/upscaler_lifecycle.h"
 #include "models/common/quantize.h"
 
 #include <algorithm>
@@ -15,18 +16,6 @@ namespace fs = std::filesystem;
 using parse::ascii_lower;
 using parse::fail;
 using parse::number;
-
-std::string detect_prefix(const Safetensors& st) {
-  for (const char* pfx : {"", "model.diffusion_model.", "diffusion_model."}) {
-    const std::string p(pfx);
-    const bool has_core = st.has(p + "vid_in.proj.weight") && st.has(p + "positive_conditioning") &&
-                          st.has(p + "negative_conditioning");
-    const bool has_blk0 =
-        st.has(p + "blocks.0.attn.proj_qkv.vid.weight") || st.has(p + "blocks.0.attn.proj_qkv.all.weight");
-    if (has_core && has_blk0) return p;
-  }
-  return "\x01";
-}
 
 [[noreturn]] void bad_ckpt(const Safetensors& st, const std::string& msg) {
   throw parse::ValidationError(st.path().string() + ": " + msg, "upscaler");
@@ -46,8 +35,12 @@ ColorFixKind parse_color_fix(std::string_view value) {
 std::span<const engine::OptionDef> option_defs() noexcept { return {}; }
 
 std::optional<ArchConfig> probe_arch(const Safetensors& st) {
-  const std::string pfx = detect_prefix(st);
-  if (pfx == "\x01") return std::nullopt;
+  static constexpr std::string_view k_req[] = {"vid_in.proj.weight", "positive_conditioning", "negative_conditioning"};
+  static constexpr std::string_view k_blk0[] = {
+      "blocks.0.attn.proj_qkv.vid.weight", "blocks.0.attn.proj_qkv.all.weight"};
+  const std::optional<std::string> pfx_opt = quant::detect_safetensors_prefix(st, k_req, k_blk0);
+  if (!pfx_opt) return std::nullopt;
+  const std::string& pfx = *pfx_opt;
 
   ArchConfig cfg;
   cfg.prefix = pfx;
@@ -150,12 +143,10 @@ std::optional<ArchConfig> probe_arch(const Safetensors& st) {
   return cfg;
 }
 
-std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
-  const auto arch = probe_arch(st);
-  if (!arch) return std::nullopt;
+engine::ModelSpec probe_model_spec(const ArchConfig& arch) noexcept {
   engine::ModelSpec ms;
   ms.family = "seedvr2";
-  ms.total_blocks = arch->depth;
+  ms.total_blocks = arch.depth;
   ms.spatial_multiple = 16;
   ms.latent_channels = k_latent_channels;
   ms.default_fps = 0.f;
@@ -167,23 +158,22 @@ std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
   return ms;
 }
 
+std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
+  const auto arch = probe_arch(st);
+  if (!arch) return std::nullopt;
+  return probe_model_spec(*arch);
+}
+
 Options parse(const engine::Options& base) {
   Options opts;
   if (base.steps > 0) opts.steps = base.steps;
   if (base.cfg_scale > 0.f) opts.cfg = base.cfg_scale;
-  if (base.overrides.weights) {
-    const linear::Format wf = *base.overrides.weights;
-    if (wf == linear::Format::int8 || wf == linear::Format::bf16) opts.quant = wf;
-  }
+  const engine::upscaler::CommonOptions common = engine::upscaler::parse_common_options(base);
+  opts.quant = common.quant;
   if (!base.upscaler) return opts;
-
+  opts.vae = common.vae;
+  if (common.scale) opts.scale = *common.scale;
   const engine::UpscalerSpec& us = *base.upscaler;
-  opts.vae = us.vae;
-  if (us.scale) {
-    if (!std::isfinite(*us.scale) || *us.scale <= 0.f || *us.scale > 8.f)
-      fail("upscaler", std::to_string(*us.scale), "scale must be in (0, 8]");
-    opts.scale = *us.scale;
-  }
 
   for (const auto& [k, v] : us.params) {
     if (k == "color-fix") {
@@ -262,14 +252,7 @@ fs::path resolve_vae_path(const engine::Options& base, const Options& opts, bool
 }
 
 void validate(const engine::Options& base) {
-  if (!base.loras.empty())
-    throw parse::ValidationError("seedvr2: --lora is not supported", "lora");
-  if (!base.extra.empty())
-    throw parse::ValidationError("seedvr2: unsupported extra option '" + base.extra.front() + "'");
-  if (base.overrides.weights && *base.overrides.weights != linear::Format::int8 &&
-      *base.overrides.weights != linear::Format::bf16) {
-    throw parse::ValidationError("seedvr2: --quant dit only supports int8 or bf16", "quant");
-  }
+  engine::upscaler::validate_common_options(base, "seedvr2");
 
   const Options opts = parse(base);
   if (!base.checkpoint.empty()) {

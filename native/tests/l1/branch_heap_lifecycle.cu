@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
@@ -8,7 +8,7 @@
 #include "models/h3/layout.h"
 #include "models/h3/lora_policy.h"
 #include "plan/plan.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

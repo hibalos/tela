@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/banner.h"
@@ -266,9 +267,8 @@ inline void probe_gpu_device(DoctorReport& r, int device) {
   r.gpu_name = parse::clean_gpu_name(prop.name);
   r.cc = prop.major * 10 + prop.minor;
   r.unified_memory = (prop.integrated != 0);
-  std::size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) r.vram_free_bytes = free_b, r.vram_total_bytes = total_b;
-  else (void)cudaGetLastError();
+  if (const auto info = cuda::try_device_vram_info(device))
+    r.vram_free_bytes = info->free_bytes, r.vram_total_bytes = info->total_bytes;
   (void)cudaDriverGetVersion(&r.driver_version);
   (void)cudaRuntimeGetVersion(&r.runtime_version);
 

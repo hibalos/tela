@@ -1,10 +1,10 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <algorithm>
 #include <cmath>

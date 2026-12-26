@@ -98,11 +98,10 @@ class Engine {
   CholeskyResult cholesky_upper_ul_f64(const double* h_dev, double* u_dev, int k, double base_damping,
                                        cudaStream_t stream);
   void trtri_upper_f64(double* u_inout, int k, cudaStream_t stream);
-  void invert_spd_f64(const double* h_dev, double* hinv_dev, double* l_out, int k, double base_damping,
-                      CholeskyResult& info, cudaStream_t stream);
+  void ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, double* c, int ldc, int m, int n, int k,
+                      double alpha, double beta, bool a_upper_tri, bool b_upper_tri, cudaStream_t stream);
 
   double residual_cholesky_lower_f64(const double* h_damped_dev, const double* l_dev, int k, cudaStream_t stream);
-  double residual_inverse_f64(const double* h_damped_dev, const double* hinv_dev, int k, cudaStream_t stream);
 
   Int4LayerOut calibrate_int4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
                                     int k, const Int4Config& cfg, cudaStream_t stream);
@@ -117,8 +116,6 @@ class Engine {
 
  private:
   void ozaki_syrk_sub_lower_f64(int m, int bs, double* a22_base, int ld_a, cudaStream_t stream);
-  void ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, double* c, int ldc, int m, int n, int k,
-                      double alpha, double beta, bool a_upper_tri, bool b_upper_tri, cudaStream_t stream);
   bool factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, float* uinv_out_f32, int k, cudaStream_t stream);
   bool prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n, int k,
                              int grp, double damping, float smooth_alpha, float smooth_min, float smooth_max,

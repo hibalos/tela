@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/admission.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
 
@@ -13,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -21,19 +23,26 @@
 
 namespace tela {
 
-class PinnedUploader;
+namespace cuda {
 
-struct PinBudget {
-  std::size_t span_bytes = 0, headroom_bytes = 0, pinned_bytes = 0, pin_limit_bytes = 0;
-  os::HostMemInfo mem{};
-  os::HostRangeResidency residency{};
-  bool is_reserved = false;
+inline constexpr std::size_t k_pin_slice_bytes = std::size_t(2) << 30;
+inline constexpr std::size_t k_pin_max_slices = 16;
+
+struct PinSlice { std::size_t offset_bytes = 0, bytes = 0; };
+
+std::vector<PinSlice> plan_pin_slices(std::size_t total_bytes, std::size_t page_bytes,
+                                      std::size_t slice_bytes = k_pin_slice_bytes,
+                                      std::size_t max_slices = k_pin_max_slices);
+
+struct SlicedPinnedHost {
+  static bool register_slices(std::byte* base, std::size_t span_bytes, unsigned flags,
+                              std::vector<PinSlice>& out_slices, std::vector<void*>* out_dev_ptrs = nullptr) noexcept;
+  static void unregister_slices(std::byte* base, std::vector<PinSlice>& slices) noexcept;
 };
 
-enum class PinPlan : std::uint8_t { ok, trim_ws, low_host_ram, pin_limit };
-PinPlan check_pin_budget(const PinBudget& b) noexcept;
-PinPlan reserve_pin_budget(std::atomic<std::size_t>& total_pinned, PinBudget b) noexcept;
-void release_pin_budget(std::atomic<std::size_t>& total_pinned, std::size_t span_bytes) noexcept;
+}  // namespace cuda
+
+class PinnedUploader;
 
 struct RingWindow {
   int count = 0;
@@ -186,7 +195,7 @@ class Pinned {
    private:
     Pinned* buf_ = nullptr;
   };
-  explicit Pinned(std::size_t bytes, std::size_t headroom_bytes = 0);
+  explicit Pinned(std::size_t bytes, std::size_t headroom_bytes = 0, const char* perf_key = "host_pin_pageable");
   ~Pinned() noexcept;
   Pinned(const Pinned&) = delete;
   Pinned& operator=(const Pinned&) = delete;
@@ -219,12 +228,17 @@ class Pinned {
   std::size_t size_ = 0;
   std::byte* pinned_base_ = nullptr;
   std::size_t pinned_bytes_ = 0;
+  std::vector<cuda::PinSlice> pinned_slices_;
+  std::vector<std::pair<std::size_t, std::size_t>> committed_ranges_;
+  admission::Ledger::Grant commit_grant_;
+  admission::Ledger::Grant pin_grant_;
   bool is_pinned_ = false;
   bool is_reserved_ = false;
 };
 
-inline std::unique_ptr<Pinned> try_pin(std::size_t bytes, std::size_t headroom_bytes = 0) {
-  return bytes > 0 ? std::make_unique<Pinned>(bytes, headroom_bytes) : nullptr;
+inline std::unique_ptr<Pinned> try_pin(std::size_t bytes, std::size_t headroom_bytes = 0,
+                                       const char* perf_key = "host_pin_pageable") {
+  return bytes > 0 ? std::make_unique<Pinned>(bytes, headroom_bytes, perf_key) : nullptr;
 }
 
 struct Pieces {
@@ -325,9 +339,11 @@ class Ring {
   std::byte* device_;
   cudaStream_t compute_;
   std::vector<gpu::Event> copied_, freed_;
+  std::vector<std::uint8_t> pending_release_;
   gpu::Stream copy_;
   std::exception_ptr issue_error_;
   int dev_ = 0;
+  bool copy_dirty_ = false;
   std::unique_ptr<RingFeeder> feeder_;
   void upload_piece(int piece);
   void issue();

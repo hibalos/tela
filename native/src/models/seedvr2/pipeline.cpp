@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
@@ -9,9 +10,11 @@
 #include "core/perf.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
+#include "engine/upscaler_lifecycle.h"
 #include "models/common/fit.h"
 #include "models/common/sampler.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
+#include "gpu/profile.h"
 #include "models/seedvr2/config.h"
 #include "models/seedvr2/dit.h"
 #include "models/seedvr2/kernels/color_fix.h"
@@ -43,6 +46,8 @@ using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
 
+namespace upscaler = engine::upscaler;
+
 int pick_auto_batch_frames(int t_lat, int h_lat, int w_lat, int dim, std::size_t usable_bytes) noexcept {
   const int t_pixel = 4 * (t_lat - 1) + 1;
   const std::size_t tok_per_frame = std::size_t(h_lat / 2) * std::size_t(w_lat / 2);
@@ -54,49 +59,14 @@ int pick_auto_batch_frames(int t_lat, int h_lat, int w_lat, int dim, std::size_t
   return std::min(t_pixel, 4 * (clamped_lat - 1) + 1);
 }
 
-enum class WeightAction : std::uint8_t { keep, rebudget, reload };
-
-struct ConfigurePlan {
-  WeightAction action = WeightAction::reload;
-  int device = 0;
-  fs::path ckpt_path;
-  fs::path vae_path;
-  fs::path spill_dir;
-  ArchConfig arch{};
-  linear::Format target_format = linear::Format::bf16;
-  Options opts{};
-  std::size_t vram_budget_bytes = 0;
-  plan::CudaGraph cuda_graph = plan::CudaGraph::auto_;
-  bool is_oneshot = false;
-};
-
 class SeedVr2Pipeline final : public engine::Pipeline {
  public:
   SeedVr2Pipeline() = default;
-  ~SeedVr2Pipeline() noexcept override { release_vram_impl(nullptr); }
+  ~SeedVr2Pipeline() noexcept override { upscaler::release_stage_vram(state_.cfg.device, dit_, vae_, nullptr); }
 
-  engine::ModelSpec spec() const override {
-    engine::ModelSpec ms;
-    ms.family = "seedvr2";
-    ms.total_blocks = arch_.depth;
-    ms.spatial_multiple = 16;
-    ms.latent_channels = k_latent_channels;
-    ms.default_fps = 0.f;
-    ms.supports_video = true;
-    ms.supports_audio = false;
-    ms.requires_prompt = false;
-    ms.is_upscaler = true;
-    ms.supports_image = true;
-    return ms;
-  }
+  engine::ModelSpec spec() const override { return probe_model_spec(arch_); }
 
-  engine::RenderMeta meta() const override {
-    engine::RenderMeta m;
-    m.family = "seedvr2";
-    m.model = ckpt_path_.empty() ? "seedvr2" : ckpt_path_.filename().string();
-    m.quant = (target_format_ == linear::Format::int8) ? "int8" : "bf16";
-    return m;
-  }
+  engine::RenderMeta meta() const override { return upscaler::build_render_meta("seedvr2", state_); }
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override {
     cancel_flag_ = flag;
@@ -109,15 +79,9 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     (void)fn;
     (void)ctx;
 
-    ConfigurePlan plan;
-    plan.device = base.device;
-    plan.ckpt_path = base.checkpoint;
-    plan.opts = parse(base);
-    plan.vae_path = resolve_vae_path(base, plan.opts);
-    plan.spill_dir = base.has_explicit_spill_dir ? base.spill_dir : parse::default_spill_dir();
-    plan.vram_budget_bytes = base.vram_budget_bytes;
-    plan.cuda_graph = base.cuda_graph.value_or(plan::CudaGraph::auto_);
-    plan.is_oneshot = base.is_oneshot;
+    upscaler::Config plan = upscaler::make_config(base, linear::Format::bf16);
+    const Options plan_opts = parse(base);
+    plan.vae_path = resolve_vae_path(base, plan_opts);
 
     if (plan.ckpt_path.empty()) throw parse::ValidationError("seedvr2: checkpoint path is empty", "upscaler");
     if (plan.vae_path.empty())
@@ -125,86 +89,30 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
     auto dit_st = std::make_shared<const Safetensors>(plan.ckpt_path);
     const auto arch_opt = probe_arch(*dit_st);
-    if (!arch_opt) throw parse::ValidationError(plan.ckpt_path.string() + ": not a SeedVR2 checkpoint", "upscaler");
-    plan.arch = *arch_opt;
-    plan.target_format = resolve_weight_format(plan.arch, plan.opts);
+    if (!arch_opt)
+      throw parse::ValidationError(parse::utf8_from_path(plan.ckpt_path) + ": not a SeedVR2 checkpoint", "upscaler");
+    const ArchConfig plan_arch = *arch_opt;
+    plan.target_format = resolve_weight_format(plan_arch, plan_opts);
 
     const Safetensors vae_st(plan.vae_path);
     if (!vae_st.has("encoder.conv_in.weight") || !vae_st.has("decoder.conv_out.weight"))
-      throw parse::ValidationError(plan.vae_path.string() + ": not a valid SeedVR2 EMA VAE checkpoint", "upscaler");
+      throw parse::ValidationError(parse::utf8_from_path(plan.vae_path) + ": not a valid SeedVR2 EMA VAE checkpoint",
+                                   "upscaler");
 
-    if (configured_ && plan.device == device_ && plan.ckpt_path == ckpt_path_ && plan.vae_path == vae_path_ &&
-        plan.arch == arch_ && plan.target_format == target_format_) {
-      plan.action = (plan.vram_budget_bytes == vram_budget_bytes_) ? WeightAction::keep : WeightAction::rebudget;
-    } else {
-      plan.action = WeightAction::reload;
-    }
-
-    gpu::DeviceGuard dg(plan.device);
-    if (plan.action == WeightAction::keep) {
-      opts_ = plan.opts;
-      cuda_graph_ = plan.cuda_graph;
-      is_oneshot_ = plan.is_oneshot;
-      spill_dir_ = plan.spill_dir;
-      return;
-    }
-
-    if (plan.action == WeightAction::rebudget) {
-      if (dit_.is_loaded()) dit_.rebudget(plan.vram_budget_bytes, stream);
-      vram_budget_bytes_ = plan.vram_budget_bytes;
-      opts_ = plan.opts;
-      cuda_graph_ = plan.cuda_graph;
-      is_oneshot_ = plan.is_oneshot;
-      spill_dir_ = plan.spill_dir;
-      return;
-    }
-
-    release_vram_impl(stream);
-    configured_ = false;
-    bool committed = false;
-    ScopeGuard rollback([&] {
-      if (!committed) {
-        release_vram_impl(stream);
-        configured_ = false;
-      }
-    });
-
-    device_ = plan.device;
-    dit_.set_device(device_);
-    vae_.set_device(device_);
-    dit_.set_cancel_flag(cancel_flag_);
-    vae_.set_cancel_flag(cancel_flag_);
-
-    const std::size_t usable = vram::usable_bytes_or_fallback(device_, 0, plan.vram_budget_bytes);
     const std::size_t elem_bytes = (plan.target_format == linear::Format::int8) ? 1u : 2u;
-    const std::size_t mlp_mult = (plan.arch.mlp_kind == MlpKind::swiglu) ? 3u : 2u;
+    const std::size_t mlp_mult = (plan_arch.mlp_kind == MlpKind::swiglu) ? 3u : 2u;
     const std::size_t per_blk =
-        2u * (4u * std::size_t(plan.arch.dim) * plan.arch.dim + mlp_mult * std::size_t(plan.arch.dim) * plan.arch.mlp_hidden) *
+        2u * (4u * std::size_t(plan_arch.dim) * plan_arch.dim +
+              mlp_mult * std::size_t(plan_arch.dim) * plan_arch.mlp_hidden) *
         elem_bytes;
-    const std::size_t est_dit_bytes = std::size_t(plan.arch.depth) * per_blk + (std::size_t(512) << 20);
-    const bool eager_dit = !plan.is_oneshot && usable >= est_dit_bytes + (std::size_t(1536) << 20);
-    if (eager_dit) {
-      dit_.load(dit_st, plan.arch, plan.target_format, plan.vram_budget_bytes, plan.spill_dir, stream);
-    }
-
-    ckpt_path_ = std::move(plan.ckpt_path);
-    vae_path_ = std::move(plan.vae_path);
-    spill_dir_ = std::move(plan.spill_dir);
-    gpu_name_ = gpu::device_name(device_);
-    cc_ = profile.facts.cc;
-    arch_ = plan.arch;
-    target_format_ = plan.target_format;
-    opts_ = plan.opts;
-    vram_budget_bytes_ = plan.vram_budget_bytes;
-    cuda_graph_ = plan.cuda_graph;
-    is_oneshot_ = plan.is_oneshot;
-    configured_ = true;
-    committed = true;
+    const std::size_t eager_need = std::size_t(plan_arch.depth) * per_blk + (std::size_t(2048) << 20);
+    upscaler::apply_configure(state_, arch_, opts_, dit_, vae_, cancel_flag_, dit_st, plan, plan_arch, plan_opts,
+                              eager_need, profile, stream);
   }
 
   engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
-    if (!configured_) throw std::runtime_error("seedvr2: pipeline is not configured");
-    gpu::DeviceGuard dg(device_);
+    if (!state_.configured) throw std::runtime_error("seedvr2: pipeline is not configured");
+    gpu::DeviceGuard dg(state_.cfg.device);
     throw_if_cancelled(cancel_flag_);
 
     const engine::MediaInputView media = engine::require_media_input(in, "seedvr2");
@@ -214,35 +122,25 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     const int w_in = media.width;
     const float in_fps = media.fps;
 
-    const int target_h =
-        (in.height > 0) ? in.height : std::max(2, static_cast<int>(std::llround(double(h_in) * opts_.scale)));
-    const int target_w =
-        (in.width > 0) ? in.width : std::max(2, static_cast<int>(std::llround(double(w_in) * opts_.scale)));
-    if (target_h < 2 || target_w < 2)
-      throw parse::ValidationError("seedvr2: target dimensions must be at least 2x2");
+    const auto [target_h, target_w] = upscaler::resolve_target_dims(
+        in.height, in.width, std::max(2, static_cast<int>(std::llround(double(h_in) * opts_.scale))),
+        std::max(2, static_cast<int>(std::llround(double(w_in) * opts_.scale))), "seedvr2");
 
     const auto t_total0 = Clock::now();
     engine::RenderResult res{};
     std::size_t peak_vram = 0;
-    auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes(device_)); };
+    auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes(state_.cfg.device)); };
 
-    const int out_h = (t_in > 1) ? (target_h & ~1) : target_h;
-    const int out_w = (t_in > 1) ? (target_w & ~1) : target_w;
+    const auto [out_h, out_w] = upscaler::round_output_dims(target_h, target_w, t_in, "seedvr2");
     const std::size_t resized_bytes = os::checked_rgb_bytes(t_in, target_h, target_w);
     const std::size_t out_bytes = os::checked_rgb_bytes(t_in, out_h, out_w);
     constexpr std::size_t k_max_sz = std::numeric_limits<std::size_t>::max();
     const std::size_t dec_f32_bytes =
         (resized_bytes > k_max_sz / sizeof(float)) ? k_max_sz : (resized_bytes * sizeof(float));
-    os::require_host_ram(vram::sat_add(vram::sat_add(resized_bytes, dec_f32_bytes), out_bytes),
-                         "seedvr2 materialized clip");
-    engine::ProgressMeta pm{
-        .gpu_name = gpu_name_.empty() ? nullptr : gpu_name_.c_str(),
-        .quant = (target_format_ == linear::Format::int8) ? "INT8" : "BF16",
-        .cc = cc_,
-        .resident_blocks = dit_.is_loaded() ? dit_.resident_blocks() : arch_.depth,
-        .total_blocks = arch_.depth,
-        .vram_budget = vram_budget_bytes_,
-    };
+    gpu::require_host_memory(vram::sat_add(vram::sat_add(resized_bytes, dec_f32_bytes), out_bytes),
+                             "seedvr2 materialized clip");
+    engine::ProgressMeta pm =
+        upscaler::make_progress_meta(state_, dit_.is_loaded() ? dit_.resident_blocks() : arch_.depth, arch_.depth);
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     const std::vector<std::uint8_t> resized_u8 = tela::vae::fit_frames(src_rgb, t_in, w_in, h_in, target_w, target_h);
@@ -252,23 +150,18 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     const int h_lat = h_pad / 8;
     const int w_lat = w_pad / 8;
 
-    const Safetensors vae_st(vae_path_);
+    const Safetensors vae_st(state_.cfg.vae_path);
     const std::size_t enc_need = vram::sat_add(vae_st.total_bytes(), std::size_t(1) << 30);
-    if (dit_.is_loaded() && (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < enc_need)) {
-      if (is_oneshot_ || os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
-        dit_.release_vram();
-      else if (dit_.free_vram(stream))
-        perf::state().record_heap_park("vae_vram");
-    }
+    upscaler::evict_or_park_dit_for_vae(dit_, state_, enc_need, stream);
     const auto t_enc0 = Clock::now();
     vae_.load_encoder(vae_st, stream);
     bool enc_tiled = false;
     const std::vector<float> z_cond =
         vae_.encode(resized_u8.data(), t_in, target_h, target_w, opts_.tile_size, opts_.tile_overlap,
-                    vram_budget_bytes_, stream, &enc_tiled);
+                    state_.cfg.vram_budget_bytes, stream, &enc_tiled);
     sample_peak();
-    if (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) <
-                           vram::sat_add(dit_.host_bytes(), std::size_t(512) << 20))
+    if (state_.cfg.is_oneshot || vram::usable_bytes(state_.cfg.device, 0, state_.cfg.vram_budget_bytes) <
+                                     vram::sat_add(dit_.host_bytes(), std::size_t(512) << 20))
       vae_.release_vram();
     else
       vae_.release_encoder();
@@ -278,20 +171,14 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     throw_if_cancelled(cancel_flag_);
-    if (!dit_.is_loaded()) {
-      const auto t_load0 = Clock::now();
-      auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
-      dit_.load(std::move(dit_st), arch_, target_format_, vram_budget_bytes_, spill_dir_, stream);
-      res.restore_ms += elapsed_ms(t_load0);
-      sample_peak();
-    }
+    if (upscaler::ensure_dit_loaded(dit_, state_, arch_, res.restore_ms, stream)) sample_peak();
     pm.resident_blocks = dit_.resident_blocks();
     const int streamed_blocks = arch_.depth - dit_.resident_blocks();
 
     const auto t_samp0 = Clock::now();
     pm.stage_ms = 0.0;
     emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
-    const std::size_t dit_avail = vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_);
+    const std::size_t dit_avail = vram::usable_bytes(state_.cfg.device, 0, state_.cfg.vram_budget_bytes);
     const int eff_batch = (opts_.batch_frames > 0) ? opts_.batch_frames
                                                    : pick_auto_batch_frames(t_lat, h_lat, w_lat, arch_.dim, dit_avail);
     int eff_overlap = 0;
@@ -348,29 +235,17 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         const float sigma_next = float(steps - k - 1) / float(steps);
         const float dt = sigma_next - sigma;
 
-        struct BlockCb {
-          tela_progress_fn fn;
-          void* ctx;
-          int step;
-          int steps;
-          int w, h, f;
-          const engine::ProgressMeta* pm;
-          cudaStream_t stream;
-        } bcb{fn, ctx, k, steps, out_w, out_h, t_in, &pm, stream};
-        auto on_blk = [](void* raw, int blk, int tot) {
-          auto* b = static_cast<BlockCb*>(raw);
-          emit_progress(b->fn, b->ctx, TELA_STAGE_BLOCK, b->step, b->steps, blk, tot, b->w, b->h, b->f, *b->pm,
-                        b->stream);
-        };
+        upscaler::BlockProgress bcb{fn, ctx, k, steps, out_w, out_h, t_in, &pm, stream};
 
         int same_len_chunks = 0;
         for (const TemporalChunk& other : chunks) same_len_chunks += (other.len == ch.len) ? 1 : 0;
         const int shape_calls = same_len_chunks * steps * (do_cfg ? 2 : 1);
-        dit_.forward(x_dev, cond_dev, v_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, false, cuda_graph_,
-                     vram_budget_bytes_, stream, fn ? +on_blk : nullptr, &bcb, shape_calls);
+        dit_.forward(x_dev, cond_dev, v_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, false, state_.cfg.cuda_graph,
+                     state_.cfg.vram_budget_bytes, stream, fn ? &upscaler::BlockProgress::on_block : nullptr, &bcb,
+                     shape_calls);
         if (do_cfg) {
-          dit_.forward(x_dev, cond_dev, v_neg_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, true, cuda_graph_,
-                       vram_budget_bytes_, stream, nullptr, nullptr, shape_calls);
+          dit_.forward(x_dev, cond_dev, v_neg_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, true, state_.cfg.cuda_graph,
+                       state_.cfg.vram_budget_bytes, stream, nullptr, nullptr, shape_calls);
           model::steps::cfg_combine(v_dev, v_neg_dev, opts_.cfg, chunk_elems, stream);
         }
         model::steps::linear(x_dev, v_dev, nullptr, nullptr, nullptr, chunk_elems, {1.0f, dt, 0.f, 0.f, 0.f}, stream);
@@ -422,32 +297,25 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     pm.dit_ms = res.sample_ms;
 
     const std::size_t dec_need = vram::sat_add(vae_st.total_bytes(), std::size_t(1536) << 20);
-    if (is_oneshot_) {
-      dit_.release_vram();
-    } else if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < dec_need) {
-      if (os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
-        dit_.release_vram();
-      else if (dit_.free_vram(stream))
-        perf::state().record_heap_park("vae_vram");
-    }
+    upscaler::evict_or_park_dit_for_vae(dit_, state_, dec_need, stream);
 
     throw_if_cancelled(cancel_flag_);
     const auto t_dec0 = Clock::now();
     pm.stage_ms = 0.0;
     emit_progress(fn, ctx, TELA_STAGE_DECODE_START, opts_.steps, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
-    os::require_host_ram(vram::sat_add(dec_f32_bytes, out_bytes), "seedvr2 decoded f32 + output frames");
+    gpu::require_host_memory(vram::sat_add(dec_f32_bytes, out_bytes), "seedvr2 decoded f32 + output frames");
     vae_.load_decoder(vae_st, stream);
     bool dec_tiled = false;
     std::vector<float> dec_f32 =
         vae_.decode(z_merged.data(), t_lat, h_lat, w_lat, t_in, target_h, target_w, opts_.tile_size, opts_.tile_overlap,
-                    vram_budget_bytes_, stream, &dec_tiled);
+                    state_.cfg.vram_budget_bytes, stream, &dec_tiled);
     sample_peak();
     vae_.release_vram();
 
     const std::size_t target_frame_elems = std::size_t(target_h) * target_w * 3;
     const std::size_t out_frame_bytes = std::size_t(out_h) * out_w * 3;
-    os::require_host_ram(out_bytes, "seedvr2 output frames");
+    gpu::require_host_memory(out_bytes, "seedvr2 output frames");
     res.frames.resize(out_bytes);
 
     const std::size_t cf_ws = color_fix::workspace_bytes(target_h, target_w, opts_.color_fix);
@@ -497,76 +365,27 @@ class SeedVr2Pipeline final : public engine::Pipeline {
       std::memcpy(res.frames.data() + std::size_t(f) * out_frame_bytes, out_u8_pin, out_frame_bytes);
     }
     sample_peak();
-    res.decode_ms = elapsed_ms(t_dec0);
-    res.frame_count = t_in;
-    res.width = out_w;
-    res.height = out_h;
-    res.fps = in_fps;
-    res.peak_bytes = peak_vram;
-
-    const double total_ms = elapsed_ms(t_total0);
-    pm.decode_ms = res.decode_ms;
-    pm.stage_ms = res.decode_ms;
-    emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
-    pm.stage_ms = total_ms;
-    emit_progress(fn, ctx, TELA_STAGE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
-    perf::state().emit({
-        .streamed_blocks = streamed_blocks,
-        .total_blocks = arch_.depth,
-        .cc = cc_,
-        .enc_ms = res.encode_ms,
-        .dit_ms = res.sample_ms,
-        .vae_ms = res.decode_ms,
-        .total_ms = total_ms,
-        .load_ms = res.restore_ms,
-        .peak_vram_bytes = peak_vram,
-    });
+    upscaler::finalize_render(res, pm, fn, ctx, t_total0, t_dec0, opts_.steps, arch_.depth, streamed_blocks, state_.cc,
+                              out_w, out_h, t_in, in_fps, peak_vram);
     return res;
   }
 
-  void free_vram(cudaStream_t stream) override {
-    gpu::DeviceGuard dg(device_);
-    if (stream) gpu::sync_setup(stream);
-    dit_.free_vram(stream);
-    vae_.release_vram();
-  }
+  void free_vram(cudaStream_t stream) override { upscaler::park_stage_vram(state_.cfg.device, dit_, vae_, stream); }
 
-  void release_vram(cudaStream_t stream) noexcept override { release_vram_impl(stream); }
+  void release_vram(cudaStream_t stream) noexcept override {
+    upscaler::release_stage_vram(state_.cfg.device, dit_, vae_, stream);
+  }
 
   std::size_t vram_mapped_bytes() const noexcept override {
     return dit_.vram_mapped_bytes() + vae_.encoder_weight_bytes() + vae_.decoder_weight_bytes();
   }
 
-  engine::ResidencyStatus residency_status() const noexcept override {
-    return {
-        .has_aux_stages = false,
-        .aux_tier = os::HostTier::none,
-        .host_resident_bytes = dit_.host_shadow_bytes(),
-        .spill_bytes = dit_.spill_bytes(),
-    };
-  }
+  engine::ResidencyStatus residency_status() const noexcept override { return upscaler::dit_residency_status(dit_); }
 
  private:
-  void release_vram_impl(cudaStream_t stream) noexcept {
-    gpu::NothrowDeviceGuard dg(device_);
-    if (stream) gpu::drain_teardown(stream);
-    dit_.release_vram();
-    vae_.release_vram();
-  }
-
-  int device_ = 0;
-  int cc_ = 0;
-  std::string gpu_name_;
-  bool configured_ = false;
-  fs::path ckpt_path_;
-  fs::path vae_path_;
-  fs::path spill_dir_;
+  upscaler::RuntimeState state_{};
   ArchConfig arch_{};
-  linear::Format target_format_ = linear::Format::bf16;
   Options opts_{};
-  std::size_t vram_budget_bytes_ = 0;
-  plan::CudaGraph cuda_graph_ = plan::CudaGraph::auto_;
-  bool is_oneshot_ = false;
   const std::atomic<bool>* cancel_flag_ = nullptr;
   SeedVr2Dit dit_;
   SeedVr2Vae vae_;

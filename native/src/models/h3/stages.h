@@ -236,7 +236,6 @@ struct Geometry {
   std::vector<AudioGeometry> standalone_audios;
   int target_audio_samples = 0;
 
-  bool has_guides() const noexcept { return !guides.empty(); }
   bool is_guide0_prompt_only() const noexcept { return !guides.empty() && guides[0].is_prompt_only; }
   bool has_any_vae_sheet() const noexcept {
     for (const SheetGeometry& sg : sheets)
@@ -417,11 +416,13 @@ class Codecs {
                                    AudioWindow audio_window = {}, bool lock_video = false) const;
   Decoded decode_latent(std::span<const float> video, int t, int h, int w,
                         std::span<const float> audio, int audio_t, float audio_scale,
-                        Arena& arena, cudaStream_t stream) const;
+                        Arena& arena, cudaStream_t stream, FrameSink* sink = nullptr,
+                        const std::atomic<bool>* cancel = nullptr) const;
   Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
                  AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {},
-                 bool lock_video = false) const;
+                 bool lock_video = false, FrameSink* sink = nullptr,
+                 const std::atomic<bool>* cancel = nullptr) const;
 
  private:
   friend class PrefetchGuard;

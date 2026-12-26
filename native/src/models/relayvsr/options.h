@@ -26,6 +26,7 @@ struct Options {
 std::span<const engine::OptionDef> option_defs() noexcept;
 std::optional<ArchConfig> probe_arch(const Safetensors& st);
 FlashConfig probe_flash_config(const Safetensors& st, int expected_upscale_factor);
+engine::ModelSpec probe_model_spec(const ArchConfig& arch) noexcept;
 std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st);
 Options parse(const engine::Options& base);
 linear::Format resolve_weight_format(const ArchConfig& arch, const Options& opts);

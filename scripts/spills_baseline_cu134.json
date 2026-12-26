@@ -3,7 +3,7 @@
   "note": "Known CUDA 13.4 hot spills blocked on Blackwell hardware, not code. CUDA 13.4 eliminated all 17 cu128 baseline spills and leaves 1 Blackwell sm_120 entry in fp4_dense_120a.cu.",
   "entries": [
     {
-      "arch": "sm_120",
+      "arch": "sm_120f",
       "source": "src/kernels/attn/fp4_dense_120a.cu",
       "name": "tela::attn::attend_dense_fp4_kernel<(tela::attn::Fp4PvMode)0, 8, 3>",
       "mangled_stem": "_ZN4tela4attn23attend_dense_fp4_kernelILNS0_9Fp4PvModeE0ELi8ELi3EEEvNS0_14Fp4DenseParamsE",

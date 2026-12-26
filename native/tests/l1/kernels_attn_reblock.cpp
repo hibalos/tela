@@ -1,8 +1,8 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "kernels/attn/spark/reblock.h"
-#include "reblock_probe.h"
+#include "common/reblock_probe.h"
 
 #include <algorithm>
 #include <chrono>

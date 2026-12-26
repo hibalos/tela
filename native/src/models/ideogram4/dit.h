@@ -8,7 +8,7 @@
 #include "lora/lora.h"
 #include "models/common/graph.h"
 #include "models/common/quantize.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "models/ideogram4/config.h"
 #include "nn/linear.h"
 #include "plan/plan.h"

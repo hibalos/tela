@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/common/l2.cuh"
+#include "kernels/common/launch.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/reduce.cuh"
 #include "kernels/linear/input.cuh"
@@ -484,20 +485,6 @@ __global__ void __launch_bounds__(k_fast_threads, 1)
   }
 }
 
-template <class Fn>
-inline void dispatch_bool(bool flag, Fn&& fn) {
-  if (flag) fn.template operator()<true>();
-  else fn.template operator()<false>();
-}
-
-template <class Fn>
-inline void dispatch_bool(bool a, bool b, Fn&& fn) {
-  dispatch_bool(a, [&]<bool A>() { dispatch_bool(b, [&]<bool B>() { fn.template operator()<A, B>(); }); });
-}
-
-template <class Fn>
-inline void dispatch_bool(bool a, bool b, bool c, Fn&& fn) {
-  dispatch_bool(a, b, [&]<bool A, bool B>() { dispatch_bool(c, [&]<bool C>() { fn.template operator()<A, B, C>(); }); });
-}
+using tela::kernels::dispatch_bool;
 
 }

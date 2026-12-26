@@ -5,11 +5,11 @@
 #include <string>
 #include <vector>
 
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
-#include "linear_oracle.cuh"
+#include "common/linear_oracle.cuh"
 #include "nlohmann/json.hpp"
 
 namespace {

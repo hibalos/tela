@@ -116,6 +116,8 @@ void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, co
 void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 
 enum class SwiGLUQuantGate : std::uint8_t { ready, old_arch, small_smem, unsupported_format, unknown };
+SwiGLUQuantGate swiglu_quant_gate_for(Format format, Path path, int group_size, int cc,
+                                      std::size_t smem_optin_bytes) noexcept;
 SwiGLUQuantGate swiglu_quant_gate(Format format, Path path, int group_size = 0);
 const char* swiglu_quant_gate_tag(SwiGLUQuantGate gate);
 inline bool swiglu_quant_supported(Format format, Path path, int group_size = 0) {
@@ -143,12 +145,14 @@ struct QkvRopeD256 {
   float eps = 1e-5f;
   float q_scale = 1.0f;
 };
+enum class Swizzle : std::uint8_t { auto_select, s4, s8 };
 std::size_t coded_bytes(Input input, int rows, int cols);
 CodedBuf coded_at(void* memory, int rows, int cols);
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream);
 Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory, cudaStream_t stream,
                     __nv_bfloat16* norm_out = nullptr);
-void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
+              Swizzle swizzle = Swizzle::auto_select);
 void multiply_qkv_rope_d256_f16(const Coded& x, const Weight& w, const QkvRopeD256& rope, __half* y_f16,
                                 cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
@@ -205,8 +209,6 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
                                const SwiGLUBranch* branches = nullptr, int branch_count = 0,
                                __nv_bfloat16* act_out = nullptr);
 
-void quantize_residual_weight(const float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
-                              __half* w_scale_nk, cudaStream_t stream, int group = default_group_size);
 void add_dequant_residual_weight(float* residual, int rows, int cols, const std::uint8_t* q_weight,
                                  const __half* w_scale_nk, cudaStream_t stream, int group = default_group_size);
 }

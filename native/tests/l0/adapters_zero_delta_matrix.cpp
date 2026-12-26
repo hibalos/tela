@@ -1,16 +1,16 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
 #include "lora/lora.h"
-#include "lora_oracle.h"
+#include "common/lora_oracle.h"
 #include "models/common/dial.h"
 #include "models/common/plato_key.h"
 #include "models/h3/config.h"
 #include "models/h3/kernels/dit_embed.h"
 #include "models/h3/options.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 

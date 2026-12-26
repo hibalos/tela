@@ -38,7 +38,7 @@ std::span<const std::pair<std::string_view, std::int32_t>> added_tokens() {
   return k_tokens;
 }
 
-text_encoder::Tokens format_sheets(const text_encoder::Tokenizer& tok, std::span<const text_encoder::Picture> sheets,
+text_encoder::Tokens format_sheets(const text::Tokenizer& tok, std::span<const text_encoder::Picture> sheets,
                                    const text_encoder::Config& cfg, std::string_view picture_label) {
   text_encoder::Tokens out;
   std::vector<std::pair<int, int>> spans;
@@ -54,12 +54,12 @@ text_encoder::Tokens format_sheets(const text_encoder::Tokenizer& tok, std::span
   return out;
 }
 
-text_encoder::Tokens format_sheets(const text_encoder::Tokenizer& tok, const text_encoder::Picture& sheet,
+text_encoder::Tokens format_sheets(const text::Tokenizer& tok, const text_encoder::Picture& sheet,
                                    const text_encoder::Config& cfg, std::string_view picture_label) {
   return format_sheets(tok, std::span(&sheet, 1), cfg, picture_label);
 }
 
-text_encoder::Tokens format_clip(const text_encoder::Tokenizer& tok, const text_encoder::Clip& clip,
+text_encoder::Tokens format_clip(const text::Tokenizer& tok, const text_encoder::Clip& clip,
                                  const text_encoder::Config& cfg, int prefix_rows, float prefix_position) {
   text_encoder::Tokens out;
   std::vector<std::pair<int, int>> spans;
@@ -97,7 +97,7 @@ text_encoder::Tokens format_clip(const text_encoder::Tokenizer& tok, const text_
 text_encoder::Batch encode(text_encoder::Encoder& encoder, std::span<const text_encoder::Picture> sheets,
                            std::span<const text_encoder::Clip> clips, std::optional<text_encoder::Prefix> cached,
                            cudaStream_t stream, bool save_prefix, std::string_view picture_label) {
-  const text_encoder::Tokenizer& tok = text_encoder::tokenizer(encoder);
+  const text::Tokenizer& tok = text_encoder::tokenizer(encoder);
   const text_encoder::Config& cfg = text_encoder::config(encoder);
   const text_encoder::Tokens head =
       sheets.empty() ? text_encoder::Tokens{} : format_sheets(tok, sheets, cfg, picture_label);

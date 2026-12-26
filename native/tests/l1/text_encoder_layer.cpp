@@ -1,11 +1,12 @@
-#include "test_gpu_utils.h"
-#include "../text_encoder_test.h"
+#include "common/gpu_support.h"
+#include "common/text_encoder_test.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/ring.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/tokens.h"
 #include "nn/ctx.h"
+#include "text/tokenizer.h"
 
 #include <cstdio>
 
@@ -15,7 +16,7 @@ using namespace tela;
 using namespace tela::text_encoder;
 using test_gpu::DeviceBuf;
 
-void run_case(const char* name, const Config& cfg, const Tokenizer& tok, const Host& host, cudaStream_t stream) {
+void run_case(const char* name, const Config& cfg, const text::Tokenizer& tok, const Host& host, cudaStream_t stream) {
   const Safetensors dump(check::data(std::string("r3cap/") + name + "/text.safetensors"));
   const Safetensors oracle(check::data(std::string("R3-TE/oracle/") + name + ".safetensors"));
   const auto ids = check::read<std::int32_t>(dump, "lm.input_ids");
@@ -81,7 +82,7 @@ int main() {
   return test_gpu::run("text_encoder_layer", [] {
     const Safetensors file(te_test::checkpoint());
     const Config cfg = Config::load(file);
-    const Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"));
+    const text::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"));
     const Host host = load(file, cfg);
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));

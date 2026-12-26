@@ -12,12 +12,13 @@
 #include <type_traits>
 
 #ifndef __CUDACC__
+#include "core/capacity.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
-#include "models/common/vram.h"
 
 #include <algorithm>
 #include <cstring>
@@ -117,7 +118,8 @@ inline void carve_vit_static(Bump& b, StaticT& s, const VitStaticDims& d) {
 
 inline std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) {
   if (vram_budget == 0) return std::numeric_limits<std::size_t>::max();
-  return vram::usable_bytes_or_fallback(-1, owned_bytes, vram_budget);
+  if (cuda::try_device_vram_info()) return vram::usable_bytes(-1, owned_bytes, vram_budget);
+  return vram::budget_from_raw(vram_budget);
 }
 
 template <class Info, class InspectFn>
@@ -197,6 +199,7 @@ class D2hStager {
     flush(0);
     flush(1);
   }
+  bool is_pinned() const noexcept { return base_ != nullptr && half_bytes_ > 0; }
 
  private:
   struct Pending {

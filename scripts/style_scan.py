@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import collections
+from dataclasses import dataclass
 import json
 import re
 import subprocess
@@ -33,6 +35,35 @@ NARROW_PATH_CAST_RE = re.compile(
 NARROW_PATH_VAR_RE = re.compile(
     r"(?:^|\s)(?:const\s+)?(?:std::filesystem|fs)::path\s+[A-Za-z_]\w*\s*\(\s*(?!\)|\"\"|std::u8string)[^),;{}\n]+\)\s*;"
 )
+FS_PATH_DECL_RE = re.compile(
+    r"\b(?:std::filesystem|fs)::path\s*(?:const\s*)?[&*]?\s*([A-Za-z_]\w*)\b"
+)
+PRINTF_CALL_RE = re.compile(r"\b(?:std::)?(?:f?printf|snprintf)\s*\(")
+PATH_ACCESSOR_CSTR_RE = re.compile(
+    r"\.(?:filename|stem|extension|parent_path|root_path|lexically_normal)\s*\(\s*\)\s*\.c_str\s*\(\s*\)"
+)
+PATH_STRING_CALL_RE = re.compile(
+    r"(?:\.(?:filename|stem|extension|parent_path|root_path|path)\s*\(\s*\)|\b(?:path|file|file_|dir|out_path|tmp_path|src_path|dst_path|sidecar)\b)\.string\s*\(\s*\)"
+)
+LOADER_PATH_UTF8_FILES: frozenset[str] = frozenset({
+    "src/core/safetensors.cpp",
+    "src/core/parse.h",
+    "src/models/h3/refmod.cpp",
+    "src/models/h3/refmod_build.cpp",
+    "src/models/h3/codecopsd.cpp",
+    "src/models/seedvr2/pipeline.cpp",
+    "src/models/relayvsr/pipeline.cpp",
+    "src/models/ideogram4/pipeline.cpp",
+    "src/engine/engine.cpp",
+    "src/engine/media.cpp",
+    "src/engine/media/stream.cpp",
+    "src/engine/media/png.cpp",
+    "apps/tela/render.cpp",
+    "apps/tela/serve/routes.cpp",
+    "apps/tela/refmod.cpp",
+    "apps/tela/output_name.h",
+    "apps/tela/pull.cpp",
+})
 UNCHECKED_CUDA_RE = re.compile(r"^\s*(?:cuda(?:Malloc|Free|Memcpy|MemcpyAsync|Memset|MemsetAsync|StreamSynchronize|DeviceSynchronize|EventSynchronize|HostRegister|HostUnregister))\s*\(")
 BARE_CUDA_ARCH_RE = re.compile(r"^\s*#\s*(?:if|elif)\b[^\n]*\b__CUDA_ARCH__\b")
 DEFINED_CUDA_ARCH_RE = re.compile(r"\bdefined\s*(?:\(\s*__CUDA_ARCH__\s*\)|__CUDA_ARCH__\b)")
@@ -87,6 +118,16 @@ CPP_KEYWORDS = {
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+CANONICAL_MODEL_FILENAME_DENYLIST: dict[str, str] = {
+    "runtime_internal.h": "internal.h",
+    "pipeline_encode.h": "pipeline/encode.h",
+    "pipeline_encode.cpp": "pipeline/encode.cpp",
+    "pipeline_inpaint.h": "pipeline/inpaint.h",
+    "pipeline_inpaint.cpp": "pipeline/inpaint.cpp",
+    "pipeline_upscale.h": "pipeline/upscale.h",
+    "pipeline_upscale.cpp": "pipeline/upscale.cpp",
+}
+ALLOWED_MODEL_SUBDIRS: frozenset[str] = frozenset({"kernels", "pipeline"})
 SLOP_FILENAME_RE = re.compile(r"_(?:helpers?|utils?|misc)\.(?:h|hpp|cuh|cpp|cc|cu|c)$", re.IGNORECASE)
 COMMON_STUTTER_RE = re.compile(r"_common\.[^.]+$", re.IGNORECASE)
 SHARED_FAMILY_STEM_RE = re.compile(
@@ -94,6 +135,7 @@ SHARED_FAMILY_STEM_RE = re.compile(
     re.IGNORECASE,
 )
 SHARED_FAMILY_DIRS: tuple[str, ...] = (
+    "src/text/",
     "src/models/common/",
     "src/nn/",
     "src/kernels/",
@@ -105,6 +147,7 @@ LARGE_FILE_ADVISORY_CUDA = 1500
 
 SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
+CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 
 
 def _norm_rel(rel: str, pfx: str = "") -> str:
@@ -113,14 +156,56 @@ def _norm_rel(rel: str, pfx: str = "") -> str:
     return norm[len(norm_pfx) :] if norm_pfx and norm.startswith(norm_pfx) else norm
 
 
+def check_canonical_filename(rel: str, pfx: str = "") -> dict | None:
+    trimmed = _norm_rel(rel, pfx)
+    parts = PurePosixPath(trimmed).parts
+    if len(parts) == 4 and parts[0:2] == ("src", "models") and parts[2] != "common":
+        if trimmed in CANONICAL_FILENAME_ALLOWLIST:
+            return None
+        replacement = CANONICAL_MODEL_FILENAME_DENYLIST.get(parts[3])
+        if replacement:
+            return {
+                "line": 1,
+                "rule": "canonical_filename",
+                "detail": f"non-canonical model family filename '{parts[3]}' (use '{replacement}')",
+            }
+    return None
+
+
 def check_src_guardrails(rel: str, pfx: str = "") -> list[dict]:
     trimmed = _norm_rel(rel, pfx)
-    if not trimmed.startswith("src/"):
-        return []
     hits: list[dict] = []
+    fn_hit = check_canonical_filename(trimmed)
+    if fn_hit is not None:
+        hits.append(fn_hit)
+
+    if not trimmed.startswith("src/"):
+        return hits
     path = PurePosixPath(trimmed)
     parts = path.parts
     name = path.name
+
+    if len(parts) >= 5 and parts[0:2] == ("src", "models") and parts[2] != "common":
+        subdir = parts[3]
+        if subdir not in ALLOWED_MODEL_SUBDIRS:
+            hits.append({
+                "line": 1,
+                "rule": "model_family_allowlist",
+                "detail": f"non-canonical model family subdir '{subdir}/' (only kernels/, pipeline/ allowed)",
+            })
+        elif subdir == "pipeline":
+            if len(parts) > 5:
+                hits.append({
+                    "line": 1,
+                    "rule": "model_family_allowlist",
+                    "detail": f"nested subdir inside src/models/{parts[2]}/{subdir}/ not allowed",
+                })
+            elif path.stem.lower().startswith(subdir + "_"):
+                hits.append({
+                    "line": 1,
+                    "rule": "model_family_allowlist",
+                    "detail": f"stuttering filename '{name}' inside {subdir}/ (drop '{subdir}_' prefix)",
+                })
 
     is_slop = bool(SLOP_FILENAME_RE.search(name))
     is_common_stutter = len(parts) >= 3 and parts[-2] == "common" and bool(COMMON_STUTTER_RE.search(name))
@@ -151,7 +236,7 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
         (
             "3_core_engine_cli",
             (
-                f"{pfx}src/core/", f"{pfx}src/gpu/",
+                f"{pfx}src/core/", f"{pfx}src/text/", f"{pfx}src/gpu/",
                 f"{pfx}src/engine/", f"{pfx}apps/", f"{pfx}include/",
             ),
         ),
@@ -295,6 +380,10 @@ def scan_cpp_file(
     scope_stack: list[str] = []
     in_block_comment = False
     norm_lines: list[tuple[int, str]] = []
+    prev_code = ""
+    path_vars = set(FS_PATH_DECL_RE.findall(text))
+    trimmed_rel = rel[len("native/"):] if rel.startswith("native/") else rel
+    enforce_utf8_path_string = trimmed_rel in LOADER_PATH_UTF8_FILES
 
     for idx, line in enumerate(lines, 1):
         stripped = line.strip()
@@ -332,8 +421,12 @@ def scan_cpp_file(
         inc_m = INCLUDE_RE.match(line)
         if inc_m and not is_test_or_tool:
             inc = inc_m.group(1)
-            if "/src/core/" in norm_rel and (inc.startswith(("kernels/", "lora/", "nn/", "models/", "engine/"))):
+            if "/src/core/" in norm_rel and (inc.startswith(("text/", "kernels/", "lora/", "nn/", "models/", "engine/"))):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"core includes {inc}"})
+            if "/src/text/" in norm_rel and (
+                inc.startswith(("gpu/", "kernels/", "lora/", "nn/", "plan/", "models/", "engine/", "cuda", "cublas", "curand", "nvtx3"))
+            ):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"text includes {inc}"})
             if "/src/kernels/" in norm_rel and (inc.startswith(("lora/", "nn/", "models/", "engine/"))):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"kernels includes {inc}"})
             if "/src/lora/" in norm_rel and (inc.startswith(("nn/", "models/", "engine/"))):
@@ -357,7 +450,30 @@ def scan_cpp_file(
             if NARROW_PATH_CAST_RE.search(code_part) or (in_func_name is not None and NARROW_PATH_VAR_RE.search(code_part)):
                 hits.append({"line": idx, "rule": "narrow_path", "detail": stripped[:90]})
 
-        if not is_test_or_tool and UNCHECKED_CUDA_RE.match(code_part):
+        if not is_test_or_tool and "/core/os/" not in norm_rel and PRINTF_CALL_RE.search(code_part) and ".c_str()" in code_part:
+            if PATH_ACCESSOR_CSTR_RE.search(code_part):
+                hits.append({"line": idx, "rule": "printf_path_c_str", "detail": stripped[:90]})
+            else:
+                for cm in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z_]\w*)\s*\.c_str\s*\(\s*\)", code_part):
+                    if cm.group(1) in path_vars:
+                        hits.append({"line": idx, "rule": "printf_path_c_str", "detail": stripped[:90]})
+                        break
+
+        if not is_test_or_tool and enforce_utf8_path_string and ".string()" in code_part:
+            is_path_str = bool(PATH_STRING_CALL_RE.search(code_part))
+            if not is_path_str and path_vars:
+                for sm in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z_]\w*)\s*\.string\s*\(\s*\)", code_part):
+                    if sm.group(1) in path_vars:
+                        is_path_str = True
+                        break
+            if is_path_str:
+                hits.append({"line": idx, "rule": "narrow_path_string", "detail": stripped[:90]})
+
+        if (
+            not is_test_or_tool
+            and UNCHECKED_CUDA_RE.match(code_part)
+            and not prev_code.endswith(("CUDA_CHECK(", "(", "="))
+        ):
             hits.append({"line": idx, "rule": "unchecked_cuda", "detail": stripped[:90]})
 
         if BARE_CUDA_ARCH_RE.match(code_part) and not DEFINED_CUDA_ARCH_RE.search(code_part):
@@ -425,6 +541,9 @@ def scan_cpp_file(
                     body_hashes[sig].append((rel, in_func_start, in_func_name))
             in_func_name = None
 
+        stripped_code = code_part.strip()
+        if stripped_code:
+            prev_code = stripped_code
         if not is_test_or_tool:
             norm = re.sub(r"\s+", " ", code_part).strip()
             if len(norm) >= 24 and not norm.startswith("#") and norm not in ("{", "}", "};"):
@@ -450,7 +569,7 @@ def git_changed_files(root: Path, base: str) -> set[str]:
         stderr=subprocess.DEVNULL,
     )
     dirty = subprocess.check_output(
-        ["git", "-C", str(root), "status", "--porcelain"],
+        ["git", "-C", str(root), "status", "--porcelain", "-uall"],
         text=True,
         stderr=subprocess.DEVNULL,
     )
@@ -522,15 +641,19 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
         return []
     cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
     cmake_text = re.sub(r"#[^\n]*", "", cmake_raw)
+    cmake_norm = re.sub(r"\$\{(?:PROJECT|CMAKE)_SOURCE_DIR\}/", "", cmake_text)
 
     compiled: set[str] = set()
-    for m in re.finditer(r'([A-Za-z0-9_./-]+\.(?:cpp|cc|cu|c))\b', cmake_text):
-        cand = base_dir / m.group(1)
-        if cand.is_file():
+
+    def mark(p: Path) -> None:
+        if p.is_file():
             try:
-                compiled.add(cand.resolve().relative_to(root).as_posix())
+                compiled.add(p.resolve().relative_to(root).as_posix())
             except ValueError:
                 pass
+
+    for m in re.finditer(r'([A-Za-z0-9_./-]+\.(?:cpp|cc|cu|c))\b', cmake_norm):
+        mark(base_dir / m.group(1))
 
     def add_glob(pattern: str, recursive: bool) -> None:
         pat = pattern.strip().strip('"')
@@ -541,27 +664,48 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
             start = (base_dir / parent_str) if parent_str else base_dir
             if start.is_dir():
                 for p in start.rglob(leaf):
-                    if p.is_file():
-                        try:
-                            compiled.add(p.resolve().relative_to(root).as_posix())
-                        except ValueError:
-                            pass
+                    mark(p)
         else:
             for p in base_dir.glob(pat):
-                if p.is_file():
-                    try:
-                        compiled.add(p.resolve().relative_to(root).as_posix())
-                    except ValueError:
-                        pass
+                mark(p)
 
-    for m in re.finditer(r"\bfile\s*\(\s*(GLOB_RECURSE|GLOB)\b([^)]*)\)", cmake_text, re.S):
+    def add_dir_sources(rel_dir: str) -> None:
+        d = base_dir / rel_dir.strip().strip('"')
+        if d.is_dir():
+            for ext in ("*.cpp", "*.cc", "*.cu", "*.c"):
+                for p in d.glob(ext):
+                    mark(p)
+
+    for m in re.finditer(r"\bfile\s*\(\s*(GLOB_RECURSE|GLOB)\b([^)]*)\)", cmake_norm, re.S):
         recursive = m.group(1) == "GLOB_RECURSE"
         for tok in m.group(2).split():
             add_glob(tok, recursive)
-    for m in re.finditer(r"\btela_library\s*\(([^)]*)\)", cmake_text, re.S):
+
+    for fm in re.finditer(r"\bforeach\s*\(\s*(\w+)\s+([^)]+)\)(.*?)\bendforeach\s*\(", cmake_norm, re.S):
+        var_name = fm.group(1)
+        items = [t for t in fm.group(2).split() if t not in ("IN", "LISTS", "ITEMS")]
+        body = fm.group(3)
+        for lm in re.finditer(r"\btela_library\s*\(([^)]*)\)", body, re.S):
+            toks = lm.group(1).split()
+            for tok in toks[1:]:
+                if f"${{{var_name}}}" in tok:
+                    for item in items:
+                        expanded = tok.replace(f"${{{var_name}}}", item)
+                        if any(expanded.endswith(ext) for ext in (".cpp", ".cc", ".cu", ".c")):
+                            add_glob(expanded, recursive=True)
+                        else:
+                            add_dir_sources(expanded)
+        for sm in re.finditer(r'([A-Za-z0-9_./${}-]+\.(?:cpp|cc|cu|c))\b', body):
+            tok = sm.group(1)
+            if f"${{{var_name}}}" in tok:
+                for item in items:
+                    mark(base_dir / tok.replace(f"${{{var_name}}}", item))
+
+    for m in re.finditer(r"\btela_library\s*\(([^)]*)\)", cmake_norm, re.S):
         toks = m.group(1).split()
         for tok in toks[1:]:
-            add_glob(tok, recursive=True)
+            if "${" not in tok:
+                add_glob(tok, recursive=True)
 
     cand_dirs = [base_dir / "src", base_dir / "apps"]
     if include_tests:
@@ -581,12 +725,1164 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
     return dead
 
 
+MT_TEST_RE = re.compile(r"\b(std::thread|pthread_create|serve::Server)\b")
+
+
+def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[tuple[str, dict]]:
+    base_dir = root / pfx if pfx else root
+    cmake_path = base_dir / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return []
+    cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
+    cmake_text = re.sub(r"#[^\n]*", "", cmake_raw)
+    cmake_rel = cmake_path.relative_to(root).as_posix()
+
+    labels_by_test: dict[str, set[str]] = collections.defaultdict(set)
+    for m in re.finditer(r"\bset_tests_properties\s*\((.*?)\bPROPERTIES\b(.*?)\)", cmake_text, re.S):
+        names = m.group(1).split()
+        lm = re.search(r'\bLABELS\s+"([^"]+)"', m.group(2))
+        if lm:
+            labs = {t.strip() for t in lm.group(1).split(";") if t.strip()}
+            for nm in names:
+                labels_by_test[nm].update(labs)
+
+    out: list[tuple[str, dict]] = []
+    for m in re.finditer(r"\btela_add_test\s*\(\s*(\w+)\s+(\w+)\s+([^\s)]+)", cmake_text):
+        label, name, rel_src = m.group(1), m.group(2), m.group(3).strip('"')
+        src_path = base_dir / rel_src
+        if not src_path.is_file():
+            continue
+        full_rel = src_path.relative_to(root).as_posix()
+        if changed is not None and full_rel not in changed and cmake_rel not in changed:
+            continue
+        try:
+            src_text = src_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        line_no = cmake_text.count("\n", 0, m.start()) + 1
+        labs = labels_by_test.get(name, {label})
+        code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in src_text.splitlines())
+        if label == "cpu":
+            mt_m = MT_TEST_RE.search(code_only)
+            if mt_m and "mt" not in labs:
+                out.append((
+                    cmake_rel,
+                    {
+                        "line": line_no,
+                        "rule": "ctest_missing_mt",
+                        "detail": f"CPU test '{name}' ({rel_src}) references '{mt_m.group(1)}' without 'mt' CTest label",
+                    },
+                ))
+        elif label == "l0":
+            if '"--fast"' in code_only and "sanitizer_fast" not in labs:
+                out.append((
+                    cmake_rel,
+                    {
+                        "line": line_no,
+                        "rule": "ctest_missing_sanitizer_fast",
+                        "detail": f"L0 test '{name}' ({rel_src}) accepts '--fast' without 'sanitizer_fast' CTest label",
+                    },
+                ))
+    return out
+
+
+_STRIP_COMMENTS_STRINGS_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r'|R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
+    r"|(?:\b0[xXbB][0-9A-Fa-f']+\b|\b\d[\d']*(?:\.[\d']*)?(?:[eEpP][+-]?\d[\d']*)?)"
+    r'|"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\[\s\S]|[^'\\])*'"
+)
+_TOK_RE = re.compile(
+    r'"[^"]*"'
+    r"|'[^']*'"
+    r"|::|->|\.\.\.|<=|>=|==|!=|&&|\|\|"
+    r"|[A-Za-z_]\w*"
+    r"|\d[\d'\.A-Za-z]*"
+    r"|[{}()\[\]<>;:,.=~&*+\-/%^!?|]"
+)
+_DEAD_WIRING_OK_RE = re.compile(r"//\s*dead-wiring-ok:\s*\S+")
+_PADDING_FIELD_RE = re.compile(r"^_*(?:pad|padding|reserved|unused)\d*_?$", re.I)
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_NON_FUNC_PAREN_KW = frozenset({
+    "decltype", "sizeof", "alignof", "alignas", "noexcept", "explicit", "requires",
+    "__launch_bounds__", "__attribute__", "__declspec", "static_assert",
+    "if", "for", "while", "switch", "catch", "return", "co_return", "co_yield",
+})
+_PROTOCOL_FUNC_NAMES = frozenset({
+    "begin", "end", "cbegin", "cend", "rbegin", "rend",
+    "to_json", "from_json", "swap",
+})
+_BUILTIN_TYPE_KW = frozenset({
+    "void", "bool", "char", "wchar_t", "char8_t", "char16_t", "char32_t",
+    "short", "int", "long", "signed", "unsigned", "float", "double", "auto",
+    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t",
+})
+_DECL_SKIP_KW = frozenset({
+    "using", "typedef", "friend", "static_assert", "concept", "return", "delete", "default",
+})
+_STORAGE_QUAL_KW = frozenset({
+    "static", "inline", "constexpr", "consteval", "constinit", "extern", "mutable",
+    "thread_local", "virtual", "explicit", "const", "volatile", "typename", "struct",
+    "class", "union", "enum", "__device__", "__host__", "__global__", "__forceinline__",
+    "__noinline__", "__managed__", "__constant__", "__shared__", "__restrict__", "__restrict",
+})
+_NON_TYPE_VAR_ARG_TOKENS = frozenset({"true", "false", "nullptr", "NULL"})
+_SRC_IMPL_EXTS = frozenset({".cpp", ".cc", ".cu", ".c"})
+
+
+@dataclass
+class _SymbolDecl:
+    kind: str
+    name: str
+    qualified_name: str
+    file: str
+    line: int
+    name_offset: int
+    owner_type: str | None
+    is_definition: bool
+    is_internal: bool
+    exempt_reason: str | None
+    body_span: tuple[int, int] | None = None
+
+
+@dataclass
+class _Scope:
+    kind: str
+    name: str = ""
+    is_anon_ns: bool = False
+    is_extern_c: bool = False
+    is_std_ns: bool = False
+    decl_idx: int | None = None
+    body_start: int = 0
+
+
+def _strip_comments_and_strings(text: str) -> str:
+    def repl(m: re.Match[str]) -> str:
+        s = m.group(0)
+        if s[0].isdigit():
+            return s
+        if s.startswith("//"):
+            return " " * len(s)
+        if s.startswith("/*"):
+            return "".join("\n" if ch == "\n" else " " for ch in s)
+        if s.startswith('R"') or s.startswith('"'):
+            inner = "".join("\n" if ch == "\n" else " " for ch in s[1:-1])
+            return '"' + inner + '"'
+        if s.startswith("'"):
+            inner = "".join("\n" if ch == "\n" else " " for ch in s[1:-1])
+            return "'" + inner + "'"
+        return s
+
+    return _STRIP_COMMENTS_STRINGS_RE.sub(repl, text)
+
+
+def _mask_preprocessor_directives(stripped: str) -> str:
+    out: list[str] = []
+    in_pp = False
+    for line in stripped.splitlines(keepends=True):
+        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body = line[:-len(eol)] if eol else line
+        if in_pp or body.lstrip(" \t").startswith("#"):
+            out.append(" " * len(body) + eol)
+            in_pp = body.rstrip(" \t").endswith("\\")
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+def _line_starts(text: str) -> list[int]:
+    starts = [0]
+    pos = text.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
+    return starts
+
+
+def _offset_to_line(starts: list[int], offset: int) -> int:
+    return bisect.bisect_right(starts, offset)
+
+
+def _skip_balanced(tokens: list[tuple[str, int, int]], idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    n = len(tokens)
+    while idx < n:
+        t = tokens[idx][0]
+        if t == open_ch:
+            depth += 1
+        elif t == close_ch:
+            depth -= 1
+            if depth <= 0:
+                return idx + 1
+        idx += 1
+    return n
+
+
+def _strip_stmt_attributes(stmt: list[tuple[str, int, int]]) -> tuple[list[tuple[str, int, int]], set[str]]:
+    out: list[tuple[str, int, int]] = []
+    flags: set[str] = set()
+    i = 0
+    n = len(stmt)
+    while i < n:
+        t = stmt[i][0]
+        if t == "[" and i + 1 < n and stmt[i + 1][0] == "[":
+            end = _skip_balanced(stmt, i, "[", "]")
+            attr_toks = [x[0] for x in stmt[i:end]]
+            if "maybe_unused" in attr_toks or "unused" in attr_toks:
+                flags.add("maybe_unused")
+            if "constructor" in attr_toks or "destructor" in attr_toks:
+                flags.add("constructor_attr")
+            i = end
+            continue
+        if t in ("__launch_bounds__", "__attribute__", "__declspec", "alignas"):
+            if i + 1 < n and stmt[i + 1][0] == "(":
+                end = _skip_balanced(stmt, i + 1, "(", ")")
+                attr_toks = [x[0] for x in stmt[i:end]]
+                if t == "__attribute__" and ("constructor" in attr_toks or "destructor" in attr_toks):
+                    flags.add("constructor_attr")
+                if t == "__attribute__" and "unused" in attr_toks:
+                    flags.add("maybe_unused")
+                if t == "__attribute__" and "visibility" in attr_toks:
+                    flags.add("exported")
+                if t == "__declspec" and "dllexport" in attr_toks:
+                    flags.add("exported")
+                i = end
+                continue
+        if t in ("TELA_API", "TELA_W4A4_API"):
+            flags.add("exported")
+            i += 1
+            continue
+        out.append(stmt[i])
+        i += 1
+    return out, flags
+
+
+def _strip_leading_templates(toks: list[tuple[str, int, int]]) -> list[tuple[str, int, int]]:
+    i = 0
+    n = len(toks)
+    while i < n:
+        if toks[i][0] == "template" and i + 1 < n and toks[i + 1][0] == "<":
+            i = _skip_balanced(toks, i + 1, "<", ">")
+            if i < n and toks[i][0] == "requires":
+                i += 1
+                pdepth = 0
+                adepth = 0
+                while i < n:
+                    tk = toks[i][0]
+                    if tk == "(":
+                        pdepth += 1
+                    elif tk == ")":
+                        pdepth = max(0, pdepth - 1)
+                    elif tk == "<" and pdepth == 0:
+                        adepth += 1
+                    elif tk == ">" and pdepth == 0:
+                        adepth = max(0, adepth - 1)
+                    elif pdepth == 0 and adepth == 0 and tk in (
+                        "void", "bool", "int", "float", "double", "auto", "static", "inline",
+                        "constexpr", "const", "struct", "class", "union", "virtual", "explicit",
+                        "__device__", "__host__", "__global__", "__forceinline__",
+                    ):
+                        break
+                    i += 1
+            continue
+        break
+    return toks[i:]
+
+
+def _skip_angles_rev(toks: list[tuple[str, int, int]], idx: int) -> int:
+    if idx < 0 or toks[idx][0] != ">":
+        return idx
+    depth = 0
+    while idx >= 0:
+        if toks[idx][0] == ">":
+            depth += 1
+        elif toks[idx][0] == "<":
+            depth -= 1
+            if depth == 0:
+                return idx - 1
+        idx -= 1
+    return idx
+
+
+def _iter_top_level(toks: list[tuple[str, int, int]]):
+    pdepth = bdepth = adepth = 0
+    n = len(toks)
+    for i, tok in enumerate(toks):
+        tk = tok[0]
+        was_top = pdepth == 0 and bdepth == 0 and adepth == 0
+        if tk == "(":
+            pdepth += 1
+        elif tk == ")":
+            pdepth = max(0, pdepth - 1)
+        elif tk == "[":
+            bdepth += 1
+        elif tk == "]":
+            bdepth = max(0, bdepth - 1)
+        elif tk == "<" and pdepth == 0 and bdepth == 0:
+            if not (i > 0 and toks[i - 1][0] == "operator"):
+                if not (i + 1 < n and toks[i + 1][0] == "<" and tok[2] == toks[i + 1][1]):
+                    adepth += 1
+        elif tk == ">" and pdepth == 0 and bdepth == 0:
+            if adepth > 0:
+                adepth -= 1
+        yield i, tok, was_top and pdepth == 0 and bdepth == 0 and adepth == 0, was_top
+
+
+def _split_top_level_commas(toks: list[tuple[str, int, int]]) -> list[list[tuple[str, int, int]]]:
+    chunks: list[list[tuple[str, int, int]]] = []
+    cur: list[tuple[str, int, int]] = []
+    for _, tok, at_top, _ in _iter_top_level(toks):
+        if at_top and tok[0] == ",":
+            chunks.append(cur)
+            cur = []
+            continue
+        cur.append(tok)
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _has_top_level_eq(toks: list[tuple[str, int, int]]) -> bool:
+    return any(at_top and tok[0] == "=" for _, tok, at_top, _ in _iter_top_level(toks))
+
+
+def _is_ident(tok: str) -> bool:
+    return bool(tok) and (tok[0].isalpha() or tok[0] == "_")
+
+
+def _classify_open_brace(stmt: list[tuple[str, int, int]]) -> tuple[str, str]:
+    clean, _ = _strip_stmt_attributes(stmt)
+    if not clean:
+        return ("block", "")
+    if clean[0][0] == "extern" and len(clean) == 2 and clean[1][0].startswith('"'):
+        return ("extern_c", "")
+    if clean[0][0] == "namespace" or (len(clean) >= 2 and clean[0][0] == "inline" and clean[1][0] == "namespace"):
+        if not _has_top_level_eq(clean):
+            idx = 2 if clean[0][0] == "inline" else 1
+            ns_parts = [t[0] for t in clean[idx:] if t[0] != "::"]
+            return ("namespace", "::".join(ns_parts))
+    no_tpl = _strip_leading_templates(clean)
+    if not no_tpl:
+        return ("block", "")
+    if no_tpl[0][0] == "enum" and not _has_top_level_eq(no_tpl):
+        i = 1
+        if i < len(no_tpl) and no_tpl[i][0] in ("class", "struct"):
+            i += 1
+        ename = no_tpl[i][0] if i < len(no_tpl) and _is_ident(no_tpl[i][0]) else ""
+        if i + 1 < len(no_tpl) and no_tpl[i + 1][0] not in (":",):
+            return ("init", "")
+        return ("enum", ename)
+    if no_tpl[0][0] in ("struct", "class", "union") and not _has_top_level_eq(no_tpl):
+        has_paren = any(tk == "(" for tk, _, _ in no_tpl)
+        if not has_paren:
+            rest = no_tpl[1:]
+            if not rest:
+                return ("type", "")
+            colon_idx = next((i for i, (tk, _, _) in enumerate(rest) if tk == ":"), len(rest))
+            head = rest[:colon_idx]
+            if head and head[-1][0] == "final":
+                head = head[:-1]
+            compact: list[str] = []
+            j = 0
+            while j < len(head):
+                if head[j][0] == "<":
+                    j = _skip_balanced(head, j, "<", ">")
+                else:
+                    compact.append(head[j][0])
+                    j += 1
+            if compact and all(_is_ident(c) or c == "::" for c in compact):
+                non_sep = [c for c in compact if c != "::"]
+                sep_count = compact.count("::")
+                if len(non_sep) == sep_count + 1:
+                    return ("type", non_sep[-1])
+    return ("other", "")
+
+
+def _find_func_paren(toks: list[tuple[str, int, int]]) -> int | None:
+    adepth = 0
+    bdepth = 0
+    n = len(toks)
+    i = 0
+    while i < n:
+        tk = toks[i][0]
+        if tk == "operator":
+            i += 1
+            while i < n and toks[i][0] != "(":
+                if toks[i][0] == "(" and i + 1 < n and toks[i + 1][0] == ")":
+                    i += 2
+                    break
+                i += 1
+            if i < n and toks[i][0] == "(":
+                if i + 2 < n and toks[i + 1][0] == ")" and toks[i + 2][0] == "(":
+                    return i + 2
+                return i
+            return None
+        if tk == "[":
+            bdepth += 1
+        elif tk == "]":
+            bdepth = max(0, bdepth - 1)
+        elif tk == "<" and bdepth == 0:
+            if not (i + 1 < n and toks[i + 1][0] == "<" and toks[i][2] == toks[i + 1][1]):
+                adepth += 1
+        elif tk == ">" and bdepth == 0:
+            if adepth > 0:
+                adepth -= 1
+        elif tk == "=" and adepth == 0 and bdepth == 0:
+            return None
+        elif tk == "(" and adepth == 0 and bdepth == 0:
+            prev = toks[i - 1][0] if i > 0 else ""
+            if prev in _NON_FUNC_PAREN_KW:
+                i = _skip_balanced(toks, i, "(", ")")
+                continue
+            return i
+        i += 1
+    return None
+
+
+def _looks_like_var_ctor_args(params: list[tuple[str, int, int]], has_func_kw: bool, is_impl_file: bool) -> bool:
+    if not params:
+        return False
+    for raw_arg in _split_top_level_commas(params):
+        arg: list[tuple[str, int, int]] = []
+        for _, tok, at_top, _ in _iter_top_level(raw_arg):
+            if at_top and tok[0] == "=":
+                break
+            arg.append(tok)
+        if not arg:
+            continue
+        first = arg[0][0]
+        if first.startswith('"') or first.startswith("'") or first[0].isdigit():
+            return True
+        if first in ("&", "!", "+", "-", "*", ".") or first in _NON_TYPE_VAR_ARG_TOKENS:
+            return True
+        if any(tk == "(" for tk, _, _ in arg) and not any(tk == "*" for tk, _, _ in arg):
+            return True
+        if (
+            is_impl_file
+            and not has_func_kw
+            and len(arg) == 1
+            and _is_ident(first)
+            and first.islower()
+            and not first.endswith("_t")
+            and first not in _BUILTIN_TYPE_KW
+        ):
+            return True
+    return False
+
+
+def _has_ctor_init_colon(after_paren: list[tuple[str, int, int]]) -> bool:
+    return any(at_top and tok[0] == ":" for _, tok, at_top, _ in _iter_top_level(after_paren))
+
+
+def _parse_func_or_fnptr_decl(
+    stmt: list[tuple[str, int, int]],
+    rel: str,
+    starts: list[int],
+    scope_stack: list[_Scope],
+    dead_ok_lines: set[int],
+    is_definition: bool,
+) -> tuple[_SymbolDecl | None, bool]:
+    clean, flags = _strip_stmt_attributes(stmt)
+    if not clean:
+        return None, False
+    if clean[0][0] in _DECL_SKIP_KW:
+        return None, True
+    if clean[0][0] == "template" and len(clean) >= 2 and clean[1][0] != "<":
+        return None, True
+
+    is_extern_c = any(s.is_extern_c for s in scope_stack)
+    if len(clean) >= 2 and clean[0][0] == "extern" and clean[1][0].startswith('"'):
+        is_extern_c = True
+        clean = clean[2:]
+    no_tpl = _strip_leading_templates(clean)
+    if not no_tpl:
+        return None, False
+
+    paren_idx = _find_func_paren(no_tpl)
+    if paren_idx is None:
+        return None, False
+    close_idx = _skip_balanced(no_tpl, paren_idx, "(", ")")
+    if close_idx > len(no_tpl):
+        return None, False
+
+    in_type = bool(scope_stack and scope_stack[-1].kind == "type")
+    enclosing_type = scope_stack[-1].name if in_type else None
+    in_anon_ns = any(s.is_anon_ns for s in scope_stack)
+    in_std_ns = any(s.is_std_ns for s in scope_stack)
+    is_impl_file = Path(rel).suffix.lower() in _SRC_IMPL_EXTS
+
+    inner = no_tpl[paren_idx + 1 : close_idx - 1]
+    if not is_definition and close_idx < len(no_tpl) and no_tpl[close_idx][0] == "(":
+        star_idx = next((i for i, (tk, _, _) in enumerate(inner) if tk == "*"), None)
+        if star_idx is not None and star_idx + 1 < len(inner) and _is_ident(inner[star_idx + 1][0]):
+            if not in_type:
+                return None, True
+            fn_name, fn_off, _ = inner[star_idx + 1]
+            line = _offset_to_line(starts, fn_off)
+            exempt = _field_exempt_reason(fn_name, flags, line, dead_ok_lines, in_std_ns)
+            qname = f"{enclosing_type}::{fn_name}" if enclosing_type else fn_name
+            return (
+                _SymbolDecl(
+                    kind="field",
+                    name=fn_name,
+                    qualified_name=qname,
+                    file=rel,
+                    line=line,
+                    name_offset=fn_off,
+                    owner_type=enclosing_type,
+                    is_definition=False,
+                    is_internal=is_impl_file and in_anon_ns,
+                    exempt_reason=exempt,
+                ),
+                True,
+            )
+
+    before = no_tpl[:paren_idx]
+    after = no_tpl[close_idx:]
+    if not before:
+        return None, False
+
+    if any(tk == "operator" for tk, _, _ in before):
+        op_tok = next(t for t in before if t[0] == "operator")
+        line = _offset_to_line(starts, op_tok[1])
+        return (
+            _SymbolDecl(
+                kind="function",
+                name="operator",
+                qualified_name=f"{enclosing_type}::operator" if enclosing_type else "operator",
+                file=rel,
+                line=line,
+                name_offset=op_tok[1],
+                owner_type=enclosing_type,
+                is_definition=is_definition,
+                is_internal=False,
+                exempt_reason="operator",
+            ),
+            True,
+        )
+
+    name_end = _skip_angles_rev(before, len(before) - 1)
+    if name_end < 0 or not _is_ident(before[name_end][0]):
+        return None, False
+    name, name_off, _ = before[name_end]
+    if name in CPP_KEYWORDS or name in SKIP_FUNC_NAMES:
+        return None, False
+
+    is_dtor = name_end > 0 and before[name_end - 1][0] == "~"
+    prefix_end = name_end - 1 if is_dtor else name_end
+
+    qual_owner: str | None = None
+    scan_i = prefix_end - 1
+    if scan_i >= 0 and before[scan_i][0] == "::":
+        scan_i = _skip_angles_rev(before, scan_i - 1)
+        if scan_i >= 0 and _is_ident(before[scan_i][0]):
+            qual_owner = before[scan_i][0]
+            scan_i -= 1
+        while scan_i >= 0 and before[scan_i][0] == "::":
+            scan_i = _skip_angles_rev(before, scan_i - 1)
+            if scan_i >= 0 and _is_ident(before[scan_i][0]):
+                scan_i -= 1
+        ret_tokens = before[: scan_i + 1]
+    else:
+        ret_tokens = before[:prefix_end]
+
+    owner_type = enclosing_type or qual_owner
+    is_ctor = (
+        not is_dtor
+        and not ret_tokens
+        and ((enclosing_type is not None and name == enclosing_type) or (qual_owner is not None and name == qual_owner))
+    )
+    if not is_ctor and not is_dtor:
+        if all(tk in _STORAGE_QUAL_KW for tk, _, _ in ret_tokens) and (
+            (enclosing_type is not None and name == enclosing_type)
+            or (qual_owner is not None and name == qual_owner)
+        ):
+            is_ctor = True
+        elif not ret_tokens:
+            return None, False
+
+    if not is_definition and not in_type and not is_ctor and not is_dtor:
+        has_func_kw = any(
+            tk in ("void", "extern", "static", "inline", "constexpr", "consteval", "__device__", "__host__", "__global__")
+            for tk, _, _ in ret_tokens
+        )
+        if _looks_like_var_ctor_args(inner, has_func_kw, is_impl_file):
+            return None, True
+
+    after_toks = [t[0] for t in after]
+    has_virtual = any(tk == "virtual" for tk, _, _ in ret_tokens)
+    has_override = "override" in after_toks or "final" in after_toks
+    has_pure_zero = False
+    has_del_or_def = False
+    for idx_a, tk in enumerate(after_toks):
+        if tk == "=" and idx_a + 1 < len(after_toks):
+            nxt = after_toks[idx_a + 1]
+            if nxt == "0":
+                has_pure_zero = True
+            elif nxt in ("delete", "default"):
+                has_del_or_def = True
+
+    line = _offset_to_line(starts, name_off)
+    exempt: str | None = None
+    if is_ctor:
+        exempt = "ctor"
+    elif is_dtor:
+        exempt = "dtor"
+    elif has_override:
+        exempt = "override"
+    elif has_virtual or has_pure_zero:
+        exempt = "virtual"
+    elif has_del_or_def:
+        exempt = "deleted"
+    elif name == "main" and owner_type is None:
+        exempt = "main"
+    elif is_extern_c:
+        exempt = "extern_c"
+    elif "exported" in flags:
+        exempt = "exported"
+    elif "constructor_attr" in flags:
+        exempt = "constructor_attr"
+    elif "maybe_unused" in flags:
+        exempt = "maybe_unused"
+    elif line in dead_ok_lines or (line - 1) in dead_ok_lines:
+        exempt = "dead_wiring_ok"
+    elif in_std_ns:
+        exempt = "std_namespace"
+    elif name in _PROTOCOL_FUNC_NAMES:
+        exempt = "protocol"
+
+    has_static = any(tk == "static" for tk, _, _ in ret_tokens)
+    is_internal = is_impl_file and (in_anon_ns or (not in_type and qual_owner is None and has_static))
+    qname = f"{owner_type}::{name}" if owner_type else name
+    return (
+        _SymbolDecl(
+            kind="function",
+            name=name,
+            qualified_name=qname,
+            file=rel,
+            line=line,
+            name_offset=name_off,
+            owner_type=owner_type,
+            is_definition=is_definition,
+            is_internal=is_internal,
+            exempt_reason=exempt,
+        ),
+        True,
+    )
+
+
+def _field_exempt_reason(
+    name: str,
+    flags: set[str],
+    line: int,
+    dead_ok_lines: set[int],
+    in_std_ns: bool,
+) -> str | None:
+    if "maybe_unused" in flags:
+        return "maybe_unused"
+    if line in dead_ok_lines or (line - 1) in dead_ok_lines:
+        return "dead_wiring_ok"
+    if in_std_ns:
+        return "std_namespace"
+    if _PADDING_FIELD_RE.match(name):
+        return "padding"
+    return None
+
+
+def _parse_field_decls(
+    stmt: list[tuple[str, int, int]],
+    rel: str,
+    starts: list[int],
+    scope_stack: list[_Scope],
+    dead_ok_lines: set[int],
+    just_closed_type: bool = False,
+) -> list[_SymbolDecl]:
+    if not scope_stack or scope_stack[-1].kind != "type":
+        return []
+    clean, flags = _strip_stmt_attributes(stmt)
+    if not clean:
+        return []
+    first = clean[0][0]
+    if first in _DECL_SKIP_KW or first in ("template", "public", "protected", "private", "enum", "namespace"):
+        return []
+    if first in ("struct", "class", "union") and len(clean) == 2 and _is_ident(clean[1][0]):
+        return []
+
+    enclosing_type = scope_stack[-1].name
+    in_anon_ns = any(s.is_anon_ns for s in scope_stack)
+    in_std_ns = any(s.is_std_ns for s in scope_stack)
+    is_impl_file = Path(rel).suffix.lower() in _SRC_IMPL_EXTS
+
+    decls: list[_SymbolDecl] = []
+    for c_idx, chunk in enumerate(_split_top_level_commas(clean)):
+        head: list[tuple[str, int, int]] = []
+        saw_bitfield = False
+        for _, tok, at_top, was_top in _iter_top_level(chunk):
+            if was_top and tok[0] == "[":
+                break
+            if at_top and tok[0] in ("=", ":"):
+                saw_bitfield = tok[0] == ":"
+                break
+            head.append(tok)
+        if not head:
+            continue
+        if saw_bitfield:
+            non_qual = [t for t in head if t[0] not in _STORAGE_QUAL_KW]
+            if len(non_qual) <= 1 or all(t[0] in _BUILTIN_TYPE_KW for t in non_qual):
+                continue
+        if c_idx == 0 and not just_closed_type:
+            if len(head) < 2:
+                continue
+        last_tok = head[-1]
+        fname, foff, _ = last_tok
+        if not _is_ident(fname) or fname in CPP_KEYWORDS or fname in _STORAGE_QUAL_KW or fname in _BUILTIN_TYPE_KW:
+            continue
+        line = _offset_to_line(starts, foff)
+        exempt = _field_exempt_reason(fname, flags, line, dead_ok_lines, in_std_ns)
+        qname = f"{enclosing_type}::{fname}" if enclosing_type else fname
+        decls.append(
+            _SymbolDecl(
+                kind="field",
+                name=fname,
+                qualified_name=qname,
+                file=rel,
+                line=line,
+                name_offset=foff,
+                owner_type=enclosing_type,
+                is_definition=False,
+                is_internal=is_impl_file and in_anon_ns,
+                exempt_reason=exempt,
+            )
+        )
+    return decls
+
+
+def _extract_cpp_declarations(rel: str, text: str) -> tuple[list[_SymbolDecl], str]:
+    stripped = _strip_comments_and_strings(text)
+    decl_text = _mask_preprocessor_directives(stripped)
+    starts = _line_starts(text)
+    dead_ok_lines: set[int] = set()
+    for m in _DEAD_WIRING_OK_RE.finditer(text):
+        dead_ok_lines.add(_offset_to_line(starts, m.start()))
+
+    tokens: list[tuple[str, int, int]] = [(m.group(0), m.start(), m.end()) for m in _TOK_RE.finditer(decl_text)]
+    decls: list[_SymbolDecl] = []
+    scope_stack: list[_Scope] = []
+    stmt: list[tuple[str, int, int]] = []
+    pdepth = 0
+    bdepth = 0
+    just_closed_type = False
+    i = 0
+    n = len(tokens)
+
+    while i < n:
+        tk, start_off, end_off = tokens[i]
+        cur_kind = scope_stack[-1].kind if scope_stack else "namespace"
+
+        if cur_kind not in ("namespace", "type"):
+            if tk == "{":
+                scope_stack.append(_Scope("block"))
+            elif tk == "}":
+                popped = scope_stack.pop()
+                if popped.kind == "func" and popped.decl_idx is not None:
+                    decls[popped.decl_idx].body_span = (popped.body_start, end_off)
+            i += 1
+            continue
+
+        if tk == "(":
+            pdepth += 1
+            stmt.append(tokens[i])
+            i += 1
+            continue
+        if tk == ")":
+            pdepth = max(0, pdepth - 1)
+            stmt.append(tokens[i])
+            i += 1
+            continue
+        if tk == "[":
+            bdepth += 1
+            stmt.append(tokens[i])
+            i += 1
+            continue
+        if tk == "]":
+            bdepth = max(0, bdepth - 1)
+            stmt.append(tokens[i])
+            i += 1
+            continue
+
+        if pdepth == 0 and bdepth == 0:
+            if tk == ":" and cur_kind == "type" and len(stmt) == 1 and stmt[0][0] in ("public", "protected", "private"):
+                stmt.clear()
+                just_closed_type = False
+                i += 1
+                continue
+
+            if tk == ";":
+                if stmt:
+                    decl, handled = _parse_func_or_fnptr_decl(
+                        stmt, rel, starts, scope_stack, dead_ok_lines, is_definition=False
+                    )
+                    if decl is not None:
+                        decls.append(decl)
+                    elif not handled and cur_kind == "type":
+                        decls.extend(
+                            _parse_field_decls(stmt, rel, starts, scope_stack, dead_ok_lines, just_closed_type)
+                        )
+                    stmt.clear()
+                just_closed_type = False
+                i += 1
+                continue
+
+            if tk == "}":
+                stmt.clear()
+                if scope_stack:
+                    popped = scope_stack.pop()
+                    just_closed_type = popped.kind in ("type", "enum")
+                else:
+                    just_closed_type = False
+                i += 1
+                continue
+
+            if tk == "{":
+                just_closed_type = False
+                brace_kind, brace_name = _classify_open_brace(stmt)
+                if brace_kind == "namespace":
+                    is_anon = brace_name == ""
+                    is_std = brace_name == "std" or brace_name.startswith("std::")
+                    scope_stack.append(_Scope("namespace", brace_name, is_anon_ns=is_anon, is_std_ns=is_std))
+                    stmt.clear()
+                    i += 1
+                    continue
+                if brace_kind == "extern_c":
+                    scope_stack.append(_Scope("namespace", "extern_c", is_extern_c=True))
+                    stmt.clear()
+                    i += 1
+                    continue
+                if brace_kind == "enum":
+                    scope_stack.append(_Scope("enum", brace_name))
+                    stmt.clear()
+                    i += 1
+                    continue
+                if brace_kind == "type":
+                    scope_stack.append(_Scope("type", brace_name))
+                    stmt.clear()
+                    i += 1
+                    continue
+
+                clean_stmt, _ = _strip_stmt_attributes(stmt)
+                no_tpl = _strip_leading_templates(clean_stmt)
+                if _has_top_level_eq(no_tpl):
+                    end_i = _skip_balanced(tokens, i, "{", "}")
+                    if end_i < n and tokens[end_i][0] in (";", ",", "."):
+                        i = end_i
+                        continue
+                    scope_stack.append(_Scope("init"))
+                    stmt.clear()
+                    i += 1
+                    continue
+
+                paren_idx = _find_func_paren(no_tpl)
+                if paren_idx is not None:
+                    close_idx = _skip_balanced(no_tpl, paren_idx, "(", ")")
+                    after_p = no_tpl[close_idx:]
+                    if _has_ctor_init_colon(after_p) and stmt and (_is_ident(stmt[-1][0]) or stmt[-1][0] == ">"):
+                        end_i = _skip_balanced(tokens, i, "{", "}")
+                        stmt.append(("}", start_off, end_off))
+                        i = end_i
+                        continue
+                    decl, _ = _parse_func_or_fnptr_decl(
+                        stmt, rel, starts, scope_stack, dead_ok_lines, is_definition=True
+                    )
+                    decl_idx: int | None = None
+                    if decl is not None:
+                        decl_idx = len(decls)
+                        decls.append(decl)
+                    scope_stack.append(_Scope("func", decl.name if decl else "", decl_idx=decl_idx, body_start=start_off))
+                    stmt.clear()
+                    i += 1
+                    continue
+
+                end_i = _skip_balanced(tokens, i, "{", "}")
+                if stmt and end_i < n and tokens[end_i][0] in (";", ","):
+                    i = end_i
+                    continue
+                scope_stack.append(_Scope("block"))
+                stmt.clear()
+                i += 1
+                continue
+
+        stmt.append(tokens[i])
+        i += 1
+
+    return decls, stripped
+
+
+def _resolve_git_base(root: Path, base_ref: str) -> str:
+    mb = subprocess.run(
+        ["git", "-C", str(root), "merge-base", base_ref, "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if mb.returncode == 0 and mb.stdout.strip():
+        return mb.stdout.strip()
+    rv = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", base_ref],
+        capture_output=True,
+        text=True,
+    )
+    if rv.returncode == 0 and rv.stdout.strip():
+        return rv.stdout.strip()
+    raise RuntimeError(f"unable to resolve git base ref '{base_ref}' in '{root}'")
+
+
+def _git_added_src_lines(
+    root: Path,
+    resolved_base: str,
+    pfx: str,
+    head_ref: str | None = None,
+) -> tuple[dict[str, set[int]], set[str]]:
+    src_prefix = f"{pfx}src"
+    diff_cmd = ["git", "-C", str(root), "diff", "-M", "-U0", "--no-color", "--diff-filter=AMCR", resolved_base]
+    if head_ref is not None:
+        diff_cmd.append(head_ref)
+    diff_cmd += ["--", src_prefix]
+    proc = subprocess.run(diff_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(f"git diff failed ({proc.returncode}): {proc.stderr.strip()}")
+
+    added: dict[str, set[int]] = collections.defaultdict(set)
+    new_files: set[str] = set()
+    cur_file: str | None = None
+    saw_dev_null = False
+    for line in proc.stdout.splitlines():
+        if line.startswith("--- "):
+            saw_dev_null = line == "--- /dev/null"
+        elif line.startswith("+++ b/"):
+            rel = line[6:].strip()
+            if Path(rel).suffix in CPP_EXTS and "/third_party/" not in f"/{rel}":
+                cur_file = rel
+                if saw_dev_null:
+                    new_files.add(rel)
+            else:
+                cur_file = None
+        elif cur_file is not None and line.startswith("@@ "):
+            hm = _HUNK_RE.match(line)
+            if hm:
+                start = int(hm.group(1))
+                count = int(hm.group(2)) if hm.group(2) is not None else 1
+                if count > 0:
+                    added[cur_file].update(range(start, start + count))
+
+    if head_ref is None:
+        untracked = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", src_prefix],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if untracked.returncode == 0:
+            for raw in untracked.stdout.splitlines():
+                rel = raw.strip()
+                if not rel or Path(rel).suffix not in CPP_EXTS or "/third_party/" in f"/{rel}":
+                    continue
+                fp = root / rel
+                if fp.is_file():
+                    nlines = len(fp.read_text(encoding="utf-8", errors="replace").splitlines())
+                    if nlines > 0:
+                        added[rel].update(range(1, nlines + 1))
+                        new_files.add(rel)
+
+    return dict(added), new_files
+
+
+def _git_file_at_ref(root: Path, ref: str, rel: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(root), "show", f"{ref}:{rel}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def find_dead_wiring(
+    root: Path,
+    pfx: str,
+    base_ref: str,
+    prod_texts: dict[str, str],
+    head_ref: str | None = None,
+) -> list[dict]:
+    resolved_base = _resolve_git_base(root, base_ref)
+    added_by_file, new_files = _git_added_src_lines(root, resolved_base, pfx, head_ref=head_ref)
+    if not added_by_file:
+        return []
+
+    parsed_cache: dict[str, tuple[list[_SymbolDecl], str]] = {}
+
+    def get_parsed(rel: str) -> tuple[list[_SymbolDecl], str]:
+        hit = parsed_cache.get(rel)
+        if hit is not None:
+            return hit
+        text = prod_texts.get(rel)
+        if text is None:
+            fp = root / rel
+            text = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else ""
+        res = _extract_cpp_declarations(rel, text)
+        parsed_cache[rel] = res
+        return res
+
+    candidates: list[_SymbolDecl] = []
+    for rel, added_lines in sorted(added_by_file.items()):
+        cur_decls, _ = get_parsed(rel)
+        if not cur_decls:
+            continue
+        base_keys: set[tuple[str, str]] = set()
+        if rel not in new_files:
+            base_text = _git_file_at_ref(root, resolved_base, rel)
+            if base_text is not None:
+                base_decls, _ = _extract_cpp_declarations(rel, base_text)
+                base_keys = {(d.kind, d.qualified_name) for d in base_decls}
+        for d in cur_decls:
+            if d.exempt_reason is not None:
+                continue
+            if d.line not in added_lines:
+                continue
+            if (d.kind, d.qualified_name) in base_keys:
+                continue
+            candidates.append(d)
+
+    if not candidates:
+        return []
+
+    cand_names = sorted({c.name for c in candidates})
+    name_re = re.compile(r"\b(?:" + "|".join(re.escape(nm) for nm in cand_names) + r")\b")
+
+    include_prefix = f"{pfx}include/"
+    include_refs: set[str] = set()
+    matches_by_name: dict[str, list[tuple[str, int]]] = collections.defaultdict(list)
+    matched_files: set[str] = set()
+
+    for rel, text in prod_texts.items():
+        if not name_re.search(text):
+            continue
+        if rel in parsed_cache:
+            stripped = parsed_cache[rel][1]
+        else:
+            stripped = _strip_comments_and_strings(text)
+        if rel.startswith(include_prefix):
+            for m in name_re.finditer(stripped):
+                include_refs.add(m.group(0))
+            continue
+        for m in name_re.finditer(stripped):
+            matches_by_name[m.group(0)].append((rel, m.start()))
+            matched_files.add(rel)
+
+    for rel in matched_files:
+        if rel not in parsed_cache:
+            get_parsed(rel)
+
+    func_decl_offsets: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
+    field_decl_offsets: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
+    exempt_methods: set[tuple[str, str]] = set()
+    exempt_free_funcs: set[str] = set()
+
+    for decls, _ in parsed_cache.values():
+        for d in decls:
+            if d.name not in matches_by_name and d.name not in cand_names:
+                continue
+            if d.kind == "function":
+                func_decl_offsets[d.name].add((d.file, d.name_offset))
+                if d.exempt_reason in ("virtual", "override", "maybe_unused", "dead_wiring_ok", "extern_c", "exported", "deleted"):
+                    if d.owner_type:
+                        exempt_methods.add((d.owner_type, d.name))
+                    else:
+                        exempt_free_funcs.add(d.name)
+            elif d.kind == "field":
+                field_decl_offsets[d.name].add((d.file, d.name_offset))
+
+    active: list[_SymbolDecl] = []
+    for c in candidates:
+        if not c.is_internal and c.name in include_refs:
+            continue
+        if c.kind == "function":
+            if c.owner_type and (c.owner_type, c.name) in exempt_methods:
+                continue
+            if c.owner_type is None and c.name in exempt_free_funcs:
+                continue
+        active.append(c)
+
+    if not active:
+        return []
+
+    dead_indices: set[int] = set()
+    dead_spans_by_file: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+
+    def _in_spans(spans: list[tuple[int, int]], off: int) -> bool:
+        return any(s <= off < e for s, e in spans)
+
+    changed_fp = True
+    while changed_fp:
+        changed_fp = False
+        for idx, c in enumerate(active):
+            if idx in dead_indices:
+                continue
+            decl_offs = func_decl_offsets[c.name] if c.kind == "function" else field_decl_offsets[c.name]
+            has_live_ref = False
+            for mfile, moff in matches_by_name.get(c.name, ()):
+                if c.is_internal and mfile != c.file:
+                    continue
+                if (mfile, moff) in decl_offs:
+                    continue
+                if c.kind == "function" and c.body_span is not None and mfile == c.file:
+                    if c.body_span[0] <= moff < c.body_span[1]:
+                        continue
+                if dead_spans_by_file.get(mfile) and _in_spans(dead_spans_by_file[mfile], moff):
+                    continue
+                has_live_ref = True
+                break
+            if not has_live_ref:
+                dead_indices.add(idx)
+                if c.kind == "function" and c.body_span is not None:
+                    dead_spans_by_file[c.file].append(c.body_span)
+                changed_fp = True
+
+    chosen: dict[tuple[str, str, str], _SymbolDecl] = {}
+    for idx in sorted(dead_indices):
+        c = active[idx]
+        key = (c.kind, c.file if c.is_internal else "", c.qualified_name)
+        prev = chosen.get(key)
+        if prev is None or (c.is_definition and not prev.is_definition):
+            chosen[key] = c
+
+    findings: list[dict] = []
+    for c in sorted(chosen.values(), key=lambda x: (x.file, x.line, x.qualified_name)):
+        noun = "callers" if c.kind == "function" else "readers/references"
+        findings.append({
+            "file": c.file,
+            "line": c.line,
+            "kind": c.kind,
+            "name": c.name,
+            "qualified_name": c.qualified_name,
+            "detail": f"newly added {c.kind} '{c.qualified_name}' has 0 production {noun} in src/",
+        })
+    return findings
+
+
 def scan_repo(
     root: Path,
     include_tests: bool = False,
     strict_cosmetic: bool = False,
     diff_base: str | None = None,
     check_stale_allowlists: bool | None = None,
+    dead_wiring_base: str | None = None,
+    enable_ctest_labels: bool = True,
 ) -> dict:
     slices = build_slices(root)
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
@@ -600,6 +1896,7 @@ def scan_repo(
     lut_hashes: dict[str, list[tuple[str, int, str]]] = collections.defaultdict(list)
     body_hashes: dict[str, list[tuple[str, int, str]]] = collections.defaultdict(list)
     all_text_corpus: list[str] = []
+    prod_cpp_texts: dict[str, str] = {}
     candidate_assets: list[str] = []
     seen_src_files: set[str] = set()
     large_files: list[dict] = []
@@ -637,6 +1934,8 @@ def scan_repo(
         hits: list[dict] = []
         if is_cpp:
             trimmed_rel = rel[len(pfx) :] if pfx and rel.startswith(pfx) else rel
+            if trimmed_rel.startswith(("src/", "apps/", "include/")):
+                prod_cpp_texts[rel] = text
             if trimmed_rel.startswith("src/"):
                 seen_src_files.add(trimmed_rel)
                 thresh = LARGE_FILE_ADVISORY_CUDA if Path(rel).suffix.lower() in {".cu", ".cuh"} else LARGE_FILE_ADVISORY_CPP
@@ -660,11 +1959,39 @@ def scan_repo(
         if hits:
             slice_files[sl].append({"file": rel, "loc": len(lines), "hit_count": len(hits), "hits": hits})
 
+    effective_dw_base = dead_wiring_base if dead_wiring_base is not None else diff_base
+    dead_wiring: list[dict] = []
+    if effective_dw_base:
+        dead_wiring = find_dead_wiring(root, pfx, effective_dw_base, prod_cpp_texts)
+        if dead_wiring:
+            dw_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+            for item in dead_wiring:
+                dw_by_file[item["file"]].append({
+                    "line": item["line"],
+                    "rule": "dead_wiring",
+                    "detail": item["detail"],
+                })
+            for dw_rel, dw_hits in sorted(dw_by_file.items()):
+                sl_dw = classify_slice(dw_rel, slices) or "3_core_engine_cli"
+                existing = next((e for e in slice_files[sl_dw] if e["file"] == dw_rel), None)
+                if existing is not None:
+                    existing["hits"].extend(dw_hits)
+                    existing["hit_count"] = len(existing["hits"])
+                else:
+                    loc_dw = len(prod_cpp_texts.get(dw_rel, "").splitlines())
+                    slice_files[sl_dw].append({
+                        "file": dw_rel,
+                        "loc": loc_dw,
+                        "hit_count": len(dw_hits),
+                        "hits": dw_hits,
+                    })
+
     if check_stale:
         stale_by_file: dict[str, list[dict]] = collections.defaultdict(list)
         for allowlist_name, entries in (
             ("SLOP_FILENAME_ALLOWLIST", SLOP_FILENAME_ALLOWLIST),
             ("SHARED_FAMILY_FILENAME_ALLOWLIST", SHARED_FAMILY_FILENAME_ALLOWLIST),
+            ("CANONICAL_FILENAME_ALLOWLIST", CANONICAL_FILENAME_ALLOWLIST),
         ):
             for entry_rel in sorted(entries):
                 if entry_rel not in seen_src_files:
@@ -678,6 +2005,16 @@ def scan_repo(
             sl_stale = classify_slice(full_rel, slices) or "2_models_nn"
             slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
 
+    if enable_ctest_labels:
+        for rel_file, hit in check_ctest_labels(root, pfx, changed):
+            sl_lbl = classify_slice(rel_file, slices) or "4_tests_build_docs"
+            existing = next((e for e in slice_files[sl_lbl] if e["file"] == rel_file), None)
+            if existing is not None:
+                existing["hits"].append(hit)
+                existing["hit_count"] = len(existing["hits"])
+            else:
+                slice_files[sl_lbl].append({"file": rel_file, "loc": 0, "hit_count": 1, "hits": [hit]})
+
     # If the repo itself uses 2-space indentation (>= 50% of C++ files), drop indent_2space noise
     repo_is_2space = two_space_files >= four_space_files
     drop_rules = set()
@@ -689,9 +2026,9 @@ def scan_repo(
     for sl in list(slice_files.keys()):
         kept = []
         for entry in slice_files[sl]:
-            if changed is not None and entry["file"] not in changed:
-                continue
             filtered = [h for h in entry["hits"] if h["rule"] not in drop_rules]
+            if changed is not None and entry["file"] not in changed:
+                filtered = [h for h in filtered if h["rule"] == "dead_wiring"]
             if filtered:
                 entry["hits"] = filtered
                 entry["hit_count"] = len(filtered)
@@ -740,6 +2077,7 @@ def scan_repo(
     return {
         "repo": root.name,
         "diff_base": diff_base,
+        "dead_wiring_base": effective_dw_base,
         "changed_files": sorted(changed) if changed is not None else None,
         "slices_order": [name for name, _ in slices],
         "totals": dict(totals),
@@ -751,6 +2089,7 @@ def scan_repo(
         "dead_goldens": dead_goldens,
         "dead_headers": dead_headers,
         "dead_sources": dead_sources,
+        "dead_wiring": dead_wiring,
         "large_files": sorted(large_files, key=lambda x: -x["loc"]),
         "dup_blocks": [
             {"pair": list(pair), "samples": samples}
@@ -770,6 +2109,7 @@ def format_markdown(report: dict) -> str:
         + len(report["dead_goldens"])
         + len(report["dead_headers"])
         + len(report["dead_sources"])
+        + len(report.get("dead_wiring", []))
     )
     if total_hits == 0 and total_dups == 0:
         lines.append("✅ **Clean** — 0 style, bug-pattern, or cross-repo duplicate hits in changed files.")
@@ -821,6 +2161,10 @@ def format_markdown(report: dict) -> str:
         lines.append("**Uncompiled source files**")
         for s in report["dead_sources"][:12]:
             lines.append(f"- `{s}`")
+    if report.get("dead_wiring"):
+        lines.append("**Dead-wired newly added symbols (0 production references in src/)**")
+        for item in report["dead_wiring"][:15]:
+            lines.append(f"- `{item['file']}:{item['line']}` — `{item['detail']}`")
     return "\n".join(lines).strip() + "\n"
 
 
@@ -829,21 +2173,34 @@ def main() -> int:
     ap.add_argument("repo", nargs="?", default=".", help="Path to repo root")
     ap.add_argument("--include-tests", action="store_true")
     ap.add_argument("--strict-cosmetic", action="store_true", help="Include cosmetic constexpr naming / long_func hits")
-    ap.add_argument("--strict", action="store_true", help="Exit nonzero if any rule hit or dead golden fixture is found")
+    ap.add_argument("--strict", action="store_true", help="Exit nonzero if any rule hit or dead fixture/header/source/wiring is found")
     ap.add_argument("--check-stale-allowlists", action="store_true", default=None, help="Enforce stale allowlist checks even outside REPO_ROOT")
-    ap.add_argument("--diff", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (still indexes whole repo for duplicates)")
+    ap.add_argument("--diff", "--base", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (auto-enables dead-wiring check)")
+    ap.add_argument("--check-dead-wiring", dest="dead_wiring_base", help="Diff-scoped anti-half-wiring gate vs <base-ref>: fail if newly added src/ helpers or fields have 0 production references in src/")
+    ap.add_argument(
+        "--check-ctest-labels",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Audit CMakeLists.txt for missing mt/sanitizer_fast CTest labels (default: enabled)",
+    )
     ap.add_argument("--markdown", action="store_true", help="Print GitHub PR comment markdown")
     ap.add_argument("--json", dest="json_out")
     ap.add_argument("--top", type=int, default=6)
     args = ap.parse_args()
 
-    report = scan_repo(
-        Path(args.repo).resolve(),
-        include_tests=args.include_tests,
-        strict_cosmetic=args.strict_cosmetic,
-        diff_base=args.diff_base,
-        check_stale_allowlists=args.check_stale_allowlists,
-    )
+    try:
+        report = scan_repo(
+            Path(args.repo).resolve(),
+            include_tests=args.include_tests,
+            strict_cosmetic=args.strict_cosmetic,
+            diff_base=args.diff_base,
+            check_stale_allowlists=args.check_stale_allowlists,
+            dead_wiring_base=args.dead_wiring_base,
+            enable_ctest_labels=args.check_ctest_labels,
+        )
+    except RuntimeError as exc:
+        print(f"style-scan ERROR: {exc}", file=sys.stderr)
+        return 1
     scanned = sum(v for k, v in report["totals"].items() if k.endswith("_total_files"))
     if not scanned:
         # An empty scan surface is indistinguishable from a clean repo in the totals above:
@@ -860,6 +2217,7 @@ def main() -> int:
         or bool(report["dead_goldens"])
         or bool(report["dead_headers"])
         or bool(report["dead_sources"])
+        or bool(report.get("dead_wiring"))
     )
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2))
@@ -888,6 +2246,10 @@ def main() -> int:
         print(f"\nUncompiled source files (not in CMakeLists.txt): {len(report['dead_sources'])}")
         for s in report["dead_sources"]:
             print(f"  {s}")
+    if report.get("dead_wiring"):
+        print(f"\nDead-wired newly added symbols (0 production references in src/): {len(report['dead_wiring'])}")
+        for item in report["dead_wiring"]:
+            print(f"  {item['file']}:{item['line']}: {item['detail']}")
 
     if report["dup_luts"]:
         print(f"\nDuplicate lookup tables / constexpr arrays: {len(report['dup_luts'])}")
@@ -914,6 +2276,15 @@ def main() -> int:
         )
         for lf in report["large_files"][:10]:
             print(f"  {lf['file']}: {lf['loc']} LOC (>{lf['threshold']})")
+
+    for sl, files in report["slices"].items():
+        if not files:
+            continue
+        print(f"\n--- {sl} (top {args.top}) ---")
+        for f in files[: args.top]:
+            print(f"  {f['file']} ({f['hit_count']} hits)")
+            for h in f["hits"][:6]:
+                print(f"    L{h['line']}: [{h['rule']}] {h['detail']}")
 
     if args.strict and strict_fail:
         return 1

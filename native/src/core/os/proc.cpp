@@ -994,4 +994,49 @@ int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin
   return proc.finish(0, cancel);
 }
 
+namespace detail {
+
+bool is_wsl_osrelease(std::string_view osrelease) noexcept {
+  auto contains_icase = [&](std::string_view needle) noexcept -> bool {
+    if (needle.empty() || osrelease.size() < needle.size()) return false;
+    for (std::size_t i = 0; i <= osrelease.size() - needle.size(); ++i) {
+      std::size_t j = 0;
+      for (; j < needle.size(); ++j) {
+        const char c = osrelease[i + j];
+        if (((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c) != needle[j]) break;
+      }
+      if (j == needle.size()) return true;
+    }
+    return false;
+  };
+  return contains_icase("microsoft") || contains_icase("wsl");
+}
+
+}  // namespace detail
+
+bool is_wsl() noexcept {
+  static const bool cached = []() noexcept -> bool {
+#ifdef _WIN32
+    char sim_buf[8]{};
+    return GetEnvironmentVariableA("TELA_SIMULATE_WSL2", sim_buf, sizeof(sim_buf)) == 1 && sim_buf[0] == '1';
+#else
+    if (const char* sim = std::getenv("TELA_SIMULATE_WSL2"); sim && sim[0] == '1' && sim[1] == '\0') return true;
+#if defined(__linux__)
+    if (::access("/dev/dxg", F_OK) == 0) return true;
+    for (const char* path : {"/proc/sys/kernel/osrelease", "/proc/version"}) {
+      if (const int fd = ::open(path, O_RDONLY | O_CLOEXEC); fd >= 0) {
+        char buf[256]{};
+        ssize_t n = 0;
+        do { n = ::read(fd, buf, sizeof(buf)); } while (n < 0 && errno == EINTR);
+        ::close(fd);
+        if (n > 0 && detail::is_wsl_osrelease(std::string_view(buf, static_cast<std::size_t>(n)))) return true;
+      }
+    }
+#endif
+    return false;
+#endif
+  }();
+  return cached;
+}
+
 }

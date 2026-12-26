@@ -1,6 +1,8 @@
 #include "core/pinned_uploader.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/math.h"
 #include "core/perf.h"
 
@@ -80,14 +82,11 @@ bool PinnedUploader::ensure_gpu() {
     if (clear) clear_gpu_buffers();
     return false;
   };
-  const os::HostMemInfo mem = os::host_mem_info();
-  const std::size_t avail_bytes = mem.effective_available_bytes();
-  if (mem.total_bytes > 0 && (2 * alloc_bytes > avail_bytes || k_headroom_bytes > avail_bytes - 2 * alloc_bytes))
-    return fail("low_host_ram", false);
   try {
+    const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
     for (int i = 0; i < 2; ++i) {
-      buf_[i] = std::make_unique<Pinned>(alloc_bytes, k_headroom_bytes);
-      if (!buf_[i]->is_pinned()) return fail("pinned_alloc_failed", true);
+      buf_[i] = try_pin(alloc_bytes, headroom_bytes);
+      if (!buf_[i] || !buf_[i]->is_pinned()) return fail("pinned_alloc_failed", true);
       done_[i] = gpu::Event::create(cudaEventDisableTiming);
     }
   } catch (const std::exception&) {
@@ -97,12 +96,26 @@ bool PinnedUploader::ensure_gpu() {
   return true;
 }
 
+std::size_t PinnedUploader::host_bounce_limit() const noexcept {
+  if (host_bounce_) return host_bounce_payload_bytes_;
+  std::size_t payload = std::min(k_host_bounce_bytes, slot_bytes_);
+  if (const auto ram = cuda::memory_ledger().inspect({admission::ResourceKind::ram, 0}); ram && ram->account.cap_bytes) {
+    const std::size_t rem = vram::sat_sub(*ram->account.cap_bytes, ram->account.owned_bytes);
+    if (rem > 2 * k_direct_align_bytes) {
+      const std::size_t max_pay = ((rem - 2 * k_direct_align_bytes) / k_direct_align_bytes) * k_direct_align_bytes;
+      if (max_pay >= (std::size_t(64) << 10) && max_pay < payload) payload = max_pay;
+    }
+  }
+  return std::max(payload, k_direct_align_bytes);
+}
+
 std::byte* PinnedUploader::ensure_host_bounce() {
   if (!host_bounce_) {
-    host_bounce_alloc_bytes_ = k_host_bounce_bytes + 2 * k_direct_align_bytes;
-    host_bounce_ = static_cast<std::byte*>(os::alloc_host(host_bounce_alloc_bytes_));
+    const std::size_t payload = host_bounce_limit();
+    host_bounce_ = Pinned::unpinned(payload + 2 * k_direct_align_bytes);
+    host_bounce_payload_bytes_ = payload;
   }
-  return host_bounce_;
+  return host_bounce_->data();
 }
 
 std::byte* PinnedUploader::acquire_slot() {
@@ -227,7 +240,7 @@ void PinnedUploader::upload_bounce(void* dst_dev, const os::MappedFile* file, st
   auto* dst = static_cast<std::byte*>(dst_dev);
   auto* bounce = ensure_host_bounce();
   for (std::size_t off = 0; off < bytes;) {
-    const std::size_t chunk = std::min(k_host_bounce_bytes, bytes - off);
+    const std::size_t chunk = std::min(host_bounce_payload_bytes_, bytes - off);
     const std::size_t file_off = file_offset + off;
     const FilePlan plan = plan_read(file, file_off, chunk);
     const std::size_t base_off = fill_from_file(bounce, file, file_off, chunk, plan);
@@ -371,7 +384,7 @@ void PinnedUploader::download_chunks(const void* src_dev, std::size_t bytes, cud
   if (!ensure_gpu()) {
     std::byte* bounce = ensure_host_bounce();
     for (std::size_t off = 0; off < bytes;) {
-      const std::size_t chunk = std::min(k_host_bounce_bytes, bytes - off);
+      const std::size_t chunk = std::min(host_bounce_payload_bytes_, bytes - off);
       CUDA_CHECK(cudaMemcpyAsync(bounce, src + off, chunk, cudaMemcpyDeviceToHost, stream));
       gpu::sync_setup(stream);
       on_chunk(ctx, bounce, chunk);
@@ -442,11 +455,12 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
       continue;
     }
 
-    if (first.src.bytes > k_host_bounce_bytes) {
+    const std::size_t bounce_cap = host_bounce_limit();
+    if (first.src.bytes > bounce_cap) {
       auto* dst = static_cast<std::byte*>(first.dst_host);
       const os::MappedFile* file = first.src.file;
       for (std::size_t off = 0; off < first.src.bytes;) {
-        const std::size_t chunk = std::min(k_host_bounce_bytes, first.src.bytes - off);
+        const std::size_t chunk = std::min(bounce_cap, first.src.bytes - off);
         const std::size_t file_off = first.src.offset_bytes + off;
         read_host_chunk(dst + off, file, file_off, chunk, plan_read(file, file_off, chunk));
         off += chunk;
@@ -456,7 +470,7 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
     }
 
     std::size_t span_start = 0, span_end = 0;
-    const std::size_t j = coalesce_span(copies, order, i, k_host_bounce_bytes, span_start, span_end);
+    const std::size_t j = coalesce_span(copies, order, i, bounce_cap, span_start, span_end);
     const std::size_t span_bytes = span_end - span_start;
     const os::MappedFile* file = first.src.file;
     const FilePlan plan = plan_read(file, span_start, span_bytes);
@@ -602,11 +616,8 @@ void PinnedUploader::stop_workers() noexcept {
 
 void PinnedUploader::release_staging_locked() noexcept {
   release_gpu_locked();
-  if (host_bounce_) {
-    os::free_host(host_bounce_, host_bounce_alloc_bytes_);
-    host_bounce_ = nullptr;
-    host_bounce_alloc_bytes_ = 0;
-  }
+  host_bounce_.reset();
+  host_bounce_payload_bytes_ = 0;
 }
 
 void PinnedUploader::release_staging() noexcept {
