@@ -1289,7 +1289,7 @@ struct FastDecoder::Impl {
   std::size_t static_bytes = 0;
   std::size_t slot_bytes = 0;
   std::unique_ptr<Pinned> static_buf;
-  LayerTable layers;
+  mutable LayerTable layers;
   mutable std::unique_ptr<Pinned> pinned_io;
   mutable PinnedUploader uploader;
 
