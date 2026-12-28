@@ -64,6 +64,7 @@ namespace hessian { class Capture; struct LayerSpec; }
 
 struct Request {
   looped::Run* loop = nullptr;
+  bool require_vram_fit = false;
   layout::Layout layout;
   std::vector<__nv_bfloat16> text;
   std::vector<float> cond_video;

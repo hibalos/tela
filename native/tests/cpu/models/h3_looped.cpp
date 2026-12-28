@@ -145,12 +145,17 @@ void proxy_coordinates() {
 void cache_budget() {
   constexpr std::size_t gib = 1ull << 30, budget = 12 * gib;
   require(proxy_edge(budget) == 256 && proxy_edge(18 * gib) == 384 && proxy_edge(9 * gib) == 192, "proxy policy");
+  require(proxy_edges(18 * gib, 0) == std::vector<int>{384, 256, 192}, "18 GiB proxy step-down");
+  require(proxy_edges(budget, 0) == std::vector<int>{256, 192}, "12 GiB proxy step-down");
+  require(proxy_edges(9 * gib, 0) == std::vector<int>{192}, "9 GiB proxy step-down");
+  require(proxy_edges(budget, 384) == std::vector<int>{384}, "explicit proxy edge preserved");
   using layout::Kind;
   constexpr int frames = 13, text = 256, start = text + 4;
   constexpr int rows = start + frames * 24 * 42;
   const layout::Segment parts[] = {{0, text, Kind::text}, {text, start, Kind::audio},
                                    {start, rows, Kind::video, frames, 24, 42}};
   Request r;
+  require(!r.require_vram_fit, "default request fit flag");
   r.layout = layout::regroup(parts, std::vector<double>(3 * rows), std::vector<std::uint8_t>(text));
   Run run;
   r.loop = &run;
@@ -171,13 +176,32 @@ void cache_budget() {
     ++attempts;
     const auto full = tight();
     require(full.fits && full.resident_bytes < 3 * gib, "full INT8 must fit with little DiT residency");
-    auto shape = run.cache.shape;
-    const auto [h, w] = proxy_size(768, 1344, proxy_edge(budget));
-    shape.video = frames * (h / (patch * latent_pixels)) * (w / (patch * latent_pixels));
-    return estimate(shape).accepts_cache(true);
+    for (int edge : proxy_edges(budget, 0)) {
+      auto shape = run.cache.shape;
+      const auto [h, w] = proxy_size(768, 1344, edge);
+      shape.video = frames * (h / (patch * latent_pixels)) * (w / (patch * latent_pixels));
+      if (estimate(shape).accepts_cache(true)) return true;
+    }
+    return false;
   };
   require(models::h3::choose_cache(opts, false, r, tight, proxy) == "proxy_gpu_int8" && attempts == 1,
           "auto should preserve DiT residency on 12 GiB");
+  int stepped_edge = 0;
+  const auto ref_step_down = [&] {
+    for (int edge : proxy_edges(budget, 0)) {
+      auto shape = run.cache.shape;
+      shape.keep += 4400;
+      const auto [h, w] = proxy_size(768, 1344, edge);
+      shape.video = frames * (h / (patch * latent_pixels)) * (w / (patch * latent_pixels));
+      if (estimate(shape).accepts_cache(true)) {
+        stepped_edge = edge;
+        return true;
+      }
+    }
+    return false;
+  };
+  require(models::h3::choose_cache(opts, false, r, tight, ref_step_down) == "proxy_gpu_int8" && stepped_edge == 192,
+          "Ref2VA proxy should step down from 256 to 192");
   opts.kv = TailKv::gpu_int8;
   require(models::h3::choose_cache(opts, false, r, tight, proxy) == "gpu_int8" && attempts == 1, "explicit KV override");
   opts.kv = TailKv::proxy_gpu_int8;
@@ -192,6 +216,9 @@ void cache_budget() {
   require(models::h3::choose_cache(opts, false, r, no_cache, exhausted) == "recompute" && !run.cache.enabled(),
           "recoverable proxy failure did not recompute");
   const auto oom = [] { return PlanFit{123, 456, 0, false, false}; };
+  const auto p1_msg = check::error_of([&] { oom().require_fit("audio tail phase 1"); });
+  require(p1_msg.find("audio tail phase 1") != std::string::npos && p1_msg.find("456 bytes") != std::string::npos,
+          "phase 1 fail-closed message");
   for (const auto mode : {TailKv::automatic, TailKv::recompute}) {
     opts.kv = mode;
     const auto msg = check::error_of([&] { models::h3::choose_cache(opts, false, r, oom, exhausted); });

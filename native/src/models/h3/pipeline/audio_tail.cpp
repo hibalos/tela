@@ -175,26 +175,34 @@ bool proxy(model::Model& net, const model::Options& opts, engine::Codecs& codecs
   if (!std::filesystem::is_regular_file(opts.video_vae, ec) || !std::filesystem::is_regular_file(opts.video_vae_decode, ec))
     return false;
   const int h = request.video_h, w = request.video_w, t = request.video_t;
-  const auto budget = effective_budget_bytes(net, opts.device, opts.vram_budget_bytes);
-  const int auto_edge = model::looped::proxy_edge(budget);
-  const auto [ph, pw] = model::looped::proxy_size(h * model::latent_pixels, w * model::latent_pixels,
-                                                 opts.looped.proxy_edge ? opts.looped.proxy_edge : auto_edge);
-  if (ph >= h * model::latent_pixels && pw >= w * model::latent_pixels) return false;
   const auto frames = vae::Decoder::output_frames(t);
   if (vae::Encoder::latent_frames(frames) != t) return false;
+  const auto budget = effective_budget_bytes(net, opts.device, opts.vram_budget_bytes);
+  auto& cache = request.loop->cache;
+  const bool automatic = opts.looped.kv == TailKv::automatic;
+  int ph = 0, pw = 0;
+  model::Request small;
+  for (int edge : model::looped::proxy_edges(budget, opts.looped.proxy_edge)) {
+    const auto [ch, cw] = model::looped::proxy_size(h * model::latent_pixels, w * model::latent_pixels, edge);
+    if (ch >= h * model::latent_pixels && cw >= w * model::latent_pixels) continue;
+    model::Request candidate = request;
+    proxy_layout(candidate, ch / model::latent_pixels, cw / model::latent_pixels);
+    cache.layout_for(candidate.layout);
+    cache.shape.storage = Storage::int8;
+    if (model::looped::plan_fit(net, candidate, attention).accepts_cache(automatic)) {
+      ph = ch;
+      pw = cw;
+      small = std::move(candidate);
+      break;
+    }
+  }
+  if (!ph) return false;
   const Safetensors encoder(opts.video_vae);
   if (!encoder.has("encoder.conv_in.weight")) return false;
   std::size_t encoder_host = 0;
   for (const auto& key : encoder.names())
     if (key.starts_with("encoder.") || key.starts_with("quant_conv."))
       encoder_host = vram::sat_add(encoder_host, encoder.at(key).bytes);
-  model::Request small = request;
-  proxy_layout(small, ph / model::latent_pixels, pw / model::latent_pixels);
-  auto& cache = request.loop->cache;
-  cache.layout_for(small.layout);
-  cache.shape.storage = Storage::int8;
-  const bool automatic = opts.looped.kv == TailKv::automatic;
-  if (!model::looped::plan_fit(net, small, attention).accepts_cache(automatic)) return false;
 
   const auto bytes = os::checked_rgb_bytes(frames, ph, pw);
   const auto chunk = vae::Decoder::chunk_host_bytes(t, h, w);

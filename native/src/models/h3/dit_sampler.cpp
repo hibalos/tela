@@ -1169,7 +1169,9 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
       });
 
-  if (request.loop) loop_fit(plan).require_fit(request.loop->tail ? "audio tail" : "Looped DiT");
+  if (request.loop || request.require_vram_fit)
+    loop_fit(plan).require_fit(request.loop && request.loop->tail ? "audio tail"
+                               : request.loop ? "Looped DiT" : "audio tail phase 1");
   int chosen_idx = plan.picked.index;
   int resident = plan.has_blocks ? plan.picked.resident_blocks : block_count;
   if (chosen_idx < 0) {

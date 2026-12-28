@@ -39,6 +39,16 @@ int proxy_edge(std::size_t budget_bytes) noexcept {
   return budget_bytes >= k_large_budget ? k_large_edge : budget_bytes >= k_medium_budget ? k_medium_edge : k_small_edge;
 }
 
+std::vector<int> proxy_edges(std::size_t budget_bytes, int requested) {
+  if (requested > 0) return {requested};
+  constexpr int k_large_edge = 384, k_medium_edge = 256, k_small_edge = 192;
+  const int top = proxy_edge(budget_bytes);
+  std::vector<int> edges;
+  for (int edge : {k_large_edge, k_medium_edge, k_small_edge})
+    if (edge <= top) edges.push_back(edge);
+  return edges;
+}
+
 std::pair<int, int> proxy_size(int h, int w, int edge) {
   if (std::min({h, w, edge}) < 1) throw std::invalid_argument("invalid audio proxy dimensions");
   const double scale = std::min(1.0, double(edge) / std::min(h, w));

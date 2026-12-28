@@ -1271,7 +1271,11 @@ class H3Pipeline final : public engine::Pipeline {
     const auto& settings = options_.looped;
     const bool tail = models::h3::validate_tail(settings, model_.weights.head, s);
     auto& loop = s.loop;
-    ScopeGuard detach_loop{[&] { s.request.loop = nullptr; }};
+    ScopeGuard detach_loop{[&] {
+      s.request.loop = nullptr;
+      s.request.require_vram_fit = false;
+    }};
+    s.request.require_vram_fit = tail;
     if (settings.hybrid() || (tail && settings.tail_mode() == model::TailMode::carry_step1)) {
       if (s.request.has_cfg() || !s.request.guidance.is_default() ||
           !s.request.control_latent.empty() || s.request.layout_no_kf.rows || s.request.spectral.active() ||

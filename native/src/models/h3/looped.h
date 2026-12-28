@@ -104,6 +104,7 @@ struct PlanFit {
 };
 PlanFit plan_fit(const Model& model, const Request& request, const plan::Settings& attention);
 int proxy_edge(std::size_t budget_bytes) noexcept;
+std::vector<int> proxy_edges(std::size_t budget_bytes, int requested);
 void prepare_tail(Request& request, Run& run, const LoopedSettings& settings, const Result& result);
 }
 }

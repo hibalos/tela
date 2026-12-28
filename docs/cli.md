@@ -496,11 +496,11 @@ tela render --checkpoint base.safetensors --looped-adapter looped_adapter/looped
 | `--looped-pih3 <path>` | discover | Use aligned head, modulation and residual LoRAs on steps 2 and 3 only. |
 | `--looped-loops 0..4` | 3 | Total passes including the first. Use 0 with pi-H3 for a hybrid comparison. |
 | `--looped-lora-scale`, `--looped-alpha-mult` | 1 each | Scale recurrent adapter branches and set the video and audio write-back gates to `tanh(alpha) * alpha_mult`. |
-| `--looped-xsa on\|off` | on | Apply gated self-value subtraction to video heads from the second pass. |
+| `--looped-xsa on\|off` | on | Apply gated self-value subtraction to visual tokens (video, reference images and image conditions) from the second pass. |
 | `--audio-tail off\|carry_step1\|v2a_fresh` | carry_step1 with Looped or pi-H3, otherwise off | Refine generated audio on the final video using base weights. Carry starts after step 1 at u = 3/7. Fresh starts from noise at u = 1. |
 | `--audio-tail-steps 1..1024`, `--audio-tail-solver euler\|ab2` | 12, euler | Set the audio integration length and solver. AB2 uses variable step sizes. |
 | `--audio-tail-kv` | auto | Choose `gpu_bf16`, `gpu_int8`, `gpu_fp8`, `proxy_gpu_int8`, `cpu_int8` or `recompute`. |
-| `--audio-tail-proxy-edge <px>` | 0 | Short edge for the VAE proxy. Zero selects an edge from available memory. |
+| `--audio-tail-proxy-edge <px>` | 0 | Short edge for the VAE proxy. Zero steps down automatically (`384`, `256`, `192`) to fit available memory. |
 | `--grain-stabilize 0..1` | 0.85 for recurrent renders, otherwise 0 | Stabilize high-frequency detail in decoded video. Zero bypasses the filter. |
 
 Looped and carry use four Euler intervals with unshifted knots `1,5/7,3/7,1/7,0` and video/audio shifts `12/3`. Omit `--knots` or supply the matching shifted video schedule. Use one complete render, CFG 1, a fixed layout and no ControlNet, DWD, spectral trace or latent upscaler. Forced or masked audio and `--audio none` disable the implicit tail. Looped and audio tail reject automatic windowing, PDD and horizon-basis heads, and `--capture-hessians`.
