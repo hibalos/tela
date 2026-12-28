@@ -134,6 +134,12 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   return layout;
 }
 
+void set_audio_columns(std::span<double> positions, std::span<const double> columns) {
+  const auto rows = positions.size() / 3;
+  for (std::size_t i = 0; i < rows; ++i)
+    positions[3 * i + 2] = i < rows / 2 ? columns.front() : columns.back();
+}
+
 std::vector<double> spatial_axis(int dim, int h, int w) {
   const double ratio = dim / std::sqrt(double(h) * w);
   const int n = dim / model::patch;

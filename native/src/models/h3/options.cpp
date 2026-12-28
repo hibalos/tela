@@ -443,6 +443,42 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.prefix_noise_aug = aug;
   } else if (key == "audio") {
     apply_audio(options, key, value);
+  } else if (key == "looped-adapter") {
+    set_opt_path(options.looped.adapter, key, value);
+  } else if (key == "looped-pih3") {
+    set_opt_path(options.looped.pih3, key, value);
+  } else if (key == "looped-loops") {
+    options.looped.loops = number<int>(key, value, value);
+    if (options.looped.loops < 0 || options.looped.loops > 4) fail(key, value, "expected 0..4");
+  } else if (key == "looped-lora-scale") {
+    options.looped.lora_scale = number<float>(key, value, value);
+  } else if (key == "looped-alpha-mult") {
+    options.looped.alpha_mult = number<float>(key, value, value);
+  } else if (key == "looped-xsa") {
+    options.looped.xsa = toggle(key, value);
+  } else if (key == "audio-tail") {
+    static constexpr std::pair<std::string_view, TailMode> modes[] = {
+        {"off", TailMode::off}, {"carry_step1", TailMode::carry_step1}, {"v2a_fresh", TailMode::v2a_fresh}};
+    options.looped.tail = named(key, value, modes);
+  } else if (key == "audio-tail-steps") {
+    options.looped.tail_steps = number<int>(key, value, value);
+    if (options.looped.tail_steps < 1 || options.looped.tail_steps > 1024) fail(key, value, "expected 1..1024");
+  } else if (key == "audio-tail-kv") {
+    static constexpr std::pair<std::string_view, TailKv> modes[] = {
+        {"auto", TailKv::automatic}, {"gpu_bf16", TailKv::gpu_bf16}, {"gpu_int8", TailKv::gpu_int8},
+        {"gpu_fp8", TailKv::gpu_fp8}, {"proxy_gpu_int8", TailKv::proxy_gpu_int8},
+        {"cpu_int8", TailKv::cpu_int8}, {"recompute", TailKv::recompute}};
+    options.looped.kv = named(key, value, modes);
+  } else if (key == "audio-tail-proxy-edge") {
+    options.looped.proxy_edge = number<int>(key, value, value);
+    if (options.looped.proxy_edge < 0) fail(key, value, "expected a nonnegative short edge");
+  } else if (key == "audio-tail-solver") {
+    static constexpr std::pair<std::string_view, bool> solvers[] = {{"euler", false}, {"ab2", true}};
+    options.looped.ab2 = named(key, value, solvers);
+  } else if (key == "grain-stabilize") {
+    const float strength = number<float>(key, value, value);
+    if (strength < 0.f || strength > 1.f) fail(key, value, "expected 0..1");
+    options.looped.grain = strength;
   } else if (key == "knots") {
     options.pack.knots = parse_knots(key, value);
     options.steps = 0, state.has_knots = true;
@@ -678,6 +714,18 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"window-blend", K::text, H::allow},
       {"prefix-noise-aug", K::number, H::allow},
       {"audio", K::text, H::allow},
+      {"looped-adapter", K::model_asset, H::bare_model_id, R::none, "diffusion_models"},
+      {"looped-pih3", K::model_asset, H::bare_model_id, R::none, "diffusion_models"},
+      {"looped-loops", K::integer, H::allow},
+      {"looped-lora-scale", K::number, H::allow},
+      {"looped-alpha-mult", K::number, H::allow},
+      {"looped-xsa", K::text, H::allow},
+      {"audio-tail", K::text, H::allow},
+      {"audio-tail-steps", K::integer, H::allow},
+      {"audio-tail-kv", K::text, H::allow},
+      {"audio-tail-proxy-edge", K::integer, H::allow},
+      {"audio-tail-solver", K::text, H::allow},
+      {"grain-stabilize", K::number, H::allow},
       {"knots", K::text, H::allow},
       {"shift", K::text, H::allow},
       {"guide-megapixels", K::number, H::allow},
@@ -988,12 +1036,13 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
   namespace fs = std::filesystem;
   opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
-  if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
-    opts.video_vae = opts.video_vae_decode;
+  const bool need_encoder = !opts.has_explicit_video_vae && !fs::exists(opts.video_vae);
   std::error_code dec_ec;
-  if (!opts.has_explicit_vae_decode_precision && fs::is_regular_file(opts.video_vae_decode, dec_ec) && !dec_ec) {
+  if ((need_encoder || !opts.has_explicit_vae_decode_precision) && fs::is_regular_file(opts.video_vae_decode, dec_ec)) {
     try {
-      if (vae::Decoder::is_float_checkpoint(Safetensors(opts.video_vae_decode)))
+      const Safetensors decoder(opts.video_vae_decode);
+      if (need_encoder && decoder.has("encoder.conv_in.weight")) opts.video_vae = opts.video_vae_decode;
+      if (!opts.has_explicit_vae_decode_precision && vae::Decoder::is_float_checkpoint(decoder))
         opts.vae_decode_precision = vae::DecodePrecision::fp16;
     } catch (const std::exception&) {
     }
@@ -1084,6 +1133,51 @@ void check_early_stop(const Options& options) {
     throw engine::ValidationError("stop-preview: cannot be combined with --decode=off", "stop-preview");
 }
 
+}
+
+void resolve_looped(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_log) {
+  namespace fs = std::filesystem;
+  LoopedSettings& s = opts.looped;
+  if (!s.adapter.empty()) {
+    s.adapter = parse::resolve_model(s.adapter, "diffusion_models", roots, "looped-adapter", true, emit_log);
+    if (s.pih3.empty()) {
+      const auto dir = s.adapter.parent_path();
+      for (const auto& root : {dir, dir.parent_path()}) {
+        const auto path = root / "pih3_step23_aligned" / "diffusion_pytorch_model.safetensors";
+        if (fs::is_regular_file(path)) {
+          s.pih3 = path;
+          break;
+        }
+      }
+      if (s.pih3.empty() && emit_log)
+        warn("looped", "pih3_step23_aligned was not found. Steps 2 and 3 will use the base checkpoint.");
+    }
+  }
+  if (!s.pih3.empty())
+    s.pih3 = parse::resolve_model(s.pih3, "diffusion_models", roots, "looped-pih3", true, emit_log);
+  if (!s.hybrid() && s.tail_mode() == TailMode::off) return;
+  if (!opts.capture_hessians.empty())
+    throw engine::ValidationError("Looped and audio tail are incompatible with --capture-hessians", "capture-hessians");
+  if (opts.window_frames || opts.stop_after_step || opts.latent_upscaler.active() || !opts.dwd_adapter.empty() ||
+      opts.pack.resume_step || opts.spectral.active())
+    throw engine::ValidationError("Looped and audio tail require a single complete render", "audio-tail");
+  if (!s.hybrid() && s.tail_mode() != TailMode::carry_step1) return;
+  if (opts.auto_preset_lora_count && opts.auto_preset_lora_count <= opts.loras.size()) {
+    opts.loras.erase(opts.loras.begin(), opts.loras.begin() + std::ptrdiff_t(opts.auto_preset_lora_count));
+    opts.auto_preset_lora_count = 0;
+  }
+  const auto knots = shifted_schedule(4, shift_video);
+  if (opts.has_explicit_knots && (opts.steps != 0 ? opts.steps != 4 :
+      !std::equal(knots.begin(), knots.end(), opts.pack.knots.begin(), opts.pack.knots.end(),
+                  [](float a, float b) { return std::abs(a - b) < 1e-5f; })))
+    throw engine::ValidationError("Looped requires the four pi-H3 video sigma intervals", "knots");
+  opts.pack.knots = knots;
+  opts.has_explicit_knots = true;
+  opts.pack.shift_video = shift_video;
+  opts.pack.shift_audio = shift_audio;
+  opts.pack.sampler = Sampler::euler;
+  opts.sampler_name = "euler";
+  opts.steps = 0;
 }
 
 Options parse(const engine::Options& common, bool dedupe_loras) {

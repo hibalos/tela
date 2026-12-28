@@ -8,6 +8,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/safetensors.h"
 #include "models/common/blob_store.h"
 #include "models/common/codec_retain.h"
 #include "gpu/memory_plan.h"
@@ -592,7 +593,8 @@ struct Codecs::Impl {
       }
       return s;
     }
-    if (!has_venc && exists(paths.video_vae)) s.video_enc = load_video_enc(budget);
+    if (!has_venc && exists(paths.video_vae) && Safetensors(paths.video_vae).has("encoder.conv_in.weight"))
+      s.video_enc = load_video_enc(budget);
     if (!has_vdec && exists(paths.video_vae_decode)) s.video_dec = load_video_dec(budget);
     if (!has_audio && exists(paths.audio_vae)) s.audio = load_audio();
     return s;

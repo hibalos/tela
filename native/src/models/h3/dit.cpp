@@ -5,6 +5,7 @@
 #include "models/h3/controlnet.h"
 #include "models/h3/hessian.h"
 #include "models/h3/qkv.h"
+#include "models/h3/looped.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
 
@@ -231,7 +232,7 @@ std::span<const lora::Factors> rebase_branch_span(std::span<const lora::Factors>
 
 void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                           const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__nv_bfloat16> h,
-                          const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac) {
+                          const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac, const looped::Pass& pass) {
   const gpu::Precision& precision = model.profile.precision;
   Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
@@ -239,7 +240,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   const int stat_slot = at.block * k_qkv_branches + b.qkv_cfg_branch;
   float* lagged_k_mean = b.qkv_stats + std::size_t(stat_slot) * attn::chunked::stats_floats_per_slot(heads);
   float* lagged_v_peak = lagged_k_mean + std::size_t(heads) * attn::head_dim;
-  const bool has_lagged = b.qkv_stats_valid[stat_slot];
+  const bool has_lagged = !pass.run && b.qkv_stats_valid[stat_slot];
   const int tail_begin = plan::reusable_begin(*at.layout);
   const int G = std::max(1, b.head_groups);
   const int g_heads = heads / G;
@@ -279,7 +280,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   }
 
   perf::state().record_fusion("qkv_chunk", true);
-  std::array<std::vector<lora::Factors>, 3> br_sub;
+  auto& br_sub = model.qkv_slices;
   const attn::Shape dense_shape = attn::pick_shape(precision.dense, gpu::device(model.profile.facts));
   const auto* dense_order = is_dense ? static_cast<const std::int32_t*>(b.plan_state) : nullptr;
   const auto* dense_inv = is_dense ? (dense_order + std::size_t(heads) * total_rows) : nullptr;
@@ -348,12 +349,15 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
         if (reuse_store)
           attn::chunked::extract_reuse_kv_chunk(view, block.k_norm, b.rope, eps, r0, len, tail_begin, total_rows,
                                                 g_heads, reuse_store, stream, heads, h0);
-        consume_chunk(view, r0, len);
+        if (pass.gate != 0.f || pass.cached()) pass.consume(view, r0, len, g_heads, block, b.rope, stream);
+        if (!pass.replay) consume_chunk(view, r0, len);
       }
       if (reuse_load) consume_tail(reuse_load);
     };
 
-    if (is_dense) {
+    if (pass.replay) {
+      feed_chunks([](const attn::chunked::QkvChunkView&, int, int) {}, [](const __nv_bfloat16*) {});
+    } else if (is_dense) {
       const attn::chunked::DenseCtx dctx = attn::chunked::dense_begin(
           precision.dense, total_rows, n, g_heads, has_lagged, attn_ws.data,
           dense_order + std::size_t(h0) * total_rows, dense_inv + std::size_t(h0) * total_rows, block.q_norm,
@@ -389,6 +393,9 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
       }
       attn::chunked::spark_finish_and_run(sctx, g_out, stream, heads);
     }
+    if (pass.gate != 0.f)
+      looped::xsa(g_out, pass.run->values, n, g_heads, k_inner, g_dim, pass.run->kinds, pass.gate, stream);
+    if (pass.cached()) pass.run->cache.finish(at.block, g, pass.replay, block, g_out, stream);
     ac.record_perf = prev_perf;
     ac.tap = prev_tap;
   }
@@ -402,7 +409,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
 
 void run_full_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                    const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__nv_bfloat16> h,
-                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac) {
+                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac, const looped::Pass& pass) {
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
@@ -416,6 +423,12 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
     perf::Range nvtx_lin("linear");
     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
   }
+  if (pass.cached()) {
+    pass.consume(attn::chunked::QkvChunkView::interleaved(qkv_full.data, heads), 0, rows.active_rows, heads,
+                 block, b.rope, stream);
+    pass.run->cache.finish(at.block, 0, pass.replay, block, b.attn, stream);
+    if (pass.replay) return;
+  }
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
@@ -425,6 +438,9 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
   attn::attend(args, plan, stream);
   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
+  if (pass.gate != 0.f)
+    looped::xsa(b.attn, qkv_full.data + 2 * k_inner, rows.active_rows, heads, k_inner, 3 * k_inner,
+                pass.run->kinds, pass.gate, stream);
 }
 
 void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& request, const StepView& view,
@@ -435,7 +451,8 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   const float sigma_v = std::max(view.sigmas.audio, 1e-6f);
   const float carry =
       request.audio_scale == 1.f ? 1.f : shift_sigma(sigma_v, request.shift_video, request.shift_audio) / sigma_v;
-  embed::patchify(x_in, request.video_t, view.video_h, view.video_w, b.video_rows, stream);
+  if (!request.loop || &layout != &request.loop->cache.audio)
+    embed::patchify(x_in, request.video_t, view.video_h, view.video_w, b.video_rows, stream);
   if (request.audio_t > 0) embed::pack_audio(x_audio, request.audio_t, carry, b.audio_rows, stream);
 
   int cond_video = drop_kf ? request.cond_video_no_kf_rows : 0;
@@ -475,7 +492,7 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
                     const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
-                    LiteCaPass* liteca = nullptr);
+                    LiteCaPass* liteca = nullptr, looped::Pass pass = {});
 
 void run_dit_blocks_eager(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
                           float sigma, const Modulation& mod, const plan::Settings& attention, bool allow_block_progress,
@@ -499,6 +516,9 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
     control_ring->prefetch();
   }
   std::optional<Ring> ring;
+  auto* loop = request.loop;
+  const bool repeat = loop && loop->loops > 0 && eval_idx < 2;
+  const int count = repeat ? int(loop->order.size()) : block_count;
   const bool linear_2slot = b.ring_mode == RingMode::linear_2slot;
   const std::size_t pieces_per_block = linear_2slot ? 4 : 1;
   if (model.resident_blocks < block_count) {
@@ -506,29 +526,40 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
     if (b.stream_ring == nullptr || model.stream_pieces.copies.size() != expected_pieces)
       throw std::logic_error("evaluate: stream_ring or stream_pieces not prepared for streamed blocks");
     PinnedUploader* ring_up = model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
-    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
+    ring.emplace(repeat ? loop->pieces : model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
     ring->prefetch();
   }
   gpu::PaceWindow pace_window;
-  for (int block = 0; block < block_count; ++block) {
+  int piece = 0;
+  for (int index = 0; index < count; ++index) {
+    const auto visit = repeat ? loop->order[index] : looped::Visit{index, -1};
+    const int block = visit.block;
+    const int p_base = piece;
+    if (block >= model.resident_blocks) piece += int(pieces_per_block);
+    looped::Pass pass{};
+    if (loop) {
+      pass.run = loop;
+      pass.adapter = loop->overlay(block, visit.pass, loop->uses_pi(eval_idx));
+      if (visit.pass > 0) pass.gate = loop->core[block].gate;
+      pass.replay = eval_idx > 0 && loop->cache.enabled();
+      loop->begin(visit, b.h, layout, stream);
+    }
     const bool skip_blk = block < 64 && ((skip_block_mask >> block) & 1ULL) != 0;
     const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
     if (skip_blk) {
       if (block >= model.resident_blocks) {
         if (linear_2slot) {
-          const int p_base = (block - model.resident_blocks) * 4;
           for (int k = 0; k < 4; ++k) (void)ring->lease(p_base + k);
         } else {
-          (void)ring->lease(block - model.resident_blocks);
+          (void)ring->lease(p_base);
         }
       }
     } else if (block < model.resident_blocks) {
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca, pass);
     } else if (linear_2slot) {
-      const int p_base = (block - model.resident_blocks) * 4;
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca, pass);
     } else {
-      auto guard = ring->lease(block - model.resident_blocks);
+      auto guard = ring->lease(p_base);
       Block local =
           rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
       if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
@@ -538,14 +569,15 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
         for (int j = 0; j < 4; ++j)
           local.branch[j] = rebase_branch_span(w.blocks[block].branch[j], br_old, br_new, model.branch_rebase_buf);
       }
-      run_block_impl(model, local, at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
+      run_block_impl(model, local, at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca, pass);
     }
+    if (loop) loop->finish(visit, b.h, layout.rows, stream);
     if (control)
       controlnet::inject(model, request, block, at, mod, layout, stream, control_ring ? &*control_ring : nullptr);
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
-        (((block + 1) % 5 == 0) || block + 1 == block_count)) {
-      model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
+        (((index + 1) % 5 == 0) || index + 1 == count)) {
+      model.progress->on_block(model.progress->ctx, eval_idx, eval_count, index + 1, count, stream);
     }
   }
 }
@@ -582,6 +614,10 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
                           const DwdCapture* capture, cudaStream_t stream) {
   const layout::Layout& layout = *view.layout;
   const float sigma = view.sigmas.video;
+  const auto* pi = request.loop && request.loop->uses_pi(eval_idx) ? request.loop : nullptr;
+  const auto& head = pi ? pi->head : w.head;
+  const auto& io = pi ? pi->io : w.io;
+  const auto* head_norm = pi ? pi->norm : w.head_norm;
   const auto video = std::find_if(layout.segments.begin(), layout.segments.end(),
                                   [](const layout::Segment& segment) { return segment.kind == layout::Kind::video; });
   const float* curve = b.curve + std::size_t(eval_idx) * b.timesteps * curve_dim;
@@ -595,7 +631,7 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
       CUDA_CHECK(cudaMemcpyAsync(capture->t_emb, curve + std::size_t(mod.video_t) * curve_dim,
                                  std::size_t(curve_dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
-  norm::project_adaln(curve, int(mod.timesteps.size()), w.io.head_adaln, w.io.head_adaln_bias, 2 * hidden, b.head_adaln,
+  norm::project_adaln(curve, int(mod.timesteps.size()), io.head_adaln, io.head_adaln_bias, 2 * hidden, b.head_adaln,
                       stream);
   if (b.video_locked) {
     CUDA_CHECK(cudaMemcpyAsync(denoised, x_in, b.latents.video_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -605,8 +641,8 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
     const float* shift = per_row_head ? b.head_adaln : (b.head_adaln + std::size_t(mod.video_t) * 2 * hidden);
     const std::int32_t* head_row_t = per_row_head ? (b.video_head_t + std::size_t(eval_idx) * b.video_head_stride) : nullptr;
     const StepInterval v_iv{sigma, view.sigmas.next_video, request.shift_video, request.shift_video};
-    const HeadView vh = select_head(w.head, false, v_iv, b.head_scratch, stream);
-    embed::run_head(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, v_rows, w.head_norm,
+    const HeadView vh = select_head(head, false, v_iv, b.head_scratch, stream);
+    embed::run_head(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, v_rows, head_norm,
                     eps, shift, shift + hidden, vh.weight, vh.bias, video_in, b.head_rows, stream, head_row_t);
     const float* vel_mask = (!request.diff_diffusion && b.latents.mask != nullptr && !request.mask_video.empty())
                                 ? b.latents.mask
@@ -632,8 +668,8 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   const std::int32_t* ahead_row_t = per_row_ahead ? (b.audio_head_t + std::size_t(eval_idx) * b.audio_head_stride) : nullptr;
   const float audio_shift_to = request.audio_scale == 1.f ? request.shift_video : request.shift_audio;
   const StepInterval a_iv{view.sigmas.audio, view.sigmas.next_audio, request.shift_video, audio_shift_to};
-  const HeadView ah = select_head(w.head, true, a_iv, b.head_scratch, stream);
-  embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, a_rows, w.head_norm,
+  const HeadView ah = select_head(head, true, a_iv, b.head_scratch, stream);
+  embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, a_rows, head_norm,
                   eps, ashift, ashift + hidden, ah.weight, ah.bias, audio_in, b.head_rows, stream, ahead_row_t);
   const float sigma_v = std::max(view.sigmas.audio, 1e-6f);
   const float sigma_a =
@@ -651,7 +687,7 @@ namespace detail {
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
                                     const plan::Settings& attention, int max_sparse_rows,
-                                    const H3Mode& mode) {
+                                    const H3Mode& mode, looped::Run* loop) {
   const gpu::Precision& precision = model.profile.precision;
   const linear::Format format = precision.weights;
   const linear::Path lin_path = precision.linear;
@@ -731,8 +767,16 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
   const nn::Tap dit_tap = model.hessian_capture ? nn::Tap{dummy_tap, nullptr, 0} : nn::Tap{};
   nn::Ctx ac = nn::Ctx::measure(dit_tap), oc = nn::Ctx::measure(dit_tap), mc = nn::Ctx::measure(dit_tap);
-  for (int i = 0; rows > 0 && i < block_count; ++i) {
-    const Block& blk = w.blocks[i];
+  const int variants = loop ? 1 + loop->loops + int(loop->pi) : 1;
+  for (int variant = 0; rows > 0 && variant < variants * block_count; ++variant) {
+    const int i = variant % block_count, step = variant / block_count;
+    Block blk = w.blocks[i];
+    if (step > 0) {
+      const bool pi = step > loop->loops;
+      if (!pi && (i < loop->start || i >= loop->end)) continue;
+      const auto* overlay = loop->overlay(i, step - 1, pi);
+      for (int j = 0; j < 4; ++j) loop->attach(blk, overlay, j);
+    }
     const linear::Format blk_fmt = blk.qkv.codes ? blk.format : format;
     const linear::Path blk_path = path_for(blk_fmt, lin_path);
     scoped(ac, [&] {
@@ -890,6 +934,11 @@ std::vector<hessian::LayerSpec> default_dit_layers(int blocks) {
 }
 
 StepView step_view(const Request& request, const EvalPoint& eval) {
+  if (request.loop && request.loop->tail) {
+    const auto& cache = request.loop->cache;
+    const auto* layout = eval.step > 0 && cache.enabled() ? &cache.audio : &request.layout;
+    return {layout, request.video_h, request.video_w, {0.f, eval.sigma, 0.f, eval.sigma_next}};
+  }
   return {&request.active_layout(eval.sigma), request.video_h, request.video_w,
           {eval.sigma, eval.sigma, eval.sigma_next, eval.sigma_next}};
 }
@@ -902,8 +951,9 @@ Modulation assign_modulation(const Request& request, float sigma, float diff_thr
 Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold) {
   const float sigma_v = std::max(view.sigmas.video, 1e-6f);
   const float sigma_audio = std::max(view.sigmas.audio, 1e-6f);
-  const float t_v = 1.f - sigma_v;
-  const float t_a = 1.f - shift_sigma(sigma_audio, request.shift_video, request.shift_audio);
+  const bool tail = request.loop && request.loop->tail;
+  const float t_v = tail ? 1.f : 1.f - sigma_v;
+  const float t_a = 1.f - (tail ? sigma_audio : shift_sigma(sigma_audio, request.shift_video, request.shift_audio));
   const std::vector<float> video_rows_t =
       video_row_timesteps(request.mask_video, request.video_t, view.video_h, view.video_w, t_v, sigma_v,
                           pinned_video_timestep(request.prefix_noise_aug, sigma_v, k_visual_pin), diff_threshold);
@@ -921,7 +971,7 @@ Modulation assign_modulation(const Request& request, const StepView& view, float
       case layout::Kind::cond:
       case layout::Kind::ref_img: return std::max(t_v, request.visual_aug);
       case layout::Kind::cond_audio:
-      case layout::Kind::ref_audio: return std::max(t_a, request.audio_aug);
+      case layout::Kind::ref_audio: return tail ? 1.f : std::max(t_a, request.audio_aug);
     }
     throw std::runtime_error("modulation: unknown segment kind");
   };
@@ -1040,7 +1090,7 @@ namespace {
 
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base, LiteCaPass* liteca) {
+                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base, LiteCaPass* liteca, looped::Pass pass) {
   Buffers& b = model.buffers;
   const Weights& w = model.weights;
   const gpu::Precision& precision = model.profile.precision;
@@ -1085,6 +1135,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     bind_slot(0, block.qkv, block_in.qkv, g0.ptr, round_up(header_bytes, std::size_t(256)));
   }
 
+  if (pass.adapter) pass.run->attach(block, pass.adapter, 0);
   constexpr int stride = 6 * hidden;
   norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
   const float* table = b.adaln;
@@ -1120,9 +1171,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   {
     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
     if (b.qkv_chunk > 0 && fused_quant)
-      run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
+      run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac, pass);
     else
-      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
+      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac, pass);
   }
   g0.release();
 
@@ -1139,6 +1190,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       model.branch_rebase_buf.clear();
       bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
+    if (pass.adapter) pass.run->attach(block, pass.adapter, 1);
     const nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
@@ -1163,6 +1215,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       model.branch_rebase_buf.clear();
       bind_slot(2, block.fc1, block_in.fc1, g23.first, 0);
       bind_slot(3, block.fc2, block_in.fc2, g23.second, 0);
+    }
+    if (pass.adapter) {
+      pass.run->attach(block, pass.adapter, 2);
+      pass.run->attach(block, pass.adapter, 3);
     }
     const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, blk_fmt, blk_path, block.branch[2],
                                  block.branch[3], b.swiglu_chunk, b.swiglu_quant);
@@ -1330,8 +1386,10 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
     throw std::runtime_error("evaluate: step out of range for request.sigmas");
   if (request.audio_t > 0 || !request.cond_audio.empty()) require_audio_stream(w.has_audio);
   const StepView view = view_override ? *view_override : step_view(request, eval);
-  const Modulation mod =
-      assign_modulation(request, view, diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion));
+  Modulation temporary;
+  if (!request.loop)
+    temporary = assign_modulation(request, view, diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion));
+  const Modulation& mod = request.loop ? request.loop->mods.at(eval_idx) : temporary;
   embed_layout_inputs(w, b, request, view, x_in, stream);
   LiteCaPass* active_liteca = (skip_block_mask == 0) ? liteca : nullptr;
   if (active_liteca != nullptr && active_liteca->skip) {

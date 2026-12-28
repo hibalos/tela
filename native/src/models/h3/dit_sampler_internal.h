@@ -59,7 +59,7 @@ struct DitScratchBytes {
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
                                     const plan::Settings& attention, int max_sparse_rows,
-                                    const H3Mode& mode = {});
+                                    const H3Mode& mode = {}, looped::Run* loop = nullptr);
 
 bool prefer_liteca_host_history(const vram::Pick& vram_pick, const H3Mode* vram_mode,
                                 const vram::Pick& host_pick, const H3Mode* host_mode,

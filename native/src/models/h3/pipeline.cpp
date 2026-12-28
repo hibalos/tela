@@ -24,8 +24,10 @@
 #include "models/h3/dit_spectral.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian.h"
+#include "models/h3/grain.h"
 #include "models/h3/latent_upscaler.h"
 #include "models/h3/lora_policy.h"
+#include "models/h3/looped.h"
 #include "models/h3/ref_lora.h"
 #include "models/h3/refmod.h"
 #include "models/h3/request.h"
@@ -260,6 +262,7 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
                                  ? "remake mode requires an explicit --checkpoint (e.g. viggle_remake_swap_*)"
                                  : "the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = parse::resolve_model(options.checkpoint, "diffusion_models", roots, "checkpoint", true, emit_log);
+  model::resolve_looped(options, roots, emit_log);
   model::resolve_text_encoder(options, roots, has_fp4, emit_log);
   if (!options.plato_key.empty())
     options.plato_key = parse::resolve_model(options.plato_key, "plato_keys", roots, "plato_key", true, emit_log);
@@ -713,6 +716,10 @@ class H3Pipeline final : public engine::Pipeline {
 
     RenderState s;
     s.eff = in, s.relay.cancel = cancel_flag_, s.eff_pack = options_.pack, s.eff_attn = effective_attention(options_);
+    if (options_.looped.hybrid() || options_.looped.tail_mode() == model::TailMode::carry_step1) {
+      s.loop = std::make_unique<model::looped::Run>();
+      s.loop->open(options_.looped);
+    }
     if (s.eff.frames == 0 && !model_.weights.has_audio) s.eff.frames = 1;
     if (!model_.weights.has_audio && s.eff.frames > 1)
       throw std::runtime_error("inputs: image-only checkpoint only supports single-frame rendering (--frames 1)");
@@ -1070,9 +1077,9 @@ class H3Pipeline final : public engine::Pipeline {
     is_ready_ = true;
   }
 
-  void plan_eviction_for_phase(gpu::Phase phase, std::size_t need_vram, std::size_t need_host, cudaStream_t stream,
-                               const char* reason) {
-    if (model_.heap.used() == 0 && model_.branch_heap.used() == 0 && !model_.controlnet) return;
+  bool plan_eviction_for_phase(gpu::Phase phase, std::size_t need_vram, std::size_t need_host, cudaStream_t stream,
+                               const char* reason, bool preserve_dit = false) {
+    if (model_.heap.used() == 0 && model_.branch_heap.used() == 0 && !model_.controlnet) return !preserve_dit;
     const std::size_t floor_v = vram::steady_floor_bytes(model_.profile.facts.is_wddm, model_.profile.facts.vram);
     const std::size_t mapped = mapped_vram_bytes(model_);
     const std::size_t free_v = vram::usable_bytes(options_.device, mapped, options_.vram_budget_bytes);
@@ -1103,6 +1110,19 @@ class H3Pipeline final : public engine::Pipeline {
     }
     const gpu::EvictionPlan ep = gpu::pick_evictions(snap, stages, incoming, options_.device);
     const auto picked = [&](std::uint32_t id) { return std::ranges::find(ep.stage_ids, id) != ep.stage_ids.end(); };
+    if (preserve_dit) {
+      // Even oneshot renders must not release the DiT before the audio tail.
+      if (!ep.fits || need_vram > free_v) return false;
+      const auto shadow = (picked(3u) ? model_.heap.mapped() : 0) +
+                          (picked(2u) || picked(3u) ? model_.branch_heap.mapped() : 0);
+      gpu::require_host_memory(vram::sat_add(need_host, shadow), reason);
+      models::h3::release_dit_host_pins(model_, stream);
+      models::h3::reset_graph_cache(model_, stream);
+      model_.arena.release();
+      models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, need_vram, 0, reason);
+      const auto usable = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
+      return vram::fits(usable, model_.heap.mapped(), model_.branch_heap.mapped(), need_vram, 0);
+    }
     if (picked(3u)) {
       if (options_.is_oneshot && phase == gpu::Phase::decode) {
         if (stream) gpu::sync_setup(stream);
@@ -1122,6 +1142,7 @@ class H3Pipeline final : public engine::Pipeline {
         else if (need_vram > 0) models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, need_vram, std::size_t(256) << 20, reason);
       }
     }
+    return ep.fits;
   }
 
   void stage_weights(const ConfigurePlan& plan, const fs::path& overlay, std::span<const lora::File> next_eff,
@@ -1247,6 +1268,26 @@ class H3Pipeline final : public engine::Pipeline {
     }
     ScopeGuard detach_hessian{[&] { model_.hessian_capture = nullptr; }};
 
+    const auto& settings = options_.looped;
+    const bool tail = models::h3::validate_tail(settings, model_.weights.head, s);
+    auto& loop = s.loop;
+    ScopeGuard detach_loop{[&] { s.request.loop = nullptr; }};
+    if (settings.hybrid() || (tail && settings.tail_mode() == model::TailMode::carry_step1)) {
+      if (s.request.has_cfg() || !s.request.guidance.is_default() ||
+          !s.request.control_latent.empty() || s.request.layout_no_kf.rows || s.request.spectral.active() ||
+          s.request.stop_after_step || s.request.sampler != model::Sampler::euler ||
+          s.request.sigmas != options_.pack.knots || s.request.sigmas.size() != 5 ||
+          s.request.shift_video != model::shift_video || s.request.shift_audio != model::shift_audio)
+        throw engine::ValidationError("Looped requires four Euler steps, one layout and CFG 1 without ControlNet",
+                                      "looped-adapter");
+      if (!settings.pih3.empty() && model_.weights.adaln_unpruned)
+        throw engine::ValidationError("aligned pi-H3 requires a pruned plain H3 head", "looped-pih3");
+      loop->split = s.request.audio_t > 0 &&
+          std::ranges::all_of(s.request.mask_audio, [](float m) { return m == 1.f; });
+      loop->carry = tail && loop->carry;
+      if (loop->split) s.request.audio_scale = 1.f;
+      s.request.loop = loop.get();
+    }
     const plan::Settings win_attn = s.wplan.is_windowed() ? model::windowed_attention(s.eff_attn) : s.eff_attn;
     if (s.wplan.is_windowed() && !(win_attn == s.eff_attn))
       log("[tela:perf]", "event=windowed_cache_disable reason=windowed impact=reuse_ref_and_step_cache_off");
@@ -1312,6 +1353,19 @@ class H3Pipeline final : public engine::Pipeline {
             ? model::render_windowed(model_, s.wpacked.base_request, s.ctx_windows, win_attn, stream,
                                      s.window_schedule.seq_steps)
             : model::render(model_, s.request, s.eff_attn, stream);
+    if (tail) {
+      s.dit_peak_bytes = std::max(s.dit_peak_bytes, mapped_vram_bytes(model_));
+      s.request.loop = nullptr;
+      loop.reset();
+      dit_progress.on_step_x0 = nullptr;
+      engine::Codecs* codecs = settings.kv == model::TailKv::automatic || settings.kv == model::TailKv::proxy_gpu_int8
+                                   ? &ensure_codecs() : nullptr;
+      const auto admit = [&](gpu::Phase phase, std::size_t vram_bytes, std::size_t host_bytes) {
+        const char* reason = phase == gpu::Phase::decode ? "proxy_decode" : "proxy_encode";
+        return plan_eviction_for_phase(phase, vram_bytes, host_bytes, stream, reason, true);
+      };
+      models::h3::refine_audio(model_, options_, codecs, s, dit_res, admit, stream);
+    }
     out.sample_ms = since_ms(mark);
     if (model_.is_oneshot && model_.heap.used() == 0) is_ready_ = false;
     if (hessian_cap) {
@@ -1343,6 +1397,10 @@ class H3Pipeline final : public engine::Pipeline {
       decode_host_need = decode_host_need_bytes(dec_frames, s.request.video_t, s.request.video_h * 16,
                                                 s.request.video_w * 16, s.request.audio_t, io_sink != nullptr);
     }
+    const auto grain = s.request.video_t > 1 ? options_.looped.grain_strength() : 0.f;
+    if (grain > 0.f && !s.eff_pack.is_lock_video)
+      decode_host_need = vram::sat_add(decode_host_need, models::h3::GrainSink::workspace_bytes(
+          s.request.video_w * model::latent_pixels, s.request.video_h * model::latent_pixels));
     plan_eviction_for_phase(gpu::Phase::decode, decode_scratch > model_.arena.capacity() ? decode_scratch : 0,
                             decode_host_need, stream, "decode_evict");
     models::h3::release_dit_host_pins(model_, stream);
@@ -1368,8 +1426,11 @@ class H3Pipeline final : public engine::Pipeline {
         }
         models::h3::CanvasCompositeSink comp_sink(*base_sink, s.canvas, options_.mask,
                                                   s.relay.fn ? &mid_frame_rgb : nullptr);
+        std::optional<models::h3::GrainSink> stabilized;
+        engine::FrameSink* sink = &comp_sink;
+        if (grain > 0.f) sink = &stabilized.emplace(comp_sink, grain);
         decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
-                                s.eff_pack.audio_window, false, &comp_sink, cancel_flag_);
+                                s.eff_pack.audio_window, false, sink, cancel_flag_);
         decoded.width = comp_sink.out_width();
         decoded.height = comp_sink.out_height();
         decoded.frame_count = comp_sink.out_frames();

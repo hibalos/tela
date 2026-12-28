@@ -65,7 +65,28 @@ struct LatentUpscalerSpec {
 
 using LatentUpscaleMode = LatentUpscalerSpec::Mode;
 
+enum class TailMode { off, carry_step1, v2a_fresh };
+enum class TailKv { automatic, gpu_bf16, gpu_int8, gpu_fp8, proxy_gpu_int8, cpu_int8, recompute };
+
+struct LoopedSettings {
+  std::filesystem::path adapter, pih3;
+  int loops = 3;
+  float lora_scale = 1.f, alpha_mult = 1.f;
+  bool xsa = true;
+  std::optional<TailMode> tail;
+  int tail_steps = 12, proxy_edge = 0;
+  TailKv kv = TailKv::automatic;
+  bool ab2 = false;
+  std::optional<float> grain;
+
+  bool recurrent() const noexcept { return loops > 0 && !adapter.empty(); }
+  bool hybrid() const noexcept { return recurrent() || !pih3.empty(); }
+  TailMode tail_mode() const noexcept { return tail.value_or(hybrid() ? TailMode::carry_step1 : TailMode::off); }
+  float grain_strength() const noexcept { return grain.value_or(recurrent() ? 0.85f : 0.f); }
+};
+
 struct Options : engine::Options {
+  LoopedSettings looped;
   Options() {
     text_encoder = k_text_int8_file;
     sampler_name = "lcm";
@@ -114,6 +135,8 @@ struct Options : engine::Options {
   bool skips_decode() const noexcept { return !is_decode || (stop_after_step > 0 && !stop_preview); }
   bool uses_dwd() const noexcept { return !dwd_adapter.empty() && stop_after_step == 0; }
 };
+
+void resolve_looped(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_log);
 
 std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4 = false);
 inline std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false) {

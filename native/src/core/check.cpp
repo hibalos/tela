@@ -1,4 +1,5 @@
 #include "core/check.h"
+#include "core/admission.h"
 #include "core/os.h"
 #include "core/parse.h"
 
@@ -360,7 +361,7 @@ void check(cudaError_t error, const char* expr, const char* file, int line) {
       (void)cudaGetLastError();
       dev = 0;
     }
-    throw std::runtime_error(oom_message(dev, expr));
+    throw admission::Exhausted({admission::ResourceKind::device, dev}, oom_message(dev, expr).c_str());
   }
   const char* fatal_tag = is_fatal_error(error) ? " [fatal CUDA context error]" : "";
   throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " +

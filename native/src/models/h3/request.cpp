@@ -236,7 +236,11 @@ model::Request read(const std::filesystem::path& file) {
   const Reader in(file);
   Request r;
 
-  const auto segments = read_segments(in);
+  auto segments = read_segments(in);
+  if (in.has("target_grid_audio")) {
+    const auto flags = in.take<std::uint8_t>("target_grid_audio", Dtype::u8, {std::int64_t(segments.size())});
+    for (std::size_t i = 0; i < flags.size(); ++i) segments[i].uses_target_grid = flags[i] != 0;
+  }
   const auto positions = in.take<double>("positions", Dtype::f64, {k_any, 3});
   const auto tags = in.take<std::uint8_t>("tags", Dtype::u8, {k_any});
   r.layout = layout::regroup(segments, positions, tags);
@@ -325,6 +329,11 @@ void write(const model::Request& r, const std::filesystem::path& file) {
       tensors.emplace_back(std::string("tags") + suffix, view<std::uint8_t>(Dtype::u8, {std::int64_t(lay.tags.size())}, lay.tags));
   };
   emit_layout(r.layout, "", true, main_lay);
+  std::vector<std::uint8_t> target_grid;
+  if (std::ranges::any_of(r.layout.segments, [](const auto& s) { return s.kind == Kind::ref_audio && s.uses_target_grid; })) {
+    for (const auto& s : r.layout.segments) target_grid.push_back(s.uses_target_grid);
+    tensors.emplace_back("target_grid_audio", view<std::uint8_t>(Dtype::u8, {std::int64_t(target_grid.size())}, target_grid));
+  }
   tensors.insert(tensors.end(), {
       {"text", view<__nv_bfloat16>(Dtype::bf16, {std::int64_t(r.layout.segments.front().end), model::text_dim}, r.text)},
       {"cond_video", view<float>(Dtype::f32, {rows_of(r.layout, Kind::cond, Kind::ref_img), model::video_in}, r.cond_video)},

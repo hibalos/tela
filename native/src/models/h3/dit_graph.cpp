@@ -219,6 +219,7 @@ void DitGraphCache::evict_branch(int cfg_branch) noexcept {
 
 GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
                            const plan::Settings& attention, cudaStream_t stream, std::uint64_t skip_block_mask) {
+  if (request.loop) return {false, {"request_adapters", false}};
   if (attention.cuda_graph == plan::CudaGraph::off) return {false, perf::k_off_user};
   if (skip_block_mask != 0) return {false, k_off_slg};
   if (gpu::is_paced()) return {false, perf::k_off_gpu_limit};

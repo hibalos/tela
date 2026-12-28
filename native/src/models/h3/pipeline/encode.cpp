@@ -670,7 +670,7 @@ void check_inputs(const tela_inputs& in) {
 
 engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                    std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
-                                   float cfg_scale, bool has_dwd) {
+                                   float cfg_scale, bool has_dwd, model::looped::Run* loop) {
   std::size_t deferred_dit_bytes = 0;
   if (model.heap.used() == 0) {
     constexpr std::size_t k_inner = std::size_t(model::heads) * model::head_dim;
@@ -701,7 +701,7 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
             est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
             model::guidance::workspace_bytes(opts.pack.guidance, est.latent_floats, cfg_scale > 1.0f) +
-                deferred_dit_bytes);
+                deferred_dit_bytes, loop, loop ? std::size_t(est.audio_t) * model::audio_in * model::audio_streams : 0);
         return {fe.fits, fe.peak_bytes};
       });
 }
@@ -848,7 +848,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     throw engine::ValidationError(
         std::format("resume-step={} must be < total steps ({})", s.eff_pack.resume_step, steps), "resume-step");
   s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps, s.eff.cfg_scale,
-                            !opts.dwd_adapter.empty() && !s.two_stage.active);
+                            !opts.dwd_adapter.empty() && !s.two_stage.active, s.loop.get());
   if (opts.spectral.active()) {
     if (s.wplan.is_windowed()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
     model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,

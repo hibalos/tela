@@ -480,6 +480,37 @@ tela render \
 | `er_sde` | `2` | `1` | yes | yes | no | Extended Reverse-Time SDE solver |
 | `dpmpp_3m_sde` | `2` | `1` | yes | yes | no | Third-order multistep SDE solver |
 
+### Looped-H3 v2.1 and clean audio
+
+Use a base H3 checkpoint with a plain output head. Keep `looped_h3_config.json` beside the adapter. Tela looks for `pih3_step23_aligned/diffusion_pytorch_model.safetensors` in the adapter directory and its parent. Use `--looped-pih3` to select a different file. If no aligned weights are found, the final two steps use the base model.
+
+```bash
+tela render --checkpoint base.safetensors --looped-adapter looped_adapter/looped_h3_adapter.safetensors \
+  --size 1344x768 --frames 124 --audio generate --cfg 1 --vram-budget 10gb \
+  --prompt @prompt.txt -o looped.mp4
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `--looped-adapter <path>` | off | Repeat the configured core on steps 0 and 1 with dense attention. |
+| `--looped-pih3 <path>` | discover | Use aligned head, modulation and residual LoRAs on steps 2 and 3 only. |
+| `--looped-loops 0..4` | 3 | Total passes including the first. Use 0 with pi-H3 for a hybrid comparison. |
+| `--looped-lora-scale`, `--looped-alpha-mult` | 1 each | Scale recurrent adapter branches and set the video and audio write-back gates to `tanh(alpha) * alpha_mult`. |
+| `--looped-xsa on\|off` | on | Apply gated self-value subtraction to video heads from the second pass. |
+| `--audio-tail off\|carry_step1\|v2a_fresh` | carry_step1 with Looped or pi-H3, otherwise off | Refine generated audio on the final video using base weights. Carry starts after step 1 at u = 3/7. Fresh starts from noise at u = 1. |
+| `--audio-tail-steps 1..1024`, `--audio-tail-solver euler\|ab2` | 12, euler | Set the audio integration length and solver. AB2 uses variable step sizes. |
+| `--audio-tail-kv` | auto | Choose `gpu_bf16`, `gpu_int8`, `gpu_fp8`, `proxy_gpu_int8`, `cpu_int8` or `recompute`. |
+| `--audio-tail-proxy-edge <px>` | 0 | Short edge for the VAE proxy. Zero selects an edge from available memory. |
+| `--grain-stabilize 0..1` | 0.85 for recurrent renders, otherwise 0 | Stabilize high-frequency detail in decoded video. Zero bypasses the filter. |
+
+Looped and carry use four Euler intervals with unshifted knots `1,5/7,3/7,1/7,0` and video/audio shifts `12/3`. Omit `--knots` or supply the matching shifted video schedule. Use one complete render, CFG 1, a fixed layout and no ControlNet, DWD, spectral trace or latent upscaler. Forced or masked audio and `--audio none` disable the implicit tail. Looped and audio tail reject automatic windowing, PDD and horizon-basis heads, and `--capture-hessians`.
+
+With `--looped-loops 0 --looped-pih3 <path>`, steps 0 and 1 use the base checkpoint. Only steps 2 and 3 use pi-H3. The original four-step pi-H3 recipe uses pi-H3 on all four steps.
+
+Automatic KV selection checks full BF16, full INT8, a lower-resolution VAE proxy, pinned host INT8 and finally full recomputation. Automatic selection keeps at least 3 GiB of DiT blocks resident unless all blocks fit. Only generated video KV is quantized. A proxy affects audio conditioning only and requires a video VAE encoder. If the proxy cannot fit or no encoder is available, Tela tries pinned host INT8 before recomputing. Other unavailable explicit caches fall back to recomputation. Devices without FP8 use INT8 for `gpu_fp8`. The selected mode is recorded in `audio_tail_kv`.
+
+In ComfyUI, use Tela Advanced Options with model filenames from the server's `diffusion_models` directory. Pass additional settings one per line in `extra_options`, for example `looped-loops=2` and `audio-tail-solver=ab2`.
+
 ### Official Turbo / Distiller Knots
 
 | Model / Distiller | Steps | Sampler | CFG | `--knots` / Schedule |

@@ -148,10 +148,13 @@ struct Sequence {
     add(kind, kept, reusable_tail ? 1 : t, reusable_tail ? t * f.rows : f.rows, f.cols, true);
     emit_video_positions(t, f, cursor, keep);
   }
-  void audio(Kind kind, int steps, double cursor, double w_low, double w_high) {
+  void audio(Kind kind, int steps, double cursor, const Frame& grid, bool target = true) {
     add(kind, audio_streams * steps, 0, 0, 0);
-    for (const double w : {w_low, w_high})
-      for (int k = 0; k < steps; ++k) positions.insert(positions.end(), {cursor + double(k), 0., w});
+    segments.back().uses_target_grid = target;
+    const auto begin = positions.size();
+    for (int i = 0; i < audio_streams * steps; ++i)
+      positions.insert(positions.end(), {cursor + double(i % steps), 0., 0.});
+    layout::set_audio_columns(std::span(positions).subspan(begin), grid.col_at);
   }
 };
 
@@ -462,8 +465,7 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
       if (build_cond) cond_video.insert(cond_video.end(), kf.rows.begin(), kf.rows.end());
     }
     if (kf.audio_t > 0 && !kf.audio_rows.empty()) {
-      seq.audio(Kind::cond_audio, kf.audio_t, target_cursor + kf.audio_rel_t, s.target.col_at.front(),
-                s.target.col_at.back());
+      seq.audio(Kind::cond_audio, kf.audio_t, target_cursor + kf.audio_rel_t, s.target);
       if (build_cond) cond_audio.insert(cond_audio.end(), kf.audio_rows.begin(), kf.audio_rows.end());
     }
   }
@@ -503,7 +505,7 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
     for (std::size_t gi = 0; gi < s.guides.size(); ++gi) {
       const PackedGuide& pg = s.guides[gi];
       if (pg.ref_audio_t > 0) {
-        seq.audio(Kind::ref_audio, pg.ref_audio_t, guide_cursors[gi], pg.frame.col_at.front(), pg.frame.col_at.back());
+        seq.audio(Kind::ref_audio, pg.ref_audio_t, guide_cursors[gi], pg.frame, false);
         if (build_cond) cond_audio.insert(cond_audio.end(), pg.ref_audio_rows.begin(), pg.ref_audio_rows.end());
       }
       emit_guide_video(gi);
@@ -511,7 +513,7 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
     double sa_c = sa_cursor;
     for (const PackedAudio& pa : s.standalone_audios) {
       if (pa.steps <= 0) continue;
-      seq.audio(Kind::ref_audio, pa.steps, sa_c, s.target.col_at.front(), s.target.col_at.back());
+      seq.audio(Kind::ref_audio, pa.steps, sa_c, s.target);
       if (build_cond) cond_audio.insert(cond_audio.end(), pa.rows.begin(), pa.rows.end());
       sa_c += double(pa.steps);
     }
@@ -519,7 +521,7 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
   double rm_cursor = refmod_cursor;
   for (const PackedRefMod& rm : s.refmods) {
     if (rm.kind == refmod::Kind::audio) {
-      seq.audio(Kind::ref_audio, rm.t, rm_cursor, s.target.col_at.front(), s.target.col_at.back());
+      seq.audio(Kind::ref_audio, rm.t, rm_cursor, s.target);
       if (build_cond) cond_audio.insert(cond_audio.end(), rm.rows.begin(), rm.rows.end());
     } else {
       seq.video(Kind::ref_img, rm.t, frame_of(rm.h, rm.w), rm_cursor);
@@ -527,7 +529,7 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
     }
     rm_cursor += refmod_time_span(rm);
   }
-  if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
+  if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target);
   seq.video(Kind::video, s.video_t, s.target, target_cursor);
 
   return {layout::regroup(seq.segments, seq.positions, s.prompt.tags), std::move(cond_video), std::move(cond_audio)};

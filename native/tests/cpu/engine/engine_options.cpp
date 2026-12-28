@@ -540,6 +540,7 @@ TEST_NOINLINE void test_vae_fp16_decode_options() {
                 auto_fp16.vae_decode_precision == tela::vae::DecodePrecision::int8,
             "before resolve_vae_paths precision starts at default int8");
     model::resolve_vae_paths(auto_fp16, std::span(&root, 1), false, false);
+    require(auto_fp16.video_vae != fp16_path, "decoder-only weights cannot supply the VAE encoder");
     require(auto_fp16.vae_decode_precision == tela::vae::DecodePrecision::fp16,
             "resolve_vae_paths auto-detects fp16 precision from floating-point video VAE checkpoint");
 
@@ -1525,13 +1526,15 @@ int main(int argc, char** argv) {
                 base.video_vae_decode == "minimax_h3_video_vae_int8_convrot.safetensors" &&
                 base.audio_vae == "minimax_h3_audio_vae_fp32.safetensors" && base.tokenizer.empty() && base.is_cache,
             "default codec filenames and cache=on");
-    const model::Options codecs = parse({"text-encoder=te.safetensors", "video-vae=enc.safetensors",
-                                          "video-vae-decode=dec.safetensors", "audio-vae=aud.safetensors",
-                                          "tokenizer=/tmp/tok", "encode-cache=off"});
-    require(codecs.text_encoder == "te.safetensors" && codecs.video_vae == "enc.safetensors" &&
-                codecs.video_vae_decode == "dec.safetensors" && codecs.audio_vae == "aud.safetensors" &&
-                codecs.tokenizer == "/tmp/tok" && !codecs.is_cache,
-            "codec path overrides and encode-cache=off");
+    {
+      const model::Options codecs = parse({"text-encoder=te.safetensors", "video-vae=enc.safetensors",
+                                            "video-vae-decode=dec.safetensors", "audio-vae=aud.safetensors",
+                                            "tokenizer=/tmp/tok", "encode-cache=off"});
+      require(codecs.text_encoder == "te.safetensors" && codecs.video_vae == "enc.safetensors" &&
+                  codecs.video_vae_decode == "dec.safetensors" && codecs.audio_vae == "aud.safetensors" &&
+                  codecs.tokenizer == "/tmp/tok" && !codecs.is_cache,
+              "codec path overrides and encode-cache=off");
+    }
     test_stop_preview_options();
     expect_rejected("text-encoder=", "text-encoder");
     expect_rejected("video-vae=", "video-vae");

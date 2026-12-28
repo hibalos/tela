@@ -370,6 +370,10 @@ add_library(tela_h3_dit STATIC
   src/models/h3/lora_policy.cpp
   src/models/h3/ref_lora.cpp
   src/models/h3/step_head.cpp
+  src/models/h3/looped.cpp
+  src/models/h3/audio_tail.cpp
+  src/models/h3/kernels/looped.cu
+  src/models/h3/kernels/audio_tail.cu
   src/models/h3/dit.cpp
   src/models/h3/dit_branch.cpp
   src/models/h3/dit_graph.cpp
@@ -531,6 +535,7 @@ add_library(tela_h3_pipeline STATIC
   src/models/h3/av_latent.cpp
   src/models/h3/options.cpp
   src/models/h3/geometry.cpp
+  src/models/h3/grain.cpp
   src/models/h3/pack.cpp
   src/models/h3/request.cpp
   src/models/h3/cache.cpp
@@ -540,6 +545,7 @@ add_library(tela_h3_pipeline STATIC
   src/models/h3/prompt_format.cpp
   src/models/h3/refmod_build.cpp
   src/models/h3/pipeline.cpp
+  src/models/h3/pipeline/audio_tail.cpp
   src/models/h3/pipeline/encode.cpp
   src/models/h3/pipeline/inpaint.cpp
   src/models/h3/pipeline/upscale.cpp
@@ -857,6 +863,7 @@ if(TELA_TESTS)
   tela_add_test(cpu model_dial tests/cpu/models/model_dial.cpp tela_h3_dit tela_cli_support)
   tela_add_test(cpu cli_pull tests/cpu/cli/cli_pull.cpp tela_cli_support)
   tela_add_test(cpu model_modulation tests/cpu/models/model_modulation.cpp tela_h3_dit tela_engine)
+  tela_add_test(cpu h3_looped tests/cpu/models/h3_looped.cpp tela_h3_pipeline tela_engine)
   tela_add_test(cpu h3_prefix_noise_aug tests/cpu/models/h3_prefix_noise_aug.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_nvfp4_cache tests/cpu/models/model_nvfp4_cache.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_pdd tests/cpu/models/model_pdd.cpp tela_h3_dit tela_engine tela_qwen3vl)
@@ -1014,6 +1021,7 @@ if(TELA_TESTS)
     multirequest_media_matrix
     fastpath_contracts
     h3_preview_tae
+    h3_looped
     health_residency
     host_ram_guard
     lora_universal
@@ -1085,6 +1093,8 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_conv_prepare tests/l0/kernels_conv_prepare.cpp tela_kernels)
   tela_add_test(l0 kernels_controlnet tests/l0/kernels_controlnet.cpp tela_h3_dit)
   tela_add_test(l0 controlnet_ring_parity tests/l0/controlnet_ring_parity.cpp tela_h3_dit)
+  tela_add_test(l0 h3_looped_kernels tests/l0/h3_looped_kernels.cpp tela_h3_dit)
+  set_tests_properties(h3_looped_kernels PROPERTIES TIMEOUT 600)
   tela_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp tela_kernels tela_h3_dit)
   tela_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp tela_kernels)
   tela_add_test(l0 kernels_fuzz tests/l0/kernels_fuzz.cpp tela_kernels)
@@ -1161,6 +1171,7 @@ if(TELA_TESTS)
   endif()
 
   set_tests_properties(
+    h3_looped_kernels
     head_group_attn
     kernels_attn_quad_overflow
     kernels_attn_reblock_large

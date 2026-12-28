@@ -286,7 +286,7 @@ void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::H
     const std::size_t used = std::max(a.owned_bytes, a.observed_used_bytes);
     headroom = std::min(headroom, a.cap_bytes ? std::min(phys, vram::sat_sub(*a.cap_bytes, vram::sat_add(used, a.pending_owned_bytes))) : phys);
   }
-  throw std::runtime_error(std::format(
+  const auto message = std::format(
       "{}: needs {:.2f} GiB host RAM, but only {:.2f} GiB headroom is available (available={:.2f} GiB{}, reserve={:.2f} GiB, total={:.2f} GiB{}); shorten the clip, lower resolution, {}use a streaming upscaler{}",
       label.empty() ? std::string_view("host allocation") : label, double(need_bytes) / k_gib, double(headroom) / k_gib,
       double(mem.available_bytes) / k_gib,
@@ -295,7 +295,8 @@ void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::H
           : std::string{},
       double(reserve) / k_gib, double(mem.total_bytes) / k_gib,
       budget_cap_bytes > 0 ? std::format(", --ram-budget={:.2f} GiB", double(budget_cap_bytes) / k_gib) : std::string{},
-      fit.is_ownership ? "" : "or ", fit.is_ownership ? ", or raise --ram-budget" : ""));
+      fit.is_ownership ? "" : "or ", fit.is_ownership ? ", or raise --ram-budget" : "");
+  throw admission::Exhausted(fit.resource, message.c_str(), {}, need_bytes);
 }
 
 }  // namespace tela::gpu

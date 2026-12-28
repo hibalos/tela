@@ -56,12 +56,14 @@ inline float pinned_video_timestep(float prefix_noise_aug, float sigma_v, float 
   return std::max(t_v, std::min(default_pin, 1.f - sigma_pin));
 }
 
+namespace looped { struct Run; }
 struct DitGraphCache;
 struct ControlNet;
 struct LiteCaPass;
 namespace hessian { class Capture; struct LayerSpec; }
 
 struct Request {
+  looped::Run* loop = nullptr;
   layout::Layout layout;
   std::vector<__nv_bfloat16> text;
   std::vector<float> cond_video;
@@ -230,6 +232,7 @@ struct Latents {
 };
 
 struct Buffers {
+  std::byte* loop_storage = nullptr;
   Latents latents;
   __nv_bfloat16* text_states = nullptr;
   float *cond_video = nullptr, *cond_audio = nullptr;
@@ -316,6 +319,7 @@ struct Model {
   int resident_blocks = block_count;
   int branch_resident_blocks = block_count;
   std::vector<lora::Factors> branch_rebase_buf;
+  std::array<std::vector<lora::Factors>, 3> qkv_slices;
   Progress* progress = nullptr;
   hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
@@ -400,7 +404,7 @@ struct FitEstimate {
 FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
                          std::size_t floats, int steps, const plan::Settings& attention,
                          bool has_cfg = false, bool has_dwd = false, bool has_control = false,
-                         std::size_t guidance_bytes = 0);
+                         std::size_t guidance_bytes = 0, looped::Run* loop = nullptr, std::size_t audio_floats = 0);
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream = nullptr);

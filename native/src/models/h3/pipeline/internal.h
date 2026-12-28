@@ -3,10 +3,12 @@
 #include "core/check.h"
 #include "engine/inpaint.h"
 #include "engine/pipeline.h"
+#include "gpu/memory_plan.h"
 #include "models/h3/cache.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/options.h"
+#include "models/h3/looped.h"
 #include "models/h3/pack.h"
 #include "models/h3/stages.h"
 #include "models/h3/tae.h"
@@ -90,6 +92,7 @@ struct RenderState {
   std::vector<tela_video> eff_guides;
   engine::PackSettings eff_pack;
   plan::Settings eff_attn;
+  std::unique_ptr<model::looped::Run> loop;
   model::Request request;
   engine::Geometry geometry;
   engine::WindowPlan wplan;
@@ -129,6 +132,14 @@ void evict_model_for_reload(model::Model& model, const DitReloadSpec& spec, cuda
 
 bool same_file_path(const std::filesystem::path& a, const std::filesystem::path& b);
 std::size_t effective_budget_bytes(const model::Model& model, int device, std::size_t vram_budget_bytes);
+bool validate_tail(const model::LoopedSettings& settings, const model::StepHead& head, const RenderState& s);
+void proxy_layout(model::Request& request, int nh, int nw);
+using CacheFit = std::function<model::looped::PlanFit()>;
+std::string_view choose_cache(const model::LoopedSettings& settings, bool has_fp8, model::Request& request,
+                              const CacheFit& fit, const std::function<bool()>& try_proxy);
+using ProxyAdmission = std::function<bool(gpu::Phase, std::size_t, std::size_t)>;
+void refine_audio(model::Model& net, const model::Options& opts, engine::Codecs* codecs, RenderState& s,
+                  model::Result& result, const ProxyAdmission& admit, cudaStream_t stream);
 void release_dit_host_pins(model::Model& model, cudaStream_t stream);
 void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                  std::size_t need_bytes, std::size_t headroom_bytes, const char* reason = "ensure_vram");
@@ -206,7 +217,7 @@ RefTokenPlan plan_ref_tokens(const engine::Geometry& g, const engine::CodecOpsdS
 void check_inputs(const tela_inputs& in);
 engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                    std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
-                                   float cfg_scale, bool has_dwd);
+                                   float cfg_scale, bool has_dwd, model::looped::Run* loop = nullptr);
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s);
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out);

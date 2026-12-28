@@ -47,6 +47,30 @@ class TelaVideoRenderTest(unittest.TestCase):
     def tearDown(self):
         self._tmpdir.cleanup()
 
+    def test_looped_options(self):
+        node = tela_nodes.TelaAdvancedOptions()
+        self.assertEqual(node.build(), ({},))
+        (opts,) = node.build(
+            looped_adapter=" looped_h3_adapter.safetensors ",
+            looped_pih3="pi.safetensors",
+            audio_tail="carry_step1",
+            audio_tail_kv="proxy_gpu_int8",
+            extra_options="looped-loops=2\naudio-tail-steps=8",
+        )
+        payload = {}
+        tela_nodes._apply_common_bundles(payload, advanced=opts)
+        self.assertEqual(
+            payload["options"],
+            [
+                "looped-loops=2",
+                "audio-tail-steps=8",
+                "looped-adapter=looped_h3_adapter.safetensors",
+                "looped-pih3=pi.safetensors",
+                "audio-tail=carry_step1",
+                "audio-tail-kv=proxy_gpu_int8",
+            ],
+        )
+
     def test_transient_poll_error_retries_and_downloads_mp4(self):
         calls = []
         mp4_payload = b"\x00\x00\x00\x18ftypmp42fakevideo"

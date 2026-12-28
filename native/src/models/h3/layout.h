@@ -15,6 +15,8 @@ struct Segment {
   Kind kind = Kind::text;
   int t = 0, h = 0, w = 0;
   bool is_sparse = false;
+  // Guide audio retains its own spatial layout when the target is resized.
+  bool uses_target_grid = false;
 };
 
 struct Layout {
@@ -29,6 +31,8 @@ struct Layout {
 };
 
 Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags);
+
+void set_audio_columns(std::span<double> positions, std::span<const double> columns);
 
 std::vector<double> spatial_axis(int dim, int h, int w);
 

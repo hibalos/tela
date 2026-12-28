@@ -829,6 +829,14 @@ int main() {
                          segs[9].kind == Kind::video,
                      "3-video segment order: [text, sheet, aud1, vid1, aud2, vid2, vid3, sa_aud, audio, video]");
 
+      check::require(!segs[2].uses_target_grid && !segs[4].uses_target_grid && segs[7].uses_target_grid,
+                     "guide and standalone audio need different proxy coordinates");
+      engine::request::write(r3, written);
+      const auto saved = engine::request::read(written).layout.segments;
+      std::filesystem::remove(written);
+      check::require(saved.size() == segs.size() && !saved[2].uses_target_grid && !saved[4].uses_target_grid &&
+                         saved[7].uses_target_grid, "lost reference grid in saved request");
+
       auto pos_of = [&](int comfy_row) -> std::array<double, 3> {
         const int er = r3.layout.engine_row[comfy_row];
         return {r3.layout.positions[std::size_t(er) * 3], r3.layout.positions[std::size_t(er) * 3 + 1],

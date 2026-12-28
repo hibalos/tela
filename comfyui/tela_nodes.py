@@ -449,6 +449,13 @@ class TelaAdvancedOptions:
                 "latent_upscaler": ("STRING", {"default": ""}),
                 "controlnet": ("STRING", {"default": ""}),
                 "extra_options": ("STRING", {"multiline": True, "default": ""}),
+                "looped_adapter": ("STRING", {"default": ""}),
+                "looped_pih3": ("STRING", {"default": ""}),
+                "audio_tail": (["", "off", "carry_step1", "v2a_fresh"], {"default": ""}),
+                "audio_tail_kv": (
+                    ["", "auto", "gpu_bf16", "gpu_int8", "gpu_fp8", "proxy_gpu_int8", "cpu_int8", "recompute"],
+                    {"default": ""},
+                ),
             },
         }
 
@@ -471,6 +478,10 @@ class TelaAdvancedOptions:
         latent_upscaler="",
         controlnet="",
         extra_options="",
+        looped_adapter="",
+        looped_pih3="",
+        audio_tail="",
+        audio_tail_kv="",
     ):
         opts = {}
         for k, v in (
@@ -491,6 +502,14 @@ class TelaAdvancedOptions:
         if spark_warmup >= 0.0:
             opts["spark-warmup"] = float(spark_warmup)
         extras = [ln.strip() for ln in extra_options.splitlines() if ln.strip()]
+        for key, value in (
+            ("looped-adapter", looped_adapter),
+            ("looped-pih3", looped_pih3),
+            ("audio-tail", audio_tail),
+            ("audio-tail-kv", audio_tail_kv),
+        ):
+            if value.strip():
+                extras.append(f"{key}={value.strip()}")
         if extras:
             opts["extra_options"] = extras
         return (opts,)
