@@ -85,12 +85,18 @@ class Decoder {
   static int output_frames(int latent_t);
   static std::size_t chunk_host_bytes(int latent_t, int h_lat, int w_lat) noexcept;
   static bool is_float_checkpoint(const Safetensors& st) noexcept;
-  static std::size_t host_bytes(DecodePrecision precision = DecodePrecision::int8) noexcept;
+  static bool is_fast_checkpoint(const Safetensors& st) noexcept;
+  static std::size_t host_bytes(DecodePrecision precision) noexcept;
+  static std::size_t host_bytes(const std::filesystem::path& checkpoint, DecodePrecision precision);
   static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0);
+  static std::size_t scratch_bytes(const std::filesystem::path& checkpoint, int t, int h, int w,
+                                   DecodePrecision precision, std::size_t vram_budget = 0);
 
   void set_vram_budget(std::size_t bytes);
   void release_gpu() const noexcept;
+  std::size_t host_bytes() const noexcept;
   std::size_t scratch_bytes(int t, int h, int w) const;
+  std::string arch_label() const;
 
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w,
                                    void* scratch, std::size_t scratch_bytes, cudaStream_t stream,

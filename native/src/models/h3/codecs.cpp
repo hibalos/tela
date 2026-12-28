@@ -141,17 +141,24 @@ std::size_t estimate_preload_host_bytes(const CodecPaths& paths, std::size_t tex
     const auto sz = p.empty() ? 0u : fs::file_size(p, ec);
     return ec ? 0u : std::size_t(sz);
   };
+  auto video_dec_host_bytes = [&]() noexcept -> std::size_t {
+    try {
+      return vae::Decoder::host_bytes(paths.video_vae_decode, paths.vae_decode_precision);
+    } catch (...) {
+      return vae::Decoder::host_bytes(paths.vae_decode_precision);
+    }
+  };
   std::size_t total = text_bytes;
   if (paths.is_image_model) {
     if (file_bytes(paths.image_vae) > 0) {
       try { return vram::sat_add(total, vae::ImageDecoder::host_bytes(paths.image_vae)); } catch (...) {}
     } else if (file_bytes(paths.video_vae_decode) > 0) {
-      return vram::sat_add(total, vae::Decoder::host_bytes(paths.vae_decode_precision));
+      return vram::sat_add(total, video_dec_host_bytes());
     }
     return total;
   }
   total = vram::sat_add(total, file_bytes(paths.video_vae));
-  if (file_bytes(paths.video_vae_decode) > 0) total = vram::sat_add(total, vae::Decoder::host_bytes(paths.vae_decode_precision));
+  if (file_bytes(paths.video_vae_decode) > 0) total = vram::sat_add(total, video_dec_host_bytes());
   if (file_bytes(paths.audio_vae) > 0) total = vram::sat_add(total, audio_vae::decode_weight_bytes());
   return total;
 }
@@ -191,16 +198,6 @@ void drain_future(std::optional<std::future<T>>& fut) {
   if (!fut) return;
   if (fut->valid()) fut->wait();
   fut.reset();
-}
-
-const char* vae_dec_label(vae::DecodePrecision prec) {
-  switch (prec) {
-    case vae::DecodePrecision::int8: return "int8";
-    case vae::DecodePrecision::int8_bf16: return "int8:bf16";
-    case vae::DecodePrecision::int4: return "w4a4";
-    case vae::DecodePrecision::fp16: return "fp16";
-  }
-  return "int8";
 }
 
 constexpr int k_audio_chunk_steps = 400;
@@ -330,17 +327,15 @@ struct Codecs::Impl {
     PrefetchResult res = fut->get();
     std::lock_guard<std::mutex> lock(state_mu);
     if (res.video_dec && !video_dec)
-      video_dec = init_video_dec(std::move(res.video_dec), paths.vae_decode_precision,
-                                 vram_budget.load(std::memory_order_acquire));
+      video_dec = init_video_dec(std::move(res.video_dec), vram_budget.load(std::memory_order_acquire));
     if (res.image_dec && !image_dec) image_dec = init_image_dec(std::move(res.image_dec));
     if (res.audio_dec && !audio_dec) audio_dec = std::move(res.audio_dec);
   }
 
-  std::unique_ptr<vae::Decoder> init_video_dec(std::unique_ptr<vae::Decoder> dec, vae::DecodePrecision prec,
-                                               std::size_t budget) const {
+  std::unique_ptr<vae::Decoder> init_video_dec(std::unique_ptr<vae::Decoder> dec, std::size_t budget) const {
     dec->set_vram_budget(budget);
-    log("video_vae", std::format("loaded ViT3DDecoder file={} prec={}",
-                                 paths.video_vae_decode.filename().string(), vae_dec_label(prec)));
+    log("video_vae", std::format("loaded {} file={}", dec->arch_label(),
+                                 paths.video_vae_decode.filename().string()));
     return dec;
   }
 
@@ -488,8 +483,8 @@ struct Codecs::Impl {
 
   std::unique_ptr<vae::Decoder> load_video_dec(std::size_t budget) const {
     check_file(paths.video_vae_decode, "video VAE decoder");
-    return init_video_dec(vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, 0, nullptr, paths.spill_dir),
-                          paths.vae_decode_precision, budget);
+    return init_video_dec(
+        vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, 0, nullptr, paths.spill_dir), budget);
   }
 
   std::unique_ptr<audio_vae::HostModel> load_audio() const {
@@ -804,8 +799,7 @@ struct Codecs::Impl {
       active->finish();
     } else {
       vae::Decoder& dec_vid = ensure_video_dec();
-      out.vae_label = std::format("{} (ViT3DDecoder {})", paths.video_vae_decode.filename().string(),
-                                  vae_dec_label(paths.vae_decode_precision));
+      out.vae_label = std::format("{} ({})", paths.video_vae_decode.filename().string(), dec_vid.arch_label());
       log("decode", "video_vae: " + out.vae_label);
       ensure_arena(arena, dec_vid.scratch_bytes(t, h, w));
       active->open(out.width, out.height, out.frame_count, 24.0, audio_src);
@@ -913,7 +907,7 @@ ResidencyStatus Codecs::residency_status() const noexcept {
   } else {
     st.aux_tier = os::HostTier::disk;
   }
-  if (impl_->video_dec) st.host_resident_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
+  if (impl_->video_dec) st.host_resident_bytes += impl_->video_dec->host_bytes();
   if (impl_->image_dec) st.host_resident_bytes += impl_->image_dec->host_bytes();
   if (impl_->audio_dec) st.host_resident_bytes += audio_vae::decode_weight_bytes();
   if (impl_->audio) st.host_resident_bytes += impl_->audio->weight_bytes;
@@ -1413,7 +1407,8 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
 
   std::size_t total_bytes = 0;
   for (Stage st : todo) {
-    if (st == Stage::video_dec) total_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
+    if (st == Stage::video_dec)
+      total_bytes += vae::Decoder::host_bytes(impl_->paths.video_vae_decode, impl_->paths.vae_decode_precision);
     else if (st == Stage::image_dec) total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
     else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
   }
@@ -1512,8 +1507,16 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                  : vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w,
                                                     impl_->vram_budget.load(std::memory_order_acquire));
     } else {
-      need = vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
-                                         impl_->vram_budget.load(std::memory_order_acquire));
+      std::size_t cached_need = 0;
+      {
+        std::lock_guard<std::mutex> lock(impl_->state_mu);
+        if (impl_->video_dec) cached_need = impl_->video_dec->scratch_bytes(t, h, w);
+      }
+      need = cached_need > 0
+                 ? cached_need
+                 : vae::Decoder::scratch_bytes(impl_->paths.video_vae_decode, t, h, w,
+                                               impl_->paths.vae_decode_precision,
+                                               impl_->vram_budget.load(std::memory_order_acquire));
     }
   }
   if (needs_audio_decode(audio_mode, audio_window) && audio_t > 0)

@@ -208,7 +208,8 @@ bool proxy(model::Model& net, const model::Options& opts, engine::Codecs& codecs
   const auto chunk = vae::Decoder::chunk_host_bytes(t, h, w);
   const auto horizontal = os::checked_rgb_bytes(int(sizeof(float)), h * model::latent_pixels, pw);
   const auto decode_host = checked::add(checked::add(bytes, horizontal), checked::mul(2, chunk));
-  const auto host = checked::add(decode_host, vae::Decoder::host_bytes(opts.vae_decode_precision));
+  const auto host =
+      checked::add(decode_host, vae::Decoder::host_bytes(opts.video_vae_decode, opts.vae_decode_precision));
   const auto decode = codecs.decode_scratch_bytes(t, h, w);
   if (!admit(gpu::Phase::decode, decode, host)) return false;
   const auto after_eviction = codecs.decode_scratch_bytes(t, h, w);

@@ -395,10 +395,12 @@ tela_apply_warnings(tela_h3_dit)
 
 add_library(tela_h3_video_vae STATIC
   src/models/h3/video_vae.cpp
+  src/models/h3/video_vae_fast.cpp
   src/models/h3/video_vae_encode.cpp
   src/models/h3/image_vae.cpp
   src/models/h3/tae.cpp
   src/models/h3/kernels/video_vae_attn.cu
+  src/models/h3/kernels/video_vae_fast_kernels.cu
   src/models/h3/kernels/video_vae_patch.cu
   src/models/h3/kernels/video_vae_quant.cu
   src/models/h3/kernels/video_vae_w4a4.cu
@@ -883,6 +885,7 @@ if(TELA_TESTS)
   tela_add_test(cpu text_encoder_tokens tests/cpu/text/text_encoder_tokens.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu vae_fit tests/cpu/models/vae_fit.cpp tela_h3_video_vae)
+  tela_add_test(cpu vae_fast_geo tests/cpu/models/vae_fast_geo.cpp tela_h3_video_vae)
   tela_add_test(cpu tile_split1d_bounds_and_unity tests/cpu/models/tile_split1d_bounds_and_unity.cpp tela_common)
   tela_add_test(cpu vae_image tests/cpu/models/vae_image.cpp tela_h3_video_vae tela_cli_support)
   tela_add_test(cpu h3_preview_tae tests/cpu/models/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_engine tela_cli_support)
@@ -1146,6 +1149,7 @@ if(TELA_TESTS)
   tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
+  tela_add_test(l0 video_vae_fast_kernels tests/l0/video_vae_fast_kernels.cpp tela_h3_video_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)
   tela_add_test(l0 h3_streaming_decode_invariants tests/l0/h3_streaming_decode_invariants.cpp tela_h3_pipeline tela_h3_video_vae tela_h3_audio_vae tela_engine_util)
   tela_add_test(l0 h3_serve_eviction_reload_loras tests/l0/h3_serve_eviction_reload_loras.cpp tela_h3_pipeline tela_h3_dit tela_lora tela_common)

@@ -300,32 +300,8 @@ ImageHeaderInfo inspect_image_header(const Safetensors& st, const std::filesyste
   return info;
 }
 
-struct HeaderCacheEntry {
-  std::uintmax_t size = 0;
-  std::filesystem::file_time_type mtime{};
-  ImageHeaderInfo info{};
-};
-
 ImageHeaderInfo cached_image_header(const std::filesystem::path& path) {
-  std::error_code sz_ec, mt_ec;
-  const std::uintmax_t sz = std::filesystem::file_size(path, sz_ec);
-  const auto mt = std::filesystem::last_write_time(path, mt_ec);
-  const bool stamp_ok = !sz_ec && !mt_ec;
-  const std::string key = parse::utf8_from_path(path);
-  static std::mutex mu;
-  static std::unordered_map<std::string, HeaderCacheEntry> cache;
-  if (stamp_ok) {
-    std::lock_guard<std::mutex> lk(mu);
-    if (auto it = cache.find(key); it != cache.end() && it->second.size == sz && it->second.mtime == mt)
-      return it->second.info;
-  }
-  const Safetensors st(path);
-  const ImageHeaderInfo info = inspect_image_header(st, path);
-  if (stamp_ok) {
-    std::lock_guard<std::mutex> lk(mu);
-    cache[key] = {sz, mt, info};
-  }
-  return info;
+  return cached_vae_header<ImageHeaderInfo>(path, inspect_image_header);
 }
 
 }
@@ -383,14 +359,7 @@ struct ImageDecoder::Impl {
 
       Bump lb = Bump::over(table.stage(l), layer_bytes);
       VitFp16Layer lw = VitFp16Layer::carve(lb, k_img_dim, k_img_ff_dim);
-      queue_or_convert(st, p + "attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim}, lw.qkv_w, batch);
-      queue_or_convert(st, p + "attn.to_qkv.bias", {k_img_qkv_dim}, lw.qkv_b, batch);
-      queue_or_convert(st, p + "attn.to_out.weight", {k_img_dim, k_img_dim}, lw.out_w, batch);
-      queue_or_convert(st, p + "attn.to_out.bias", {k_img_dim}, lw.out_b, batch);
-      queue_or_convert(st, p + "ff.w1.weight", {k_img_ff_w1_dim, k_img_dim}, lw.w1_w, batch);
-      queue_or_convert(st, p + "ff.w1.bias", {k_img_ff_w1_dim}, lw.w1_b, batch);
-      queue_or_convert(st, p + "ff.w2.weight", {k_img_dim, k_img_ff_dim}, lw.w2_w, batch);
-      queue_or_convert(st, p + "ff.w2.bias", {k_img_dim}, lw.w2_b, batch);
+      queue_vit_float_layer(st, p, k_img_dim, k_img_ff_dim, lw, batch);
 
       if (!batch.empty() && (table.spilled() || (l + 1) % 4 == 0 || l + 1 == layers)) {
         uploader.read_host_batch(batch);
