@@ -511,6 +511,8 @@ Automatic KV selection checks full BF16, full INT8, a lower-resolution VAE proxy
 
 In ComfyUI, use Tela Advanced Options with model filenames from the server's `diffusion_models` directory. Pass additional settings one per line in `extra_options`, for example `looped-loops=2` and `audio-tail-solver=ab2`.
 
+See [docs/h3_looped_verification.md](h3_looped_verification.md) for RTX 5070 Ti 16 GB (14/11/10 GB budget) benchmarks, Ref2VA ablations, and usage guidance.
+
 ### Official Turbo / Distiller Knots
 
 | Model / Distiller | Steps | Sampler | CFG | `--knots` / Schedule |
