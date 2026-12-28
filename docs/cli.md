@@ -497,7 +497,7 @@ tela render --checkpoint base.safetensors --looped-adapter looped_adapter/looped
 | `--looped-loops 0..4` | 3 | Total passes including the first. Use 0 with pi-H3 for a hybrid comparison. |
 | `--looped-lora-scale`, `--looped-alpha-mult` | 1 each | Scale recurrent adapter branches and set the video and audio write-back gates to `tanh(alpha) * alpha_mult`. |
 | `--looped-xsa on\|off` | on | Apply gated self-value subtraction to visual tokens (video, reference images and image conditions) from the second pass. |
-| `--audio-tail off\|carry_step1\|v2a_fresh` | carry_step1 with Looped or pi-H3, otherwise off | Refine generated audio on the final video using base weights. Carry starts after step 1 at u = 3/7. Fresh starts from noise at u = 1. |
+| `--audio-tail off\|carry_step1\|v2a_fresh` | carry_step1 with Looped or pi-H3, otherwise off | Refine generated audio on the final video using the active model weights (Looped and aligned pi-H3 deltas are detached; folded `--lora` weights stay active). Carry starts after step 1 at u = 3/7. Fresh starts from noise at u = 1 (experimental; see verification notes). |
 | `--audio-tail-steps 1..1024`, `--audio-tail-solver euler\|ab2` | 12, euler | Set the audio integration length and solver. AB2 uses variable step sizes. |
 | `--audio-tail-kv` | auto | Choose `gpu_bf16`, `gpu_int8`, `gpu_fp8`, `proxy_gpu_int8`, `cpu_int8` or `recompute`. |
 | `--audio-tail-proxy-edge <px>` | 0 | Short edge for the VAE proxy. Zero steps down automatically (`384`, `256`, `192`) to fit available memory. |
@@ -523,7 +523,7 @@ See [docs/h3_looped_verification.md](h3_looped_verification.md) for RTX 5070 Ti 
 | **FastH3 Omni** (32-bin PDD) | `8` | `euler` | `1.0` | auto from checkpoint (`pdd_sigmas`) |
 | **pi-H3 1.5** (DWD / Video VAE) | `4` | `piflow` | `1.0` | auto from `--steps 4` (`--shift 12/3`) |
 | **Viggle Remake** (`--preset viggle-remake`) | `6` | `euler` | `1.0` | `1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0` |
-| **Base MiniMax-H3** (undistilled) | `25–32` | `euler` | `4.5–5.0` | auto from `--steps` (`--shift 6/3` video, `3/3` stills; `--cfg > 1.0` requires `--prompt-neg`) |
+| **Base MiniMax-H3** (guidance-distilled / full steps) | `25–32` | `euler` | `1.0` | auto from `--steps` (`--shift 6/3` video, `3/3` stills; `--cfg > 1.0` requires `--prompt-neg` and may oversaturate guidance-distilled or Singularity checkpoints) |
 
 ---
 

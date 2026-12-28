@@ -73,10 +73,20 @@
 3. **背景チラつきは「4-step 全般」ではなく構成・シーン依存**: 同じ 4-step の AnyFlow 2.0（`0.447`）や 6-step の Pika 公式 H3（`0.333〜0.362`）は 25-step（`0.475`）と同等以下に静かだった一方、純正 Singularity V3 + Looped / `pi-H3` では背景変動が大きめに出た。また R2 vs R3 の背景安定性は反復横跳びでは R3 有利（`3.62 → 2.25`）、縄跳びでは R2 有利（`1.66` vs `3.38`）とシーン依存で逆転した。
 4. **Looped ノブ弱め調整（`alpha-mult 0.65 / lora-scale 0.75`）は非推奨**: 縄跳び 1 シードで背景変動は下がった（`3.38 → 1.37`）が顔鮮鋭度低下（`45.8 → 37.0`）と胸部付近の変形アーティファクトが出た。
 5. **実用上の使い分け（今回の検証範囲）**:
-   - **Ref2VA（人物の顔維持・背景安定・速度重視）**: **MiniMax 公式 `minimax_h3_ref2va` ＋ Pika H3 Flex 6-step**（DiT ~60s、3 シードとも安定）または **AnyFlow 2.0 4-step**（DiT ~39s、下見に最適）が第一候補。
-   - **T2VA・会話／環境音重視**: Looped-H3（純正 `Singularity_ref2va_v3`、INT8 Video VAE、`--audio-tail-proxy-edge 0`）または任意の H3 動画に対する単独 Clean Audio Tail（`--audio-tail v2a_fresh`）。
+   - **Ref2VA（人物の顔維持・背景安定・速度重視）**: **MiniMax 公式 `minimax_h3_ref2va` ＋ Pika H3 Flex 6-step**（DiT ~60s、3 シードとも安定）または **AnyFlow 2.0 4-step**（DiT ~39s、既定 `--spark-warmup 0.2` 推奨）が第一候補。参照画像が小さい（636px 等）場合は事前に短辺 768px 程度へ拡大入力すると、DiT +2s・VRAM +0.05 GiB で顔・小物の鮮鋭度が向上した（Seed 42: 顔 `78.2→86.1` / ハム `99.0→134.8`、Seed 2026: 顔 `104.0→130.9` / ArcFace `0.474→0.489`）。
+   - **T2VA・会話／環境音重視**: Looped-H3（純正 `Singularity_ref2va_v3`、INT8 Video VAE、`--audio-tail-proxy-edge 0`）。なお単独 `--audio-tail` は Phase 1 で `:fold` 済み LoRA を外さない点と、`v2a_fresh` は元の台詞・笑い声を保持せず公式ベース `u=1.0` 固定 KV 条件でヒス破綻が起きた点（下記 Section 4）に注意。
 
-## 4. 未検証事項・統合メモ
+## 4. 音声リファイン・低解像度 `--dub`・参照解像度・Spark 追加検証（RTX 5070 Ti / `1344×768`・124f）
+
+- **部分再ノイズ（`audio_sdedit` 実験、公式ベース／非 Turbo マージベース・12-step Euler・`448×256` Proxy KV）**:
+  - `T1`（公式＋Pika 6-step）では `u = 0.10〜0.20`（$\sigma_a = 0.25〜0.43$）のみ元の笑い声・リズムを保ちつつ静寂フロアが `-1.4〜-2.6 dB` 改善（Pika LoRA のままの対照 `u = 0.20` でも `-6.4 dB` 改善）。
+  - `u = 0.50`（$\sigma_a = 0.75$）では笑い声が消滅、`u = 1.00`（`v2a_fresh`・固定 KV）では 3–9 kHz が 96% を占めるヒスノイズへ破綻した。`M2`（`TurboFusion8s`）の硬い金属クリックも浅い `u` では解消しなかった。
+  - 一方、`u = 0.20` における **`448×256` Proxy KV（DiT 21.2s）vs フル `1344×768` `recompute`（DiT 161.5s）** は包絡線相関 **0.9982**・波形相関 **0.9810** で聴感ほぼ同一（7.6 倍高速）。
+- **既存 `--dub` の低解像度条件付け（`--dub T1.mp4 --size 448x256`、KV キャッシュなし）**:
+  - 12-step で **DiT 16.70s**（フル解像度 `1344×768` `--dub` の `101.78s` 比 **6.1 倍高速**、Proxy KV 21.2s よりも高速）、20-step でも `28.01s`。元映像（`1344×768`）は `-c:v copy` で SHA-256 完全一致、3–9 kHz 比も `5.5〜6.3%` とヒス破綻なし。ただし音質自体は Pika 同時生成の原音が最良のため、無音動画への高速アフレコ用途向き。
+- **AnyFlow 2.0 4-step の `--spark-warmup`**: `0.5`（2 dense / 2 sparse）は既定 `0.2`（1 dense / 3 sparse）より背景変動は微減（`0.447→0.421`）したものの、顔・ハムスター鮮鋭度が低下し DiT も `+13.3%`（`38.8→44.0s`）増加したため既定 `0.2` 推奨。
+
+## 5. 未検証事項・統合メモ
 
 - **未検証**: Compute Sanitizer 3 検査（Windows WDDM デバッガ設定未変更のため未実施）、物理 12GB GPU 実機（10/11GB は 16GB GPU 上の予算制限模擬）、Windows MSVC ビルド、`tela serve` 長時間連続運転、追加 `:branch` LoRA 併用時のヘッド分割丸め差、高解像度原画（982×982 以上）での実効 `0.92mp` 比較。
-- **`origin/feat/h3-sol-crisp-vae` との統合**: マージ時に `native/src/models/h3/options.cpp` の `resolve_vae_paths` のみ 1 箇所競合するため、両ブランチの encoder 判定を残して統合すること。
+- **`origin/feat/h3-sol-crisp-vae` との統合**: 統合ブランチ `feat/h3-looped-sol-crisp-vae` で管理（`native/src/models/h3/options.cpp` の `resolve_vae_paths` と `pipeline/audio_tail.cpp` の checkpoint 別 `host_bytes` を統合）。
