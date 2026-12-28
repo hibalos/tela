@@ -232,10 +232,10 @@ struct SyntheticDit {
   }
 };
 
-inline Request make_request(const std::vector<float>& sigmas, engine::ControlSchedule sched) {
+inline Request make_request(const std::vector<float>& sigmas, engine::ControlSchedule sched, int vt = 2) {
   constexpr int text_rows = 8;
-  constexpr int vt = 2, vh = 4, vw = 4;
-  constexpr int v_rows = vt * (vh / 2) * (vw / 2);
+  constexpr int vh = 4, vw = 4;
+  const int v_rows = vt * (vh / 2) * (vw / 2);
   constexpr int audio_t = 2;
   constexpr int a_rows = audio_streams * audio_t;
 

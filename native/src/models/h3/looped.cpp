@@ -132,9 +132,10 @@ void load_core(Run& run, Reader reader) {
     block.gate = run.gated ? sigmoid(gates[i - run.start]) : 0.f;
     for (auto& pass : block.passes)
       for (auto& branch : pass.branch) branch.clear();
-    for (int kind = 0; kind < 2; ++kind) {
-      for (int p = 0; p < (kind ? 4 : 6); ++p) {
-        const int slot = std::max(0, p - 2);
+    // Keep each Q/K/V pair in one LoRA batch so head slicing preserves BF16 rounding.
+    for (int p = 0; p < 6; ++p) {
+      const int slot = std::max(0, p - 2);
+      for (int kind = 0; kind < (p < 4 ? 2 : 1); ++kind) {
         const auto name = std::format("{}_lora.branches.b{}_{}", kind ? "recur" : "core", i, names[p]);
         auto factor = reader.pair(name, slot, ranks[kind], false, slot == 0 ? p * k_inner : 0);
         for (int r = kind; r < run.loops; ++r) {

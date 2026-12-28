@@ -344,11 +344,11 @@ void interrupt(Model& model, const Request& request, bool cancel, cudaStream_t s
 }
 
 // Use the planner's actual minimum and account for process/device reserves.
-void set_budget(Model& model, const Request& request, std::size_t desired) {
+PlanFit set_budget(Model& model, const Request& request, std::size_t desired) {
   model.vram_budget = desired + (1ull << 30);
   for (int i = 0; i < 5; ++i) {
     const auto fit = plan_fit(model, request, k_attention);
-    if (fit.budget_bytes == desired) return;
+    if (fit.budget_bytes == desired) return fit;
     model.vram_budget = model.vram_budget - fit.budget_bytes + desired;
   }
   throw std::runtime_error("cannot establish synthetic Looped budget");
@@ -387,8 +387,11 @@ void lifecycle() {
     reference = sample(model, request, stream);
     require(plain.video != reference.video && model.resident_blocks == block_count, "inactive Looped fixture");
     const auto alpha = test_gpu::download_vec<float>(run.alpha, hidden, stream);
-    require(alpha[0] == std::tanh(0.65f) * settings.alpha_mult &&
-            run.audio_alpha[0] == std::tanh(0.7f) * settings.alpha_mult, "adapter gate scaling");
+    // Runtime tanhf and constant folding can round one float ULP apart.
+    const auto gate_matches = [&](float gate, float logit) {
+      return std::abs(gate - std::tanh(double(logit)) * settings.alpha_mult) < 2.e-7;
+    };
+    require(gate_matches(alpha[0], 0.65f) && gate_matches(run.audio_alpha[0], 0.7f), "adapter gate scaling");
     request.loop = nullptr;
     same_output(plain, sample(model, request, stream));
     request.loop = &run;
@@ -421,6 +424,11 @@ void lifecycle() {
     const auto main = sample(model, full, stream);
     ab2_tail(model, full, main, stream);
     run.carry = false;
+    // At 20 rows all head-group counts can have the same peak. Make attention dominate the workspace.
+    request = test_h3::make_request({1.f, 0.f}, {}, 128);
+    request.control_latent.clear();
+    request.loop = &run;
+    reference = sample(model, request, stream);
     plan::close(model.plan);
     if (model.heap.is_fallback()) throw check::Skip{"streamed Looped requires CUDA VMM"};
   }
@@ -440,8 +448,12 @@ void lifecycle() {
     require(model.resident_blocks == 0 && model.buffers.ring_mode == RingMode::linear_2slot &&
             model.buffers.head_groups > 1, "minimum budget must exercise grouped linear streaming");
     interrupt(model, request, true, stream);
-    const auto two_blocks = model.weights.block_offset[2] - model.weights.non_block_bytes;
-    set_budget(model, request, minimum.peak_bytes + two_blocks);
+    // A larger budget may buy a faster ring before it buys resident blocks.
+    for (int i = 1; i < block_count; ++i) {
+      const auto extra = model.weights.block_offset[i] - model.weights.non_block_bytes;
+      const auto fit = set_budget(model, request, minimum.peak_bytes + extra);
+      if (fit.resident_bytes > 0 || fit.all_resident) break;
+    }
     same_output(reference, sample(model, request, stream));
     require(model.resident_blocks > 0 && model.resident_blocks < block_count, "missing partial residency");
     plan::close(model.plan);
