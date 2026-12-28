@@ -169,6 +169,12 @@ void test_dense_accuracy(const gpu::Facts& facts, int heads, int rows) {
                              attn::Fp4PvMode::fp8, dout.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
     out_hyb = dout.download();
+    attn::run_dense_fp4_120a(src, dorder.ptr, rows, heads, ops, attn::Shape{8, 3}, attn::Fp4PvMode::fp8, dout.ptr,
+                             nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto out_alt = dout.download();
+    require(test_gpu::count_diff_bytes(out_alt.data(), out_hyb.data(), out_hyb.size() * sizeof(out_hyb[0])) == 0,
+            "fp4 dense hybrid shape determinism mismatch");
   }
   {
     const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws.ptr, rows, heads);

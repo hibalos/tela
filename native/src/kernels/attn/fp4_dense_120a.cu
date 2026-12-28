@@ -666,18 +666,14 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       continue;
     }
 
-    const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * (tile * head_dim);
-    const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * T::v_bytes;
-    const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(h) * p.tiles * T::ks_bytes;
-    const auto* vsg = T::has_v_sf ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(h) * p.tiles * T::vs_bytes)
-                                  : nullptr;
-    const float* ks2_h = p.ops.k_tile_s2 + std::size_t(h) * p.tiles;
-
+    // Keep a single tile offset live across the KV scan instead of four base pointers.
+    const auto head_tile = std::size_t(h) * p.tiles;
     auto issue = [&](int slot, int tile_idx) {
+      const auto idx = head_tile + tile_idx;
       constexpr int kc = T::k_bytes / 16, vc = T::v_bytes / 16;
       const std::uint32_t st = base + slot * S::stage;
-      const char* ksrc = kg + std::size_t(tile_idx) * (tile * head_dim) + 16 * tid;
-      const char* vsrc = vg + std::size_t(tile_idx) * T::v_bytes + 16 * tid;
+      const char* ksrc = reinterpret_cast<const char*>(p.ops.k) + idx * (tile * head_dim) + 16 * tid;
+      const char* vsrc = static_cast<const char*>(p.ops.v) + idx * T::v_bytes + 16 * tid;
 #pragma unroll
       for (int n = 0; n < (kc + threads - 1) / threads; ++n)
         if (kc % threads == 0 || tid + n * threads < kc)
@@ -688,12 +684,12 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
           cp_async16(st + vdst + 16 * threads * n, vsrc + 16 * threads * n);
       if (tid < 32) {
         cp_async16(base + S::scales + slot * S::per_stage + 16 * tid,
-                   ksg + std::size_t(tile_idx) * T::ks_bytes + 16 * tid);
+                   reinterpret_cast<const char*>(p.ops.k_scale) + idx * T::ks_bytes + 16 * tid);
       }
       if constexpr (T::has_v_sf) {
         if (tid >= 32 && tid < 64) {
           cp_async16(base + S::scales + slot * S::per_stage + T::ks_bytes + 16 * (tid - 32),
-                     vsg + std::size_t(tile_idx) * T::vs_bytes + 16 * (tid - 32));
+                     reinterpret_cast<const char*>(p.ops.v_sf) + idx * T::vs_bytes + 16 * (tid - 32));
         }
       }
     };
@@ -708,19 +704,22 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       cp_commit();
     }
 
+    // Prefetch Stages - 1 tiles ahead into the preceding slot.
+    auto prefetch = [&](int slot, int j) {
+      if (j + Stages - 1 < p.tiles) issue(slot == 0 ? Stages - 1 : slot - 1, kv_tile_of(j + Stages - 1));
+      cp_commit();
+    };
     const int tail_rem = p.kv_rows - (p.tiles - 1) * tile;
     if constexpr (PvMode == Fp4PvMode::fp4) {
       float o[16][4];
 #pragma unroll
       for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
-      int slot = 0, next = Stages - 1;
+      int slot = 0;
       for (int j = 0; j < p.tiles; ++j) {
         const int tile_idx = kv_tile_of(j);
         cp_wait<Stages - 2>();
         __syncthreads();
-        if (j + Stages - 1 < p.tiles) issue(next, kv_tile_of(j + Stages - 1));
-        cp_commit();
-        next = next + 1 == Stages ? 0 : next + 1;
+        prefetch(slot, j);
 
         const unsigned char* sc_ptr = smem + S::scales + slot * S::per_stage;
         const auto* ks4 = reinterpret_cast<const uint4*>(sc_ptr);
@@ -729,7 +728,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         float t[8][4];
         scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
 
-        const float k_s2 = ks2_h[tile_idx];
+        const float k_s2 = p.ops.k_tile_s2[head_tile + tile_idx];
         float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
         if (j == 0 && tail_rem < tile) {
 #pragma unroll
@@ -760,14 +759,12 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       std::uint32_t o16[16][2];
 #pragma unroll
       for (int nt = 0; nt < 16; ++nt) o16[nt][0] = o16[nt][1] = 0u;
-      int slot = 0, next = Stages - 1;
+      int slot = 0;
       for (int j = 0; j < p.tiles; ++j) {
         const int tile_idx = kv_tile_of(j);
         cp_wait<Stages - 2>();
         __syncthreads();
-        if (j + Stages - 1 < p.tiles) issue(next, kv_tile_of(j + Stages - 1));
-        cp_commit();
-        next = next + 1 == Stages ? 0 : next + 1;
+        prefetch(slot, j);
 
         const unsigned char* sc_ptr = smem + S::scales + slot * S::per_stage;
         const auto* ks4 = reinterpret_cast<const uint4*>(sc_ptr);
@@ -775,7 +772,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         float t[8][4];
         scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
 
-        const float k_s2 = ks2_h[tile_idx];
+        const float k_s2 = p.ops.k_tile_s2[head_tile + tile_idx];
         float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
         if (j == 0 && tail_rem < tile) {
 #pragma unroll
