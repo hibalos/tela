@@ -206,10 +206,16 @@ int main() {
                 block_count, streamed_dit->model.controlnet->resident_blocks, k_cn_blocks, conc_diff);
     require(conc_diff == 0.0, "concurrent DiT + ControlNet streaming must match baseline bit-exact");
 
-    streamed_dit->model.heap.park(stream, HostPin::unpinned);
-    streamed_dit->model.controlnet->heap.park(stream, HostPin::unpinned);
-    require(streamed_dit->model.heap.is_parked() && streamed_dit->model.controlnet->heap.is_parked(),
-            "serve park must unmap both DiT and ControlNet heaps");
+    const auto check_park = [&](Heap& heap) {
+      const auto before = heap.mapped();
+      heap.park(stream, HostPin::unpinned);
+      if (tela::os::is_wsl())
+        require(!heap.is_parked() && heap.mapped() == before, "WSL2 must preserve partial VMM mappings");
+      else
+        require(heap.is_parked() && heap.mapped() == 0, "serve park must unmap the heap");
+    };
+    check_park(streamed_dit->model.heap);
+    check_park(streamed_dit->model.controlnet->heap);
     plan::Settings conc_graph_attn{};
     conc_graph_attn.cuda_graph = plan::CudaGraph::on;
     conc_graph_attn.qkv_chunk = 0;
