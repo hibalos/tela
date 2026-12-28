@@ -666,7 +666,6 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       continue;
     }
 
-    // Keep a single tile offset live across the KV scan instead of four base pointers.
     const auto head_tile = std::size_t(h) * p.tiles;
     auto issue = [&](int slot, int tile_idx) {
       const auto idx = head_tile + tile_idx;
@@ -704,7 +703,6 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       cp_commit();
     }
 
-    // Prefetch Stages - 1 tiles ahead into the preceding slot.
     auto prefetch = [&](int slot, int j) {
       if (j + Stages - 1 < p.tiles) issue(slot == 0 ? Stages - 1 : slot - 1, kv_tile_of(j + Stages - 1));
       cp_commit();
