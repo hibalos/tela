@@ -73,8 +73,8 @@
 3. **背景チラつきは「4-step 全般」ではなく構成・シーン依存**: 同じ 4-step の AnyFlow 2.0（`0.447`）や 6-step の Pika 公式 H3（`0.333〜0.362`）は 25-step（`0.475`）と同等以下に静かだった一方、純正 Singularity V3 + Looped / `pi-H3` では背景変動が大きめに出た。また R2 vs R3 の背景安定性は反復横跳びでは R3 有利（`3.62 → 2.25`）、縄跳びでは R2 有利（`1.66` vs `3.38`）とシーン依存で逆転した。
 4. **Looped ノブ弱め調整（`alpha-mult 0.65 / lora-scale 0.75`）は非推奨**: 縄跳び 1 シードで背景変動は下がった（`3.38 → 1.37`）が顔鮮鋭度低下（`45.8 → 37.0`）と胸部付近の変形アーティファクトが出た。
 5. **実用上の使い分け（今回の検証範囲）**:
-   - **Ref2VA（人物の顔維持・背景安定・速度重視）**: **MiniMax 公式 `minimax_h3_ref2va` ＋ Pika H3 Flex 6-step**（DiT ~60s、3 シードとも安定）または **AnyFlow 2.0 4-step**（DiT ~39s、既定 `--spark-warmup 0.2` 推奨）が第一候補。参照画像が小さい（636px 等）場合は事前に短辺 768px 程度へ拡大入力すると、DiT +2s・VRAM +0.05 GiB で顔・小物の鮮鋭度が向上した（Seed 42: 顔 `78.2→86.1` / ハム `99.0→134.8`、Seed 2026: 顔 `104.0→130.9` / ArcFace `0.474→0.489`）。
-   - **T2VA・会話／環境音重視**: Looped-H3（純正 `Singularity_ref2va_v3`、INT8 Video VAE、`--audio-tail-proxy-edge 0`）。なお単独 `--audio-tail` は Phase 1 で `:fold` 済み LoRA を外さない点と、`v2a_fresh` は元の台詞・笑い声を保持せず公式ベース `u=1.0` 固定 KV 条件でヒス破綻が起きた点（下記 Section 4）に注意。
+   - **Ref2VA（人物の顔維持・背景安定・速度重視）**: **MiniMax 公式 `minimax_h3_ref2va` ＋ Pika H3 Flex 6-step**（DiT ~60s、ArcFace `0.46〜0.54`、4 本中 3 本で背景変動 `0.33〜0.36`・Seed 101 のみ `1.96`）または動きの下見用に **AnyFlow 2.0 4-step**（DiT ~39s、ArcFace `0.382`、既定 `--spark-warmup 0.2` 推奨）。参照画像が小さい（636px 等）場合は事前に短辺 768px 程度へ拡大入力すると、DiT +2s・VRAM +0.05 GiB で顔・小物の鮮鋭度が両シードとも向上した（Seed 42: 顔 `78.2→86.1` / ハム `99.0→134.8`・ただし縄の重なり等で ArcFace `0.500→0.445` に低下、Seed 2026: 顔 `104.0→130.9` / ArcFace `0.474→0.489`・背景変動 `0.361→0.448`）。
+   - **T2VA・会話／環境音重視**: Looped-H3（純正 `Singularity_ref2va_v3`、INT8 Video VAE / Sol-H3-VAE INT8、`--audio-tail-proxy-edge 0`、詳細は Section 5）。なお単独 `--audio-tail` は Phase 1 で `:fold` 済み LoRA を外さない点と、`v2a_fresh` は元の台詞・笑い声を保持せず公式ベース `u=1.0` 固定 KV 条件でヒス破綻が起きた点（下記 Section 4）に注意。
 
 ## 4. 音声リファイン・低解像度 `--dub`・参照解像度・Spark 追加検証（RTX 5070 Ti / `1344×768`・124f）
 
@@ -82,11 +82,41 @@
   - `T1`（公式＋Pika 6-step）では `u = 0.10〜0.20`（$\sigma_a = 0.25〜0.43$）のみ元の笑い声・リズムを保ちつつ静寂フロアが `-1.4〜-2.6 dB` 改善（Pika LoRA のままの対照 `u = 0.20` でも `-6.4 dB` 改善）。
   - `u = 0.50`（$\sigma_a = 0.75$）では笑い声が消滅、`u = 1.00`（`v2a_fresh`・固定 KV）では 3–9 kHz が 96% を占めるヒスノイズへ破綻した。`M2`（`TurboFusion8s`）の硬い金属クリックも浅い `u` では解消しなかった。
   - 一方、`u = 0.20` における **`448×256` Proxy KV（DiT 21.2s）vs フル `1344×768` `recompute`（DiT 161.5s）** は包絡線相関 **0.9982**・波形相関 **0.9810** で聴感ほぼ同一（7.6 倍高速）。
-- **既存 `--dub` の低解像度条件付け（`--dub T1.mp4 --size 448x256`、KV キャッシュなし）**:
-  - 12-step で **DiT 16.70s**（フル解像度 `1344×768` `--dub` の `101.78s` 比 **6.1 倍高速**、Proxy KV 21.2s よりも高速）、20-step でも `28.01s`。元映像（`1344×768`）は `-c:v copy` で SHA-256 完全一致、3–9 kHz 比も `5.5〜6.3%` とヒス破綻なし。ただし音質自体は Pika 同時生成の原音が最良のため、無音動画への高速アフレコ用途向き。
+- **既存 `--dub` の低解像度条件付け（`--dub T1.mp4 --size 448x256`）**:
+  - 12-step で **DiT 16.70s**（フル解像度 `1344×768` `--dub` の DiT `101.78s` 比 **6.1 倍高速**、読込込みの CLI 全体は `207.7s` vs `254.2s`）、20-step でも DiT `28.01s`（CLI 全体 `124.9s`）。元映像（`1344×768`）は `-c:v copy` で SHA-256 完全一致、3–9 kHz 比も `5.5〜6.3%` とヒス破綻なし。ただし実聴では 3 条件（D1〜D3）すべてに持続的なパチパチ音（rolling crackles）が残り、最終音質は Pika 同時生成の原音が上のため、無音動画への高速な仮アフレコ用途向き。
 - **AnyFlow 2.0 4-step の `--spark-warmup`**: `0.5`（2 dense / 2 sparse）は既定 `0.2`（1 dense / 3 sparse）より背景変動は微減（`0.447→0.421`）したものの、顔・ハムスター鮮鋭度が低下し DiT も `+13.3%`（`38.8→44.0s`）増加したため既定 `0.2` 推奨。
 
-## 5. 未検証事項・統合メモ
+## 5. Sol-H3-VAE / MiniMax-H3 CrispVAE 統合・T2VA 3 シーン検証（`feat/h3-looped-sol-crisp-vae` @ `c887b3c`）
 
-- **未検証**: Compute Sanitizer 3 検査（Windows WDDM デバッガ設定未変更のため未実施）、物理 12GB GPU 実機（10/11GB は 16GB GPU 上の予算制限模擬）、Windows MSVC ビルド、`tela serve` 長時間連続運転、追加 `:branch` LoRA 併用時のヘッド分割丸め差、高解像度原画（982×982 以上）での実効 `0.92mp` 比較。
-- **`origin/feat/h3-sol-crisp-vae` との統合**: 統合ブランチ `feat/h3-looped-sol-crisp-vae` で管理（`native/src/models/h3/options.cpp` の `resolve_vae_paths` と `pipeline/audio_tail.cpp` の checkpoint 別 `host_bytes` を統合）。
+### A. Sol-H3-VAE / CrispVAE デコーダ実測（RTX 5070 Ti / CUDA 13.4 / `1344×768`・124f）
+
+- 7 ターゲットビルド PASS、CPU 4/4 PASS、GPU L0 2/2（`test_h3_looped_kernels --fast`, `test_video_vae_fast_kernels`）PASS（skip 0）。
+- エンドツーエンド `Looped R2 + Proxy Audio Tail (672×384) + Sol-H3-VAE INT8 + Stock FP16 encoder` 完走（`FastDecoder` × 2、`ProxySink::write_frame` × 124、Peak `13.91 GiB`、OOM・Proxy fallback・色異常なし）。
+
+| INT8 Video VAE（公開モデル＋Tela ネイティブデコーダ） | デコード時間（音声込み） | Peak VRAM | Y-PSNR (vs Stock) | Y-SSIM | 鮮鋭度 (Lap.) |
+|---|---:|---:|---:|---:|---:|
+| Stock INT8 | 10.317 s | 4,050 MiB | 基準 | 基準 | 27.69 |
+| **Sol-H3-VAE INT8**（`Efficient-Large-Model/Sol-H3-VAE`） | **5.249 s（1.97×）** | **3,620 MiB** | **39.96 dB** | **0.9868** | 30.76 |
+| **MiniMax-H3 CrispVAE INT8**（`indhic-ai/MiniMax-H3-CrispVAE`） | **6.236 s（1.65×）** | **3,668 MiB** | **39.63 dB** | **0.9861** | **34.14** |
+
+*※ 1:1 目視では色ズレなし・高 PSNR を維持しつつ、髪・歯・指先の極細部は Stock よりわずかに滑らかに見える箇所あり。*
+
+### B. T2VA 本領比較（3 シーン × 3 方式、Sol-H3-VAE INT8・`1344×768`・124f・Seed 42・14GB・N=1）
+
+- **A（ハイブリッド・Tail なし）**: 純正 `Singularity_ref2va_v3`（前半 `loops=0`）＋後半 `pi-H3`、Tail なし・Grain `0`
+- **B（Looped R=3 + Tail）**: 純正 `Singularity_ref2va_v3` ＋ `Looped R=3` ＋ `Clean Audio Tail (auto)`（音声条件付けプロキシ `448×256`）＋ `Grain 0.85`
+- **C（公式 + Pika 6-step）**: MiniMax 公式 `minimax_h3_ref2va`（参照なしで使用）＋ `Pika H3 Flex 6-step`
+
+| シーン | A（Tail なし） | B（Looped R=3 + Tail） | C（公式 + Pika 6-step） |
+|---|---|---|---|
+| **S1：静かな図書館**<br>（無音・紙音） | `p10 −40.4 dB` / RMS `−36.3` / 低域 **76.3%** / 鮮鋭度 **319.8** / 背景 **0.69** | `p10 −59.4 dB` / RMS `−52.8`（`−50.3 LUFS`）/ 試聴で紙音のみ・幻聴なし / 鮮鋭度 `220.2` / 背景 `0.78` | `p10 −70.3 dB` / **`no speech` 指定なのに 2.5s 付近で女性発話混入**（`−18.1 LUFS`）/ 鮮鋭度 `106.6` / 背景 `2.56` |
+| **S2：雨のカフェ会話**<br>（英語台詞） | `p10 −42.8 dB` / RMS `−31.6` / 鮮鋭度 `16.6` / 背景 `0.71` | `p10 −58.7 dB` / RMS `−27.0`（相対フロア改善約 `20.4 dB`）/ 鮮鋭度 **22.0** / 背景 **0.46** | `p10 −68.3 dB` / 音圧過大（`−8.7 LUFS`, Peak `−0.04 dB`）/ 鮮鋭度 `15.3` / 背景 `0.58` |
+| **S3：シェフの手元**<br>（5 本指・包丁） | `p10 −32.7 dB` / 低域 **44.1%** / 鮮鋭度 `19.7` / 背景 `19.4` | `p10 −53.0 dB` / 低域 **3.5%** / 鮮鋭度 **37.7** / 背景 `21.0` / 試聴で自然な木製打音 | `p10 −53.0 dB` / 低域 `0.4%` / **Peak `+0.31 dB` クリップ** / 鮮鋭度 `25.7` / 背景 **4.03** / 刃側面への整列堆積顕著 |
+| **DiT ＋ 最終 VAE 工程** | `51.0–51.3s + 4.1–4.7s`（CLI 全体 `168.3–263.8s`） | **`87.2–87.4s`（Tail・Proxy 込み）`+ 8.8–9.7s`**（CLI 全体 `232.7–388.6s`） | `54.7–55.2s + 4.4–4.6s`（CLI 全体 `191.3–272.0s`） |
+
+*※ `A→B` は Looped R=3・Audio Tail・Grain 0.85 の複合効果。別検証（Tail あり同士比較）では `OFF −59.05` / `R=2 −59.80` / `R=3 −59.59 dBFS` と静けさはほぼ同等であり、ノイズフロア低下は主に Audio Tail の寄与。S1 の `B` は全体 RMS も `−16.5 dB` 下がっており、RMS 基準の相対改善は約 `2.5 dB`（S2 約 `20.4 dB`、S3 約 `14.5 dB`）。S3 の `B` でも包丁側面に多数のネギが付着する場面はあるが、まな板への堆積とブレ解消は `C` より自然。CLI 全体の増加は WSL2 マウント越しのモデル読込 I/O を含む。*
+
+## 6. 未検証事項・統合メモ
+
+- **未検証**: Compute Sanitizer 3 検査（Windows WDDM デバッガ設定未変更のため未実施）、物理 12GB GPU 実機（10/11GB は 16GB GPU 上の予算制限模擬）、Windows MSVC ビルド、`tela serve` 長時間連続運転、追加 `:branch` LoRA 併用時のヘッド分割丸め差、高解像度原画（982×982 以上）での実効 `0.92mp` 比較、全段 `pi-H3` 単体や `Singularity V3 + Pika 6-step` による T2VA 比較。
+- **`origin/feat/h3-sol-crisp-vae` との統合**: 本ブランチ `feat/h3-looped-sol-crisp-vae` で管理（`native/src/models/h3/options.cpp` の `resolve_vae_paths` と `pipeline/audio_tail.cpp` の checkpoint 別 `host_bytes` を統合）。
