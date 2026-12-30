@@ -631,7 +631,7 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
       CUDA_CHECK(cudaMemcpyAsync(capture->t_emb, curve + std::size_t(mod.video_t) * w.curve_dim,
                                  std::size_t(w.curve_dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
-  norm::project_adaln(curve, int(mod.timesteps.size()), w.io.head_adaln, w.io.head_adaln_bias, 2 * hidden, b.head_adaln,
+  norm::project_adaln(curve, int(mod.timesteps.size()), io.head_adaln, io.head_adaln_bias, 2 * hidden, b.head_adaln,
                       stream, w.curve_dim);
   if (b.video_locked) {
     CUDA_CHECK(cudaMemcpyAsync(denoised, x_in, b.latents.video_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
