@@ -245,8 +245,17 @@ bool proxy(model::Model& net, const model::Options& opts, engine::Codecs& codecs
 
 }
 
+bool tail_sigma_regime_changes(std::span<const lora::Factors> factors, std::span<const float> sigmas) {
+  if (!lora::has_sigma_gate(factors) || sigmas.size() < 2) return false;
+  const auto first = lora::sigma_regime_hash(factors, sigmas[0]);
+  for (std::size_t i = 1; i + 1 < sigmas.size(); ++i)
+    if (lora::sigma_regime_hash(factors, sigmas[i]) != first) return true;
+  return false;
+}
+
 std::string_view choose_cache(const model::LoopedSettings& settings, bool has_fp8, model::Request& request,
-                              const CacheFit& fit, const std::function<bool()>& try_proxy) {
+                              const CacheFit& fit, const std::function<bool()>& try_proxy,
+                              std::span<const lora::Factors> factors) {
   auto& cache = request.loop->cache;
   const auto mode = settings.kv;
   const bool automatic = mode == TailKv::automatic;
@@ -255,7 +264,13 @@ std::string_view choose_cache(const model::LoopedSettings& settings, bool has_fp
     fit().require_fit("audio tail recompute");
     return "recompute";
   };
-  if (mode == TailKv::recompute || settings.tail_steps == 1) return recompute();
+  const bool sigma_change = tail_sigma_regime_changes(factors, request.sigmas);
+  if (mode == TailKv::recompute || settings.tail_steps == 1 || sigma_change) {
+    if (sigma_change)
+      perf::state().note("audio_tail_sigma_lora",
+                         "sigma-gated LoRA changes regime during audio tail, recomputing full attention");
+    return recompute();
+  }
   cache.layout_for(request.layout);
   if ((automatic || mode == TailKv::gpu_bf16) && fit().accepts_cache(automatic)) return "gpu_bf16";
   if (automatic || mode == TailKv::gpu_int8 || mode == TailKv::gpu_fp8) {
@@ -312,7 +327,8 @@ void refine_audio(model::Model& net, const model::Options& opts, engine::Codecs*
     if (!codecs) return false;
     return proxy(net, opts, *codecs, request, s.eff_attn, admit, s.relay.cancel, stream);
   };
-  const auto mode = choose_cache(opts.looped, net.profile.facts.has_fp8, request, fit, try_proxy);
+  const auto mode =
+      choose_cache(opts.looped, net.profile.facts.has_fp8, request, fit, try_proxy, net.weights.branch_factors);
   throw_if_cancelled(s.relay.cancel);
   perf::state().set_field("audio_tail_kv", std::string(mode));
   model::prepare(net, request, s.eff_attn, 0, stream);

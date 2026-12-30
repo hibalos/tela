@@ -509,6 +509,8 @@ With `--looped-loops 0 --looped-pih3 <path>`, steps 0 and 1 use the base checkpo
 
 Automatic KV selection checks full BF16, full INT8, a lower-resolution VAE proxy, pinned host INT8 and finally full recomputation. Automatic selection keeps at least 3 GiB of DiT blocks resident unless all blocks fit. Only generated video KV is quantized. A proxy affects audio conditioning only and requires a video VAE encoder. If the proxy cannot fit or no encoder is available, Tela tries pinned host INT8 before recomputing. Other unavailable explicit caches fall back to recomputation. Devices without FP8 use INT8 for `gpu_fp8`. The selected mode is recorded in `audio_tail_kv`.
 
+`--lora ...:branch:sigma=` gates are evaluated on the audio noise sigma scale during the audio tail (shift 3; `carry_step1` starts at `0.692`, `v2a_fresh` at `1.0`), which may differ from the main video sampling regime. KV caching is still used when the regime is constant across the tail evaluation points; if it changes mid-tail, Tela disables KV caching and falls back to `recompute` (`audio_tail_kv=recompute`).
+
 In ComfyUI, use Tela Advanced Options with model filenames from the server's `diffusion_models` directory. Pass additional settings one per line in `extra_options`, for example `looped-loops=2` and `audio-tail-solver=ab2`.
 
 See [docs/h3_looped_verification.md](h3_looped_verification.md) for RTX 5070 Ti 16 GB (14/11/10 GB budget) benchmarks, Ref2VA ablations, and usage guidance.

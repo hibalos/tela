@@ -134,10 +134,12 @@ void evict_model_for_reload(model::Model& model, const DitReloadSpec& spec, cuda
 bool same_file_path(const std::filesystem::path& a, const std::filesystem::path& b);
 std::size_t effective_budget_bytes(const model::Model& model, int device, std::size_t vram_budget_bytes);
 bool validate_tail(const model::LoopedSettings& settings, const model::StepHead& head, const RenderState& s);
+bool tail_sigma_regime_changes(std::span<const lora::Factors> factors, std::span<const float> sigmas);
 void proxy_layout(model::Request& request, int nh, int nw);
 using CacheFit = std::function<model::looped::PlanFit()>;
 std::string_view choose_cache(const model::LoopedSettings& settings, bool has_fp8, model::Request& request,
-                              const CacheFit& fit, const std::function<bool()>& try_proxy);
+                              const CacheFit& fit, const std::function<bool()>& try_proxy,
+                              std::span<const lora::Factors> factors = {});
 using ProxyAdmission = std::function<bool(gpu::Phase, std::size_t, std::size_t)>;
 void refine_audio(model::Model& net, const model::Options& opts, engine::Codecs* codecs, RenderState& s,
                   model::Result& result, const ProxyAdmission& admit, cudaStream_t stream);

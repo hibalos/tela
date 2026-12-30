@@ -4,6 +4,8 @@
 
 ## 1. テスト・ゲート通過状況
 
+- **上流追従と計測時点**: 現在の `feat/h3-looped` は v0.6.3（`2fad9cd`）へ追従済み。ただし Section 2〜4 の既存の実機ベンチ・画質比較は **v0.6.1 時点の計測結果** であり、v0.6.3 追従後の再計測値ではない。
+- **`fp4_dense_120a.cu` の CUDA バージョンガード**: CUDA 12.8 では `issue` の事前計算ポインタ版（`kg`/`vg`/`ksg`/`vsg`/`ks2_h`）を用い、CUDA 13+ では `head_tile` 遅延計算版を用いるガード（`__CUDACC_VER_MAJOR__ < 13`）により、CUDA 12.8 `sm_120a` のスピル回帰を解消してスピル 0（STL/LDL 0）を確認済み（CUDA 13.4 の既知スピルは別途ベースライン管理）。
 - **Lint / Style**: `scripts/premerge_gate.py --mode lint` PASS（`style_scan --strict --check-dead-wiring` 0 件、`perf_lint --strict` 0 違反、ComfyUI ノードテスト 12/12 PASS）
 - **CPU テスト**: 112/112 PASS、MT 36×5 PASS、`test_h3_looped`（単体＋実アダプタ読み込み）PASS
 - **CUDA ビルド**: CUDA 12.8 / 13.4 とも新規カーネル 65 件・レジスタスピルゼロ
