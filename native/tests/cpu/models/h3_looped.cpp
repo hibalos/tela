@@ -334,6 +334,58 @@ void tail() {
   require(fits_host(700, cap, 50) && !fits_host(701, cap, 0) && !fits_host(700, cap, 51), "pin admission");
 }
 
+void tail_sigma_lora() {
+  const auto sigma_factors = [](float lo, float hi) {
+    lora::Factors f{};
+    f.scale = 1.f;
+    f.strength = 1.f;
+    f.sigma = {lo, hi};
+    return std::vector<lora::Factors>{f};
+  };
+  const auto carry = tail_sigmas(false, 12), fresh = tail_sigmas(true, 12);
+  require(std::abs(carry[0] - 0.6923077f) < 1e-5f && fresh[0] == 1.f && carry.back() == 0.f, "tail sigma endpoints");
+
+  std::vector<lora::Factors> ungated(1);
+  ungated[0].scale = 1.f;
+  require(!models::h3::tail_sigma_regime_changes(ungated, fresh), "ungated LoRA keeps tail regime");
+  const auto hi_gate = sigma_factors(0.76f, 1.f);
+  const auto cross_carry = sigma_factors(0.3f, 1.f);
+  require(!models::h3::tail_sigma_regime_changes(hi_gate, carry), "carry tail stays below 0.76 gate");
+  require(models::h3::tail_sigma_regime_changes(hi_gate, fresh), "fresh tail crosses 0.76 gate");
+  require(models::h3::tail_sigma_regime_changes(cross_carry, carry), "carry tail crosses 0.3 gate");
+
+  // Only evaluation points 0..steps-1 count: terminal sigma=0 is never evaluated.
+  const auto above_zero = sigma_factors(0.001f, 1.f);
+  require(!models::h3::tail_sigma_regime_changes(above_zero, carry), "terminal sigma excluded from regime check");
+
+  using layout::Kind;
+  const layout::Segment segments[] = {{0, 2, Kind::text}, {2, 6, Kind::audio}, {6, 22, Kind::video, 1, 4, 4}};
+  Request r;
+  r.layout = layout::regroup(segments, std::vector<double>(22 * 3), std::vector<std::uint8_t>(2));
+  Run run;
+  r.loop = &run;
+  r.sigmas = carry;
+  LoopedSettings settings;
+  settings.kv = TailKv::gpu_int8;
+  settings.tail_steps = 12;
+  constexpr std::size_t gib = 1ull << 30;
+  const auto fit = [&] { return PlanFit{12 * gib, 4 * gib, 8 * gib, true, true}; };
+  int proxy_calls = 0;
+  const auto proxy = [&] { ++proxy_calls; return true; };
+  require(models::h3::choose_cache(settings, false, r, fit, proxy, hi_gate) == "gpu_int8" && run.cache.enabled() &&
+              proxy_calls == 0,
+          "constant sigma regime keeps KV cache");
+  require(models::h3::choose_cache(settings, false, r, fit, proxy, ungated) == "gpu_int8" && run.cache.enabled(),
+          "ungated LoRA keeps KV cache");
+  require(models::h3::choose_cache(settings, false, r, fit, proxy, cross_carry) == "recompute" && !run.cache.enabled() &&
+              proxy_calls == 0,
+          "mid-tail regime change forces recompute without proxy");
+
+  r.sigmas = fresh;
+  require(models::h3::choose_cache(settings, false, r, fit, proxy, hi_gate) == "recompute" && !run.cache.enabled(),
+          "fresh mid-tail regime change forces recompute");
+}
+
 void grain() {
   // Compare parallel blur across stripe boundaries with a single-row oracle.
   std::vector<std::uint8_t> reference;
@@ -410,6 +462,7 @@ int main(int argc, char** argv) {
     guards();
     proxy_coordinates();
     cache_budget();
+    tail_sigma_lora();
     fifo();
     tail();
     grain();

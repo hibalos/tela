@@ -908,6 +908,10 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   commit_window_plan(s, plan_h3_windows(opts, model, s.geometry, s.eff_pack, s.refmod_blocks, s.eff_attn, steps,
                                         s.eff.cfg_scale, !opts.dwd_adapter.empty() && !s.two_stage.active,
                                         stop_step > 0, s.loop.get()));
+  if ((opts.looped.hybrid() || opts.looped.tail_mode() != model::TailMode::off) && s.wplan.is_windowed())
+    throw engine::ValidationError(
+        std::format("Looped and audio tail require a single window (estimated {} bytes)", s.wplan.est_single_pass_bytes),
+        opts.looped.hybrid() ? "looped-adapter" : "audio-tail");
   if (opts.spectral.active()) {
     if (s.wplan.is_windowed()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
     model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,

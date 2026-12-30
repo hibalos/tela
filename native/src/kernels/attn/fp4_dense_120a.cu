@@ -670,6 +670,39 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       continue;
     }
 
+#if __CUDACC_VER_MAJOR__ < 13
+    const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * (tile * head_dim);
+    const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * T::v_bytes;
+    const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(h) * p.tiles * T::ks_bytes;
+    const auto* vsg = T::has_v_sf ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(h) * p.tiles * T::vs_bytes)
+                                  : nullptr;
+    const float* ks2_h = p.ops.k_tile_s2 + std::size_t(h) * p.tiles;
+
+    auto issue = [&](int slot, int tile_idx) {
+      constexpr int kc = T::k_bytes / 16, vc = T::v_bytes / 16;
+      const std::uint32_t st = base + slot * S::stage;
+      const char* ksrc = kg + std::size_t(tile_idx) * (tile * head_dim) + 16 * tid;
+      const char* vsrc = vg + std::size_t(tile_idx) * T::v_bytes + 16 * tid;
+#pragma unroll
+      for (int n = 0; n < (kc + threads - 1) / threads; ++n)
+        if (kc % threads == 0 || tid + n * threads < kc)
+          cp_async16(st + kdst + 16 * threads * n, ksrc + 16 * threads * n);
+#pragma unroll
+      for (int n = 0; n < (vc + threads - 1) / threads; ++n)
+        if (vc % threads == 0 || tid + n * threads < vc)
+          cp_async16(st + vdst + 16 * threads * n, vsrc + 16 * threads * n);
+      if (tid < 32) {
+        cp_async16(base + S::scales + slot * S::per_stage + 16 * tid,
+                   ksg + std::size_t(tile_idx) * T::ks_bytes + 16 * tid);
+      }
+      if constexpr (T::has_v_sf) {
+        if (tid >= 32 && tid < 64) {
+          cp_async16(base + S::scales + slot * S::per_stage + T::ks_bytes + 16 * (tid - 32),
+                     vsg + std::size_t(tile_idx) * T::vs_bytes + 16 * (tid - 32));
+        }
+      }
+    };
+#else
     const auto head_tile = std::size_t(h) * p.tiles;
     auto issue = [&](int slot, int tile_idx) {
       const auto idx = head_tile + tile_idx;
@@ -696,6 +729,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         }
       }
     };
+#endif
 
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
     // Fixed reverse KV scan keeps online softmax bit-identical across CTA shapes and locks concurrent CTAs onto shared L2 tiles.
@@ -730,7 +764,11 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         float t[8][4];
         scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
 
+#if __CUDACC_VER_MAJOR__ < 13
+        const float k_s2 = ks2_h[tile_idx];
+#else
         const float k_s2 = p.ops.k_tile_s2[head_tile + tile_idx];
+#endif
         float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
         if (j == 0 && tail_rem < tile) {
 #pragma unroll
@@ -775,7 +813,11 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         float t[8][4];
         scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
 
+#if __CUDACC_VER_MAJOR__ < 13
+        const float k_s2 = ks2_h[tile_idx];
+#else
         const float k_s2 = p.ops.k_tile_s2[head_tile + tile_idx];
+#endif
         float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
         if (j == 0 && tail_rem < tile) {
 #pragma unroll

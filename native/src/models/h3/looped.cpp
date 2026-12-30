@@ -230,6 +230,8 @@ std::size_t Run::bytes(std::size_t rows, std::size_t audio_floats, int groups) {
 }
 
 void Run::bind(Model& model, const Request& request, cudaStream_t stream) {
+  if (pi && model.weights.curve_dim != curve_dim)
+    throw std::runtime_error("aligned pi-H3 requires a pruned plain H3 head with rank-8 AdaLN");
   pieces = {};
   auto& b = model.buffers;
   const auto size = bytes(request.layout.rows, request.audio.size(), b.head_groups);
