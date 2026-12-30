@@ -3,7 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/pinned_uploader.h"
-#include "core/safetensors.h"
+#include "core/safetensors_cuda.h"
 #include "gpu/profile.h"
 #include "common/int8_oracle.h"
 #include "kernels/linear/linear.h"

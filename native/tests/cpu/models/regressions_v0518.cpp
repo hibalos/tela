@@ -4,11 +4,11 @@
 #include "core/safetensors.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/h3/pipeline/internal.h"
+#include "common/serve_fixture.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "serve.h"
+#include "serve/http.h"
 
 #include <cuda_bf16.h>
-#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -413,34 +413,34 @@ void test_p1_4_cli_seconds() {
 
 void test_p1_5_serve_async_default_model() {
   const check::ScratchDir tmp("reg_v0518_p15");
-  cli::RenderBackend backend;
-  backend.initially_ready = false;
+  tela::serve::RenderBackend backend;
   backend.default_model = "tela";
   backend.models_dir = tmp.dir / "models";
-  backend.work_dir = tmp.dir / "work";
   fs::create_directories(backend.models_dir);
   backend.resolve_spec = [](std::string_view) -> std::optional<engine::ModelSpec> {
     return engine::ModelSpec{"h3", 0, 16, 24, 24.f, true, true};
   };
-  backend.render = [](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [](const cli::RenderSpec& spec, const tela::serve::RenderContext&) -> cli::RenderResult {
     std::ofstream(spec.out, std::ios::binary) << "mp4";
     return {.out = spec.out, .frames = spec.frames > 0 ? spec.frames : 24, .width = 512, .height = 512};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+  tela::serve::ServerOptions opts;
+  opts.work_dir = tmp.dir / "work";
+  opts.initially_ready = false;
+  tela::serve::Server server(std::move(backend), std::move(opts));
   server.start();
-  httplib::Client client("127.0.0.1", server.port());
-  client.set_read_timeout(10, 0);
+  const int port = server.port();
 
-  auto r_not_ready = client.Get("/readyz");
-  require(r_not_ready && r_not_ready->status == 503, "P1-5: /readyz must return 503 before set_ready");
+  auto r_not_ready = tela::serve_test::get(port, "/readyz", {}, 10000);
+  require(r_not_ready.status == 503, "P1-5: /readyz must return 503 before set_ready");
 
   server.set_default_model("custom_ckpt.safetensors");
   server.set_ready(true);
 
-  auto r_models = client.Get("/v1/models");
-  require(r_models && r_models->status == 200, "P1-5: GET /v1/models must return 200");
-  const nlohmann::json models_doc = nlohmann::json::parse(r_models->body);
+  auto r_models = tela::serve_test::get(port, "/v1/models", {}, 10000);
+  require(r_models.status == 200, "P1-5: GET /v1/models must return 200");
+  const nlohmann::json models_doc = nlohmann::json::parse(r_models.body);
   bool found_custom = false, found_phantom_tela = false;
   for (const auto& item : models_doc.at("data")) {
     const std::string id = item.at("id").get<std::string>();
@@ -450,19 +450,21 @@ void test_p1_5_serve_async_default_model() {
   require(found_custom, "P1-5: /v1/models must list custom_ckpt.safetensors after set_default_model");
   require(!found_phantom_tela, "P1-5: /v1/models must NOT list phantom tela");
 
-  auto r_single = client.Get("/v1/models/custom_ckpt.safetensors");
-  require(r_single && r_single->status == 200, "P1-5: GET /v1/models/custom_ckpt.safetensors must return 200");
+  auto r_single = tela::serve_test::get(port, "/v1/models/custom_ckpt.safetensors", {}, 10000);
+  require(r_single.status == 200, "P1-5: GET /v1/models/custom_ckpt.safetensors must return 200");
 
-  auto r_vid = client.Post("/v1/videos", R"({"prompt":"hello","model":"custom_ckpt.safetensors","seconds":2})",
-                           "application/json");
-  require(r_vid && r_vid->status == 202, "P1-5: POST /v1/videos with custom_ckpt.safetensors must succeed (202)");
-  const nlohmann::json vid_doc = nlohmann::json::parse(r_vid->body);
+  auto r_vid = tela::serve_test::post(
+      port, "/v1/videos", R"({"prompt":"hello","model":"custom_ckpt.safetensors","seconds":2})",
+      "application/json", {}, 10000);
+  require(r_vid.status == 202, "P1-5: POST /v1/videos with custom_ckpt.safetensors must succeed (202)");
+  const nlohmann::json vid_doc = nlohmann::json::parse(r_vid.body);
   require(vid_doc.at("model").get<std::string>() == "custom_ckpt.safetensors",
           "P1-5: job model must be custom_ckpt.safetensors");
 
-  auto r_vid_def = client.Post("/v1/videos", R"({"prompt":"hello default"})", "application/json");
-  require(r_vid_def && r_vid_def->status == 202, "P1-5: POST /v1/videos omitting model must succeed (202)");
-  const nlohmann::json vid_def_doc = nlohmann::json::parse(r_vid_def->body);
+  auto r_vid_def =
+      tela::serve_test::post(port, "/v1/videos", R"({"prompt":"hello default"})", "application/json", {}, 10000);
+  require(r_vid_def.status == 202, "P1-5: POST /v1/videos omitting model must succeed (202)");
+  const nlohmann::json vid_def_doc = nlohmann::json::parse(r_vid_def.body);
   require(vid_def_doc.at("model").get<std::string>() == "custom_ckpt.safetensors",
           "P1-5: default job model must be custom_ckpt.safetensors, not phantom tela");
 

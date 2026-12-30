@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -116,10 +117,13 @@ inline void carve_vit_static(Bump& b, StaticT& s, const VitStaticDims& d) {
 
 #ifndef __CUDACC__
 
+std::size_t resolve_decode_budget(std::size_t vram_budget,
+                                  std::optional<std::size_t> live_usable_bytes) noexcept;
+
 inline std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) {
-  if (vram_budget == 0) return std::numeric_limits<std::size_t>::max();
-  if (cuda::try_device_vram_info()) return vram::usable_bytes(-1, owned_bytes, vram_budget);
-  return vram::budget_from_raw(vram_budget);
+  std::optional<std::size_t> live_usable;
+  if (cuda::try_device_vram_info()) live_usable = vram::usable_bytes(-1, owned_bytes, vram_budget);
+  return resolve_decode_budget(vram_budget, live_usable);
 }
 
 template <class Info, class InspectFn>

@@ -13,11 +13,11 @@ namespace tela::kernels::tma {
 // CUDA 13.4 adds alignas(128) to CUtensorMap, which MSVC x64 rejects on by-value
 // __global__ parameters (C2719). Passing the 128-byte payload as leading __grid_constant__
 // parameters preserves 128-byte CBANK alignment and identical sm_120f SASS.
-struct Desc {
+struct TensorMap {
   std::uint64_t opaque[CU_TENSOR_MAP_NUM_QWORDS];
 };
-static_assert(sizeof(Desc) == sizeof(CUtensorMap));
-static_assert(alignof(Desc) == alignof(std::uint64_t));
+static_assert(sizeof(TensorMap) == sizeof(CUtensorMap));
+static_assert(alignof(TensorMap) == alignof(std::uint64_t));
 
 using TensorMapEncodeTiledFn = CUresult(CUDAAPI*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*,
                                                   const cuuint64_t*, const cuuint64_t*, const cuuint32_t*,
@@ -33,7 +33,7 @@ inline TensorMapEncodeTiledFn encode_tiled_fn() noexcept {
   return fn;
 }
 
-inline bool make_desc_2d(Desc& desc, const void* ptr, std::uint64_t rows, int row_bytes, int box_cols,
+inline bool make_desc_2d(TensorMap& desc, const void* ptr, std::uint64_t rows, int row_bytes, int box_cols,
                          int box_rows, CUtensorMapSwizzle swizzle) noexcept {
   const auto encode = encode_tiled_fn();
   if (!encode || !ptr || rows == 0u || row_bytes < box_cols || (row_bytes & 15) != 0 ||
@@ -113,7 +113,7 @@ __device__ __forceinline__ void mbarrier_wait_parity(std::uint64_t* mbar, std::u
 #endif
 }
 
-__device__ __forceinline__ void load_2d(void* smem_dst, const Desc* desc, std::uint64_t* mbar, int coord0,
+__device__ __forceinline__ void load_2d(void* smem_dst, const TensorMap* desc, std::uint64_t* mbar, int coord0,
                                         int coord1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   const std::uint32_t dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_dst));
@@ -133,7 +133,7 @@ __device__ __forceinline__ void load_2d(void* smem_dst, const Desc* desc, std::u
 #endif
 }
 
-__device__ __forceinline__ void load_2d_hint(void* smem_dst, const Desc* desc, std::uint64_t* mbar, int coord0,
+__device__ __forceinline__ void load_2d_hint(void* smem_dst, const TensorMap* desc, std::uint64_t* mbar, int coord0,
                                              int coord1, std::uint64_t cache_hint) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   if constexpr (l2::k_hinted<l2::Evict::last>) {

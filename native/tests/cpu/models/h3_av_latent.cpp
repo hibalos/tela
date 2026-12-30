@@ -13,7 +13,7 @@
 #include "models/h3/pipeline/internal.h"
 #include "models/h3/stages.h"
 #include "models/h3/video_vae.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -467,7 +467,7 @@ void test_extend_options_and_upload_policy(const fs::path& dir) {
                  "OptionDef::allow_latent_upload is true on canvas & extend and false on mask");
 
   cli::ScopedTempFiles temps;
-  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, dir, &temps};
+  const cli::MediaResolver resolver{cli::SpecMode::http_upload, dir, &temps};
   const std::string data_uri = "data:application/x-safetensors;base64,YQ==";
   check::require(fs::path(resolver.materialize_upload("extend", "a", "seg.safetensors", "application/octet-stream"))
                          .extension() == ".safetensors",
@@ -475,7 +475,7 @@ void test_extend_options_and_upload_policy(const fs::path& dir) {
   check::require(fs::path(resolver.resolve_media("extend", data_uri)).extension() == ".safetensors",
                  "HTTP data URI accepts application/x-safetensors for extend");
   cli::RenderSpec spec;
-  cli::apply_spec_field(spec, "extend", data_uri + ":39:tail", cli::SpecPolicy::http_upload, nullptr, &resolver);
+  cli::apply_spec_field(spec, "extend", data_uri + ":39:tail", cli::SpecMode::http_upload, nullptr, &resolver);
   check::require(spec.options.size() == 1 && spec.options[0].find(".safetensors:39:tail") != std::string::npos,
                  "apply_spec_field materializes data-URI latent extend with :39:tail intact");
 }

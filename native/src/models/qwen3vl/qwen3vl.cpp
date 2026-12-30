@@ -50,7 +50,7 @@ struct Encoder {
   std::filesystem::path checkpoint_path;
   Config cfg;
   detail::EmbedMeta embed;
-  text::Tokenizer tokenizer;
+  seppia::text::Tokenizer tokenizer;
   Host host;
   linear::Path nvfp4_proj_path = linear::Path::base;
   linear::Path nvfp4_down_path = linear::Path::w4a8;
@@ -72,7 +72,7 @@ struct Encoder {
           bool emulate = false, linear::Path proj_path = linear::Path::base,
           linear::Path down_path = linear::Path::w4a8)
       : checkpoint_path(checkpoint),
-        tokenizer(dir, opts.added_tokens),
+        tokenizer(load_tokenizer_dir(dir, opts.added_tokens)),
         nvfp4_proj_path(opts.precision == WeightPrecision::nvfp4a8 ? linear::Path::w4a8 : proj_path),
         nvfp4_down_path(opts.precision == WeightPrecision::nvfp4a8 ? linear::Path::w4a8 : down_path),
         nvfp4_mode(emulate ? Nvfp4Mode::emulate : Nvfp4Mode::native),
@@ -1640,6 +1640,24 @@ std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecisi
   return store;
 }
 
+std::size_t streaming_working_set_bytes(const Config& cfg, WeightPrecision precision) {
+  constexpr std::size_t k_base_working_set_bytes = std::size_t(256) << 20;
+  if (cfg.hidden <= 0 || cfg.ffn <= 0 || cfg.q_heads <= 0 || cfg.kv_heads <= 0 || cfg.head_dim <= 0)
+    return k_base_working_set_bytes;
+  std::size_t stage_bytes = 0;
+  switch (precision) {
+    case WeightPrecision::int8:
+    case WeightPrecision::int4:
+    case WeightPrecision::w4a8:
+    case WeightPrecision::nvfp4:
+    case WeightPrecision::nvfp4a8:
+    case WeightPrecision::bf16:
+      stage_bytes = layer_slot_bytes(precision, cfg);
+      break;
+  }
+  return vram::sat_add(stage_bytes, k_base_working_set_bytes);
+}
+
 void Close::operator()(Encoder* encoder) const { delete encoder; }
 
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
@@ -1649,7 +1667,7 @@ std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, co
 
 const Config& config(const Encoder& encoder) noexcept { return encoder.cfg; }
 
-const text::Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
+const seppia::text::Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes) {
   encoder.vram_budget = bytes;
@@ -2034,7 +2052,7 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
   if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
 
   const Config& cfg = e.cfg;
-  const std::int32_t vision_end_id = e.tokenizer.special_id("<|vision_end|>");
+  const std::int32_t vision_end_id = require_token_id(e.tokenizer, "<|vision_end|>");
   const std::vector<std::uint8_t> prefix_vkeep =
       sheets.empty() ? std::vector<std::uint8_t>{} : build_prefix_vkeep(sheets, head, cfg.spatial_merge);
   const KeptRows prefix_kept = filter_rows(head, prefix_vkeep);

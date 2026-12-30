@@ -2,12 +2,13 @@
 
 #include "core/parse.h"
 #include "engine/media.h"
-#include "engine/pipeline.h"
-#include "gpu/profile.h"
-#include "lora/lora.h"
+#include "engine/pipeline_types.h"
+#include "gpu/memory_plan.h"
+#include "gpu/profile_types.h"
+#include "lora/types.h"
 #include "models/common/dial.h"
 #include "models/common/spectral.h"
-#include "plan/plan.h"
+#include "plan/types.h"
 
 #include <atomic>
 #include <cmath>
@@ -165,6 +166,11 @@ void validate_dials(const Options& opts, const ModelSpec& spec);
 void validate_prompt_refs(const Options& opts, const ModelSpec& spec);
 void validate_spectral_trace(const Options& opts, const ModelSpec& spec);
 using parse::ValidationError;
+
+inline ClipScale guide_decode_scale(const Family* family, const Options& opts, double ref_mp = 0.0, int out_w = 0,
+                                    int out_h = 0) {
+  return (family && family->guide_decode_scale) ? family->guide_decode_scale(opts, ref_mp, out_w, out_h) : ClipScale{};
+}
 
 std::span<const OptionDef> option_defs() noexcept;
 const OptionDef* find_option(std::string_view normalized_key, const Family* family = nullptr) noexcept;

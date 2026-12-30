@@ -763,6 +763,11 @@ def test_raw_mem_get_info_silent_fallback_and_widened_layers() -> None:
         )
         write_case(
             root,
+            "native/src/serve/bad_serve.cpp",
+            '#include "kernels/linear/types.h"\n#include "models/h3/config.h"\n#include <cuda_runtime.h>\nint y = 0;\n',
+        )
+        write_case(
+            root,
             "native/src/plan/leak.cpp",
             "void f() { const bool b = is_ideogram(1); int relayvsr_x = 0; int newfam_k = 0; (void)(b + relayvsr_x + newfam_k); }\n",
         )
@@ -789,6 +794,7 @@ def test_raw_mem_get_info_silent_fallback_and_widened_layers() -> None:
         findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
         rules = {(f.file, f.rule) for f in findings}
         assert ("native/src/core/bad_core.cpp", "layer-include-leak") in rules, rules
+        assert ("native/src/serve/bad_serve.cpp", "layer-include-leak") in rules, rules
         assert ("native/src/plan/leak.cpp", "model-leak-identifier") in rules, rules
         assert ("native/src/engine/bad_mem.cpp", "raw-mem-get-info") in rules, rules
         assert not hasattr(perf_lint, "RAW_MEM_GET_INFO_LEGACY_ALLOWLIST")

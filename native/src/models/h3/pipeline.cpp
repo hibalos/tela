@@ -62,6 +62,7 @@ using models::h3::ConfigureSnapshot;
 using models::h3::ProgressRelay;
 using models::h3::RenderState;
 using models::h3::WeightAction;
+using models::h3::effective_attention;
 using models::h3::since_ms;
 
 struct ConfigureStage {
@@ -98,10 +99,7 @@ std::vector<lora::File> loras_with(std::span<const lora::File> all, lora::Apply 
 }
 
 bool same_loras(const std::vector<lora::File>& a, const std::vector<lora::File>& b) {
-  if (a.size() != b.size()) return false;
-  for (std::size_t i = 0; i < a.size(); ++i)
-    if (a[i].path != b[i].path || a[i].strength != b[i].strength) return false;
-  return true;
+  return a == b;
 }
 
 bool same_codecs(const model::Options& a, const model::Options& b) {
@@ -111,15 +109,6 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
          a.vae_decode_precision == b.vae_decode_precision && a.text_precision == b.text_precision &&
          a.vram_budget_bytes == b.vram_budget_bytes && a.ram_budget_bytes == b.ram_budget_bytes &&
          a.spill_dir == b.spill_dir;
-}
-
-plan::Settings effective_attention(const model::Options& options) {
-  plan::Settings s = options.attention;
-  if (options.codec_opsd.mode == engine::RefTokensMode::pcrg && s.reuse_blocks == 0 && !s.reuse_explicit &&
-      s.step_cache != plan::StepCache::liteca) {
-    s.step_cache = plan::StepCache::reuse, s.reuse_blocks = model::block_count, s.reuse_anchor = 0, s.reuse_adaptive = false;
-  }
-  return s;
 }
 
 std::string identity_of(const model::Options& o) {
@@ -179,6 +168,25 @@ void check_control_options(const model::Options& opts, bool check_render_inputs)
   (void)model::controlnet::probe(Safetensors(opts.controlnet.path), opts.controlnet.path);
   check_control_compat(opts);
   if (check_render_inputs) engine::check_file(opts.control, "control");
+}
+
+void check_controlnet_ckpt_compat(const Safetensors& ckpt_probe, const fs::path& ckpt_path,
+                                  const engine::ControlSpec& controlnet) {
+  if (controlnet.empty()) return;
+  if (model::is_unpruned_adaln_checkpoint(ckpt_probe))
+    throw engine::ValidationError(
+        "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
+        "adaln_basis; use a pruned checkpoint or convert via `tela quantize`",
+        "controlnet");
+  const int ckpt_curve_dim = model::probe_checkpoint_curve_dim(ckpt_probe, ckpt_path);
+  const model::ControlHeader cn_hdr = model::controlnet::probe(Safetensors(controlnet.path), controlnet.path);
+  if (cn_hdr.curve_dim != ckpt_curve_dim)
+    throw engine::ValidationError(
+        std::format("controlnet: {} expects AdaLN curve rank {} but DiT checkpoint {} has adaln_t_table rank {}; "
+                    "use a ControlNet matching the DiT's adaln_t_table rank",
+                    parse::utf8_from_path(controlnet.path.filename()), cn_hdr.curve_dim,
+                    parse::utf8_from_path(ckpt_path.filename()), ckpt_curve_dim),
+        "controlnet");
 }
 
 void check_files(const model::Options& opts, bool check_render_inputs = false) {
@@ -631,11 +639,7 @@ class H3Pipeline final : public engine::Pipeline {
     }
     const Safetensors ckpt_probe(next.checkpoint);
     model::validate_head_compat(ckpt_probe, next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
-    if (!next.controlnet.empty() && model::is_unpruned_adaln_checkpoint(ckpt_probe))
-      throw engine::ValidationError(
-          "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
-          "adaln_basis; use a pruned checkpoint or convert via `tela quantize`",
-          "controlnet");
+    check_controlnet_ckpt_compat(ckpt_probe, next.checkpoint, next.controlnet);
 
     const ConfigurePlan plan = plan_configure(next, profile.precision, cur_eff, next_eff);
     next.image_vae = plan.effective_image_vae;
@@ -758,10 +762,21 @@ class H3Pipeline final : public engine::Pipeline {
         }
         engine::Codecs& codecs = ensure_codecs(stream);
         stop_text_prefault();
-        plan_eviction_for_phase(gpu::Phase::encode, 0,
-                                codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(options_.text_encoder, options_.text_precision),
-                                stream, "encode_evict");
-        models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out);
+        const std::function<void()> on_prompt_miss = [&] {
+          const std::size_t host_need = models::h3::encode_evict_host_need_bytes({
+              .has_resident_text = codecs.has_resident_text(),
+              .dit_load_pending = dit_load_pending_,
+              .can_preload_text = codecs.can_preload_text(),
+              .is_comfy_nvfp4 = codecs.is_comfy_nvfp4_text(),
+              .precision = codecs.text_precision(),
+              .config = codecs.text_config(),
+              .full_host_bytes = codecs.text_estimated_host_bytes(),
+              .peer_host_need_bytes = codecs.peer_host_need_bytes(),
+              .host_budget = cuda::probe_host_budget(options_.device),
+          });
+          if (host_need > 0) plan_eviction_for_phase(gpu::Phase::encode, 0, host_need, stream, "encode_evict");
+        };
+        models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out, &on_prompt_miss);
         if (!options_.save_request.empty()) {
           if (s.wplan.is_windowed())
             throw engine::ValidationError(
@@ -850,7 +865,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
-  void set_progress_tracker(engine::ProgressBandTracker* tracker) noexcept override { progress_tracker_ = tracker; }
+  void set_progress_tracker(engine::ProgressBands* tracker) noexcept override { progress_tracker_ = tracker; }
 
   void free_vram(cudaStream_t stream) override {
     if (stream) gpu::sync_setup(stream);
@@ -1065,9 +1080,11 @@ class H3Pipeline final : public engine::Pipeline {
     load_dit_and_controlnet(options_, stack, dit_reload_spec_.eff_loras, w4a4_opts, dit_reload_spec_.cn_bytes, true, stream);
     dit_load_pending_ = false;
     loaded = true;
+    const double reload_ms = since_ms(t0);
+    perf::state().set_field("dit_reload_ms", std::format("{:.1f}", reload_ms));
     if (banner_pending_) {
       banner_pending_ = false;
-      write_banner(since_ms(t0) / 1000.0);
+      write_banner(reload_ms / 1000.0);
     }
   }
 
@@ -1301,7 +1318,7 @@ class H3Pipeline final : public engine::Pipeline {
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,
-                                                   s.eff_pack.is_lock_video);
+                                                   s.eff_pack.is_lock_video, model_.arena.capacity());
     if (!s.wplan.is_windowed())
       model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
     else
@@ -1389,7 +1406,8 @@ class H3Pipeline final : public engine::Pipeline {
     const std::size_t decode_scratch =
         dit_res.dwd_frames.empty()
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
-                                          s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
+                                          s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video,
+                                          model_.arena.capacity())
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
     if (options_.is_oneshot) model_.liteca_cache.reset();
     std::size_t decode_host_need = 0;
@@ -1551,22 +1569,25 @@ class H3Pipeline final : public engine::Pipeline {
   bool dit_load_pending_ = false;
   bool banner_pending_ = false;
   const std::atomic<bool>* cancel_flag_ = nullptr;
-  engine::ProgressBandTracker* progress_tracker_ = nullptr;
+  engine::ProgressBands* progress_tracker_ = nullptr;
 };
+
+bool resolve_latent_upscaler_checkpoint(model::Options& parsed) {
+  if (!parsed.latent_upscaler.has_checkpoint()) return false;
+  const auto roots = parse::model_search_roots(parsed.has_explicit_models ? parsed.models : fs::path{});
+  const fs::path resolved = parse::resolve_model(parsed.latent_upscaler.checkpoint, "latent_upscale_models", roots,
+                                                 "latent_upscaler", false, false);
+  std::error_code ec;
+  if (resolved.empty() || !fs::is_regular_file(resolved, ec) || ec) return false;
+  const Safetensors st(resolved);
+  models::h3::resolve_latent_upscaler_mode(parsed.latent_upscaler, model::LatentUpscaler::has_spatial_residual(st),
+                                           false);
+  return true;
+}
 
 void validate_options(const engine::Options& common) {
   model::Options parsed = model::parse(common, false);
-  if (parsed.latent_upscaler.has_checkpoint()) {
-    const auto roots = parse::model_search_roots(parsed.has_explicit_models ? parsed.models : fs::path{});
-    const fs::path resolved = parse::resolve_model(parsed.latent_upscaler.checkpoint, "latent_upscale_models", roots,
-                                                   "latent_upscaler", false, false);
-    std::error_code ec;
-    if (!resolved.empty() && fs::is_regular_file(resolved, ec) && !ec) {
-      const Safetensors st(resolved);
-      models::h3::resolve_latent_upscaler_mode(parsed.latent_upscaler, model::LatentUpscaler::has_spatial_residual(st),
-                                               false);
-    }
-  }
+  (void)resolve_latent_upscaler_checkpoint(parsed);
   models::h3::check_latent_upscaler_guards(parsed, common);
   if (parsed.checkpoint.empty()) {
     models::h3::check_canvas_options(parsed);
@@ -1581,11 +1602,7 @@ void validate_options(const engine::Options& common) {
     const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
     model::validate_head_compat(ckpt_probe, opts.checkpoint, eff_loras, opts.dwd_adapter,
                                 model::resolve_adapter_overlay(opts));
-    if (!opts.controlnet.empty() && model::is_unpruned_adaln_checkpoint(ckpt_probe))
-      throw engine::ValidationError(
-          "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
-          "adaln_basis; use a pruned checkpoint or convert via `tela quantize`",
-          "controlnet");
+    check_controlnet_ckpt_compat(ckpt_probe, opts.checkpoint, opts.controlnet);
   }
 }
 
@@ -1617,9 +1634,71 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
     model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
 }
 
+engine::ClipScale guide_decode_scale(const engine::Options& common, double ref_mp, int out_w, int out_h) {
+  model::Options opts = model::parse(common, false);
+  if (opts.latent_upscaler.has_checkpoint() && opts.canvas.empty()) {
+    bool probed = false;
+    try {
+      probed = resolve_latent_upscaler_checkpoint(opts);
+    } catch (...) {
+      probed = false;
+    }
+    if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr ||
+        (!probed && opts.latent_upscaler.mode != model::LatentUpscaleMode::split))
+      return {};
+  }
+  const bool has_ref_mp = std::isfinite(ref_mp) && ref_mp > 0.0;
+  if (opts.pack.is_remake) {
+    if (!has_ref_mp && !opts.pack.has_explicit_guide_megapixels) {
+      if (out_w > 0 && out_h > 0) return {engine::ClipScaleMode::cover, out_w, out_h, 0.0, "area"};
+      const double mp = opts.pack.megapixels;
+      if (std::isfinite(mp) && mp > 0.0) return {engine::ClipScaleMode::max_megapixels, 0, 0, mp, "area"};
+      return {};
+    }
+    const double mp = has_ref_mp ? ref_mp : opts.pack.guide_megapixels;
+    if (!std::isfinite(mp) || mp <= 0.0) return {};
+    if (out_w > 0 && out_h > 0) {
+      const double scale = std::sqrt(mp * 1024.0 * 1024.0 / (double(out_w) * double(out_h)));
+      const int gw = std::max(32, static_cast<int>(std::nearbyint(double(out_w) * scale / 32.0)) * 32);
+      const int gh = std::max(32, static_cast<int>(std::nearbyint(double(out_h) * scale / 32.0)) * 32);
+      return {engine::ClipScaleMode::cover, gw, gh, 0.0, "area"};
+    }
+    return {engine::ClipScaleMode::max_megapixels, 0, 0, mp, "area"};
+  }
+  const double mp = has_ref_mp ? ref_mp : opts.pack.guide_megapixels;
+  if (!std::isfinite(mp) || mp <= 0.0) return {};
+  return {engine::ClipScaleMode::max_megapixels, 0, 0, mp, "area"};
+}
+
 }
 
 namespace models::h3 {
+
+std::size_t encode_evict_host_need_bytes(const EncodeEvictInputs& in) {
+  if (in.has_resident_text || in.dit_load_pending || in.full_host_bytes == 0) return 0;
+  const std::size_t total_need = vram::sat_add(in.full_host_bytes, in.peer_host_need_bytes);
+  bool uses_packed_loader = false;
+  switch (in.precision) {
+    case text_encoder::WeightPrecision::int4:
+      uses_packed_loader = true;
+      break;
+    case text_encoder::WeightPrecision::nvfp4:
+    case text_encoder::WeightPrecision::nvfp4a8:
+      uses_packed_loader = in.is_comfy_nvfp4;
+      break;
+    case text_encoder::WeightPrecision::int8:
+    case text_encoder::WeightPrecision::w4a8:
+    case text_encoder::WeightPrecision::bf16:
+      uses_packed_loader = false;
+      break;
+  }
+  const bool streams_from_disk =
+      uses_packed_loader
+          ? (os::plan_host_tier(total_need, 0, in.host_budget) == os::HostTier::disk)
+          : (!in.can_preload_text ||
+             os::plan_host_tier(total_need, in.full_host_bytes, in.host_budget) != os::HostTier::host_pinned);
+  return streams_from_disk ? text_encoder::streaming_working_set_bytes(in.config, in.precision) : in.full_host_bytes;
+}
 
 void reset_graph_cache(model::Model& model, cudaStream_t stream, bool trim) noexcept {
   if (model.graph_cache) {
@@ -1738,6 +1817,7 @@ const engine::Family& family() {
       .create = []() -> std::unique_ptr<engine::Pipeline> { return std::make_unique<H3Pipeline>(); },
       .quantize = &quantize_model,
       .decode_latents = &decode_latents,
+      .guide_decode_scale = &guide_decode_scale,
   };
   return k_h3_family;
 }
@@ -1765,6 +1845,9 @@ std::filesystem::path resolve_adapter_overlay(const Options& options) {
     if (f.apply != lora::Apply::fold)
       throw std::runtime_error(f.path.filename().string() +
                                ": contains DiT adapter weight overrides (such as pi-H3) and requires :fold on an INT8/BF16 base checkpoint");
+    if (f.blocks.active)
+      throw std::runtime_error(f.path.filename().string() +
+                               ": DiT adapter weight overlay does not support :blocks= gating");
     if (!overlay.empty())
       throw std::runtime_error("conflicting DiT adapter overlays: " + overlay.filename().string() + " and " +
                                f.path.filename().string());

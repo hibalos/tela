@@ -1,9 +1,9 @@
+#include "common/serve_fixture.h"
 #include "common/test_support.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
 #include "models/h3/options.h"
-#include "serve.h"
-#include <httplib.h>
+#include "serve/http.h"
 
 #include <algorithm>
 #include <chrono>
@@ -227,7 +227,7 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
   std::ofstream(startup_preset) << "checkpoint=startup.safetensors\nquant=dit=w4a8\nlora=style.safetensors:0.8:branch\n"
                                    "steps=4\nsampler=euler\nvram-budget=12gb\npreload-codecs=off\nspark=on\n";
   {
-    cli::ServeOptionPolicy policy;
+    cli::ServeOptionConfig policy;
     cli::partition_startup_options(std::vector<std::string>{"preset=" + startup_preset.string(), "vram-budget=16gb"}, policy);
     policy.startup_checkpoint = (diff_dir / "startup.safetensors").string();
     policy.startup_family = "h3";
@@ -241,7 +241,7 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
                 !parsed.is_preload_codecs && has_opt(parsed.extra, "spark=on"),
             "serve startup preset engine options preserved and CLI overrides win");
 
-    cli::ServeOptionPolicy reset_policy;
+    cli::ServeOptionConfig reset_policy;
     cli::partition_startup_options(
         std::vector<std::string>{"preset=" + startup_preset.string(), "reset=on", "vram-budget=8gb"}, reset_policy);
     const engine::Options rp = parse_strs(reset_policy.global_options);
@@ -258,11 +258,10 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
     std::lock_guard<std::mutex> lk(last_job_mu);
     return last_job;
   };
-  cli::RenderBackend backend;
+  tela::serve::RenderBackend backend;
   backend.default_model = "startup.safetensors";
   backend.models_dir = tmp.dir / "models";
-  backend.work_dir = tmp.dir / "work";
-  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const tela::serve::RenderContext&) -> cli::RenderResult {
     write_bytes_file(job.out, fake_png);
     {
       std::lock_guard<std::mutex> lk(last_job_mu);
@@ -272,15 +271,17 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
     render_done_cv.notify_all();
     return {.out = job.out, .frames = 1, .width = 512, .height = 512};
   };
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  tela::serve::ServerOptions opts;
+  opts.work_dir = tmp.dir / "work";
+  tela::serve::Server server(std::move(backend), std::move(opts));
   server.start();
-  httplib::Client http("127.0.0.1", server.port());
+  const int port = server.port();
   auto wait_video_done = [&](const std::string& id) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < deadline) {
-      const auto g = http.Get("/v1/videos/" + id);
-      if (g && g->status == 200) {
-        const std::string st = nlohmann::json::parse(g->body).value("status", "");
+      const auto g = tela::serve_test::get(port, "/v1/videos/" + id);
+      if (g.status == 200) {
+        const std::string st = nlohmann::json::parse(g.body).value("status", "");
         if (st == "completed" || st == "failed") return st;
       }
       std::unique_lock<std::mutex> lk(last_job_mu);
@@ -290,9 +291,9 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
     return std::string("timeout");
   };
 
-  const auto r_preset = http.Post("/v1/images/generations",
-                                  nlohmann::json{{"prompt", "hi"}, {"preset", "/etc/passwd"}}.dump(), "application/json");
-  require(r_preset && r_preset->status == 400 && nlohmann::json::parse(r_preset->body)["error"]["param"] == "preset",
+  const auto r_preset = tela::serve_test::post(
+      port, "/v1/images/generations", nlohmann::json{{"prompt", "hi"}, {"preset", "/etc/passwd"}}.dump());
+  require(r_preset.status == 400 && nlohmann::json::parse(r_preset.body)["error"]["param"] == "preset",
           "preset over HTTP rejected fail-closed with 400");
 
   for (const auto& [req_model, want_id] : std::vector<std::pair<std::string, std::string>>{
@@ -301,9 +302,9 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
        }) {
     const std::string body =
         nlohmann::json{{"prompt", "hi"}, {"prompt_neg", "blurry"}, {"cfg", 2.5}, {"model", req_model}}.dump();
-    const auto r = http.Post("/v1/images/generations", body, "application/json");
+    const auto r = tela::serve_test::post(port, "/v1/images/generations", body);
     const cli::RenderSpec snap = snapshot_last_job();
-    require(r && r->status == 200 && snap.model == want_id && std::fabs(snap.cfg - 2.5f) < 1e-6f &&
+    require(r.status == 200 && snap.model == want_id && std::fabs(snap.cfg - 2.5f) < 1e-6f &&
                 snap.prompt_neg == "blurry",
             "images/generations explicit model+cfg+prompt_neg returns 200");
   }
@@ -315,26 +316,25 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
              {{"prompt", "hi"}, {"cfg", 2.5}, {"prompt_neg", "   \t\n  "}},
              {{"prompt", "hi"}, {"options", nlohmann::json::array({"cfg=3.0"})}},
          }) {
-      const auto r = http.Post(endpoint, bad_body.dump(), "application/json");
-      require(r && r->status == 400 && nlohmann::json::parse(r->body)["error"]["param"] == "prompt_neg",
-              std::string(endpoint) + " rejects H3 cfg>1 without prompt_neg with HTTP 400: " +
-                  (r ? r->body : "null"));
+      const auto r = tela::serve_test::post(port, endpoint, bad_body.dump());
+      require(r.status == 400 && nlohmann::json::parse(r.body)["error"]["param"] == "prompt_neg",
+              std::string(endpoint) + " rejects H3 cfg>1 without prompt_neg with HTTP 400: " + r.body);
     }
-    const auto r_cfg1 = http.Post(endpoint, nlohmann::json{{"prompt", "hi"}, {"cfg", 1.0}}.dump(), "application/json");
-    require(r_cfg1 && (r_cfg1->status == 200 || r_cfg1->status == 202),
+    const auto r_cfg1 =
+        tela::serve_test::post(port, endpoint, nlohmann::json{{"prompt", "hi"}, {"cfg", 1.0}}.dump());
+    require(r_cfg1.status == 200 || r_cfg1.status == 202,
             std::string(endpoint) + " allows cfg==1.0 without prompt_neg");
-    if (r_cfg1->status == 202) {
-      require(wait_video_done(nlohmann::json::parse(r_cfg1->body).at("id").get<std::string>()) == "completed",
+    if (r_cfg1.status == 202) {
+      require(wait_video_done(nlohmann::json::parse(r_cfg1.body).at("id").get<std::string>()) == "completed",
               "/v1/videos cfg==1.0 async job completes");
     }
   }
 
   {
-    const auto r_vid_ok = http.Post(
-        "/v1/videos", nlohmann::json{{"prompt", "hi"}, {"cfg", 3.0}, {"prompt_neg", "artifacts"}}.dump(),
-        "application/json");
-    require(r_vid_ok && r_vid_ok->status == 202, "/v1/videos accepts H3 cfg>1 with non-empty prompt_neg");
-    require(wait_video_done(nlohmann::json::parse(r_vid_ok->body).at("id").get<std::string>()) == "completed",
+    const auto r_vid_ok = tela::serve_test::post(
+        port, "/v1/videos", nlohmann::json{{"prompt", "hi"}, {"cfg", 3.0}, {"prompt_neg", "artifacts"}}.dump());
+    require(r_vid_ok.status == 202, "/v1/videos accepts H3 cfg>1 with non-empty prompt_neg");
+    require(wait_video_done(nlohmann::json::parse(r_vid_ok.body).at("id").get<std::string>()) == "completed",
             "/v1/videos cfg>1 async job completes");
   }
 
@@ -346,18 +346,18 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
         {"ref", fake_png, "id.png", "image/png"},
         {"mask", fake_png, "m.png", "image/png"},
     });
-    const auto r_mp = http.Post("/v1/images/edits", mp_body, mp_ct);
+    const auto r_mp = tela::serve_test::post(port, "/v1/images/edits", mp_body, mp_ct);
     const cli::RenderSpec snap_mp = snapshot_last_job();
-    require(r_mp && r_mp->status == 200 && snap_mp.refs.size() == 1,
+    require(r_mp.status == 200 && snap_mp.refs.size() == 1,
             "multipart edit with mask moves primary image to canvas and keeps extra ref");
     const model::Options o_mp = model::parse(parse_strs(snap_mp.options));
     require(!o_mp.canvas.empty() && !o_mp.mask.empty() && o_mp.codec_opsd.ref_mask.empty(),
             "multipart images/edits mask wires inpaint canvas+mask");
 
     const std::string json_edit = nlohmann::json{{"prompt", "inpaint"}, {"image", data_uri}, {"mask", data_uri}}.dump();
-    const auto r_je = http.Post("/v1/images/edits", json_edit, "application/json");
+    const auto r_je = tela::serve_test::post(port, "/v1/images/edits", json_edit);
     const cli::RenderSpec snap_je = snapshot_last_job();
-    require(r_je && r_je->status == 200 && snap_je.refs.empty(), "JSON images/edits with mask wires canvas+mask");
+    require(r_je.status == 200 && snap_je.refs.empty(), "JSON images/edits with mask wires canvas+mask");
     const model::Options o_json = model::parse(parse_strs(snap_je.options));
     require(!o_json.canvas.empty() && !o_json.mask.empty() && o_json.codec_opsd.ref_mask.empty(),
             "JSON images/edits mask populates inpaint canvas+mask");
@@ -368,33 +368,33 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
         {"prompt", "edit"}, {"options", "spark=on"}, {"options[]", "step_cache=off"},
         {"image", fake_png, "a.png", "image/png"},
     });
-    const auto r1 = http.Post("/v1/images/edits", b1, ct1);
+    const auto r1 = tela::serve_test::post(port, "/v1/images/edits", b1, ct1);
     const cli::RenderSpec snap1 = snapshot_last_job();
-    require(r1 && r1->status == 200 && has_opt(snap1.options, "spark=on") && has_opt(snap1.options, "step-cache=off"),
+    require(r1.status == 200 && has_opt(snap1.options, "spark=on") && has_opt(snap1.options, "step-cache=off"),
             "multipart repeated options and options[] parse as array");
 
     const auto [b2, ct2] = build_multipart({
         {"prompt", "edit"}, {"options", R"(["spark=on","step_cache=off"])"},
         {"image", fake_png, "a.png", "image/png"},
     });
-    const auto r2 = http.Post("/v1/images/edits", b2, ct2);
+    const auto r2 = tela::serve_test::post(port, "/v1/images/edits", b2, ct2);
     const cli::RenderSpec snap2 = snapshot_last_job();
-    require(r2 && r2->status == 200 && has_opt(snap2.options, "spark=on") && has_opt(snap2.options, "step-cache=off"),
+    require(r2.status == 200 && has_opt(snap2.options, "spark=on") && has_opt(snap2.options, "step-cache=off"),
             "multipart JSON array options parses cleanly");
 
     const auto [b3, ct3] = build_multipart({
         {"prompt", "edit"}, {"options", "reset=on"},
         {"image", fake_png, "a.png", "image/png"},
     });
-    const auto r3 = http.Post("/v1/images/edits", b3, ct3);
-    require(r3 && r3->status == 400 && nlohmann::json::parse(r3->body)["error"]["param"] == "options",
+    const auto r3 = tela::serve_test::post(port, "/v1/images/edits", b3, ct3);
+    require(r3.status == 400 && nlohmann::json::parse(r3.body)["error"]["param"] == "options",
             "multipart forbidden option still rejected with HTTP 400");
   }
 
   for (const char* missing : {"/no/such/missing.png", "/no/such/missing.mp4", "/no/such/missing.wav"}) {
     const std::string body = nlohmann::json{{"prompt", "hi"}, {"refs", nlohmann::json::array({missing})}}.dump();
-    const auto r = http.Post("/v1/images/generations", body, "application/json");
-    require(r && r->status == 400 && nlohmann::json::parse(r->body)["error"]["param"] == "refs",
+    const auto r = tela::serve_test::post(port, "/v1/images/generations", body);
+    require(r.status == 400 && nlohmann::json::parse(r.body)["error"]["param"] == "refs",
             std::string("local path ref rejected with HTTP 400 param=refs for ") + missing);
   }
   server.stop();
@@ -407,10 +407,9 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
       if (std::string_view(f.name) == "ideogram4") ideogram4_fam = &f;
     }
     require(seedvr2_fam != nullptr && ideogram4_fam != nullptr, "seedvr2 and ideogram4 families registered");
-    cli::RenderBackend mm_backend;
+    tela::serve::RenderBackend mm_backend;
     mm_backend.default_model = "seedvr2.safetensors";
     mm_backend.models_dir = tmp.dir / "models";
-    mm_backend.work_dir = tmp.dir / "work_mm";
     mm_backend.list_models = [] {
       return nlohmann::json{
           {"object", "list"},
@@ -421,31 +420,30 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
     mm_backend.resolve_family = [seedvr2_fam, ideogram4_fam](std::string_view model) -> const engine::Family* {
       return model.find("ideogram4") != std::string_view::npos ? ideogram4_fam : seedvr2_fam;
     };
-    mm_backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
+    mm_backend.render = [&](const cli::RenderSpec& job, const tela::serve::RenderContext&) -> cli::RenderResult {
       write_bytes_file(job.out, fake_png);
       return {.out = job.out, .frames = 1, .width = 512, .height = 512};
     };
-    cli::HttpServer mm_server(std::move(mm_backend), "127.0.0.1", 0, 4);
+    tela::serve::ServerOptions mm_opts;
+    mm_opts.work_dir = tmp.dir / "work_mm";
+    tela::serve::Server mm_server(std::move(mm_backend), std::move(mm_opts));
     mm_server.start();
-    httplib::Client mm_http("127.0.0.1", mm_server.port());
+    const int mm_port = mm_server.port();
 
-    const auto r_s2_img = mm_http.Post(
-        "/v1/images/generations",
-        nlohmann::json{{"prompt", "upscale"}, {"model", "seedvr2.safetensors"}, {"cfg", 2.0}}.dump(),
-        "application/json");
-    require(r_s2_img && r_s2_img->status == 200, "SeedVR2 cfg>1 without prompt_neg is NOT rejected on /v1/images");
-    const auto r_s2_vid = mm_http.Post(
-        "/v1/videos",
-        nlohmann::json{{"prompt", "upscale"}, {"model", "seedvr2.safetensors"}, {"cfg", 2.0}}.dump(),
-        "application/json");
-    require(r_s2_vid && r_s2_vid->status == 202, "SeedVR2 cfg>1 without prompt_neg is NOT rejected on /v1/videos");
+    const auto r_s2_img = tela::serve_test::post(
+        mm_port, "/v1/images/generations",
+        nlohmann::json{{"prompt", "upscale"}, {"model", "seedvr2.safetensors"}, {"cfg", 2.0}}.dump());
+    require(r_s2_img.status == 200, "SeedVR2 cfg>1 without prompt_neg is NOT rejected on /v1/images");
+    const auto r_s2_vid = tela::serve_test::post(
+        mm_port, "/v1/videos",
+        nlohmann::json{{"prompt", "upscale"}, {"model", "seedvr2.safetensors"}, {"cfg", 2.0}}.dump());
+    require(r_s2_vid.status == 202, "SeedVR2 cfg>1 without prompt_neg is NOT rejected on /v1/videos");
 
-    const auto r_ig4 = mm_http.Post(
-        "/v1/images/generations",
+    const auto r_ig4 = tela::serve_test::post(
+        mm_port, "/v1/images/generations",
         nlohmann::json{{"prompt", "hi"}, {"model", "ideogram4.safetensors"}, {"cfg", 2.5}, {"prompt_neg", "blurry"}}
-            .dump(),
-        "application/json");
-    require(r_ig4 && r_ig4->status == 400, "Ideogram4 rejects cfg>1 with HTTP 400 via forwarded cfg option");
+            .dump());
+    require(r_ig4.status == 400, "Ideogram4 rejects cfg>1 with HTTP 400 via forwarded cfg option");
     mm_server.stop();
   }
 }

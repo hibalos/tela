@@ -28,6 +28,7 @@ struct WindowPlan {
   int stride_t = 0;
   int overlap_t = 0;
   bool auto_windowed = false;
+  bool dropped_step_cache = false;
   std::size_t est_single_pass_bytes = 0;
   std::vector<Window> windows;
 
@@ -84,7 +85,8 @@ WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const Re
                                             std::span<const engine::GuideClipSpec> guide_clips = {});
 
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
-                        int window_frames, int window_overlap, WindowFitFn fit_fn = {});
+                        int window_frames, int window_overlap, WindowFitFn fit_fn = {},
+                        WindowFitFn bare_fit_fn = {});
 
 struct WindowPins {
   model::PinSpan video;

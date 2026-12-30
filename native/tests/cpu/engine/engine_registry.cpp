@@ -2,6 +2,8 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "engine/media.h"
+#include "engine/options.h"
 #include "engine/pipeline.h"
 #include "tela/engine.h"
 
@@ -163,6 +165,65 @@ int main() {
       require(pipe->vram_mapped_bytes() == 0, std::string("family ") + f.name + " release_vram leaves 0 mapped bytes");
       require(perf::state().snapshot().heap_parks == 0,
               std::string("family ") + f.name + " release_vram performs 0 heap parks");
+      const engine::Options default_opts;
+      const engine::ClipScale s_def = engine::guide_decode_scale(&f, default_opts, 0.0, 0, 0);
+      if (std::string_view(f.name) == "h3") {
+        require(s_def.mode == engine::ClipScaleMode::max_megapixels && std::abs(s_def.max_megapixels - 0.23) < 1e-6 &&
+                    std::string_view(s_def.flags) == "area",
+                "h3 Family::guide_decode_scale defaults to 0.23MP area");
+        const engine::ClipScale s_ref = engine::guide_decode_scale(&f, default_opts, 0.5, 0, 0);
+        require(s_ref.mode == engine::ClipScaleMode::max_megapixels && std::abs(s_ref.max_megapixels - 0.5) < 1e-6,
+                "h3 Family::guide_decode_scale honors explicit ref_mp");
+        const std::string_view gmp_opt[] = {"guide-megapixels=0.4"};
+        const engine::Options gmp_opts = engine::parse(gmp_opt);
+        const engine::ClipScale s_gmp = engine::guide_decode_scale(&f, gmp_opts, 0.0, 0, 0);
+        require(s_gmp.mode == engine::ClipScaleMode::max_megapixels && std::abs(s_gmp.max_megapixels - 0.4) < 1e-6,
+                "h3 Family::guide_decode_scale honors guide-megapixels");
+        const std::string_view remake_opt[] = {"remake=on"};
+        const engine::Options remake_opts = engine::parse(remake_opt);
+        const engine::ClipScale s_remake_mp = engine::guide_decode_scale(&f, remake_opts, 0.0, 0, 0);
+        require(s_remake_mp.mode == engine::ClipScaleMode::max_megapixels && s_remake_mp.max_megapixels > 0.9,
+                "h3 remake guide_decode_scale keeps full output megapixels when out_w/out_h unset");
+        const engine::ClipScale s_remake_wh = engine::guide_decode_scale(&f, remake_opts, 0.0, 1280, 736);
+        require(s_remake_wh.mode == engine::ClipScaleMode::cover && s_remake_wh.width == 1280 &&
+                    s_remake_wh.height == 736,
+                "h3 remake guide_decode_scale uses cover(out_w, out_h) when explicit size is set");
+
+        const fs::path refvsr_ckpt = tmp.dir / "taomate_refvsr.safetensors";
+        write_tensors(refvsr_ckpt, {"conv_in.weight", "spatial_residual.depthwise.weight"});
+        const std::string refvsr_arg = "latent-upscaler=" + parse::utf8_from_path(refvsr_ckpt);
+        const std::string_view refvsr_opt[] = {refvsr_arg};
+        const engine::Options refvsr_opts = engine::parse(refvsr_opt);
+        require(engine::guide_decode_scale(&f, refvsr_opts, 0.0, 0, 0).mode == engine::ClipScaleMode::none,
+                "h3 TaoMate-RefVSR --latent-upscaler --ref guide must stay native resolution (none)");
+
+        const std::string missing_arg = "latent-upscaler=" + parse::utf8_from_path(tmp.dir / "missing_lu.safetensors");
+        const std::string_view missing_opt[] = {missing_arg};
+        require(engine::guide_decode_scale(&f, engine::parse(missing_opt), 0.0, 0, 0).mode == engine::ClipScaleMode::none,
+                "h3 unprobed non-split --latent-upscaler fails safe to native resolution (none)");
+
+        const std::string split_arg = missing_arg + ":2+2";
+        const std::string_view split_opt[] = {split_arg};
+        const engine::ClipScale s_split = engine::guide_decode_scale(&f, engine::parse(split_opt), 0.0, 0, 0);
+        require(s_split.mode == engine::ClipScaleMode::max_megapixels && std::abs(s_split.max_megapixels - 0.23) < 1e-6,
+                "h3 split --latent-upscaler still downscales guide to 0.23MP");
+
+        const fs::path plain_lu_ckpt = tmp.dir / "plain_lu.safetensors";
+        write_tensors(plain_lu_ckpt, {"conv_in.weight"});
+        const std::string plain_arg = "latent-upscaler=" + parse::utf8_from_path(plain_lu_ckpt);
+        const std::string_view plain_opt[] = {plain_arg};
+        const engine::ClipScale s_plain = engine::guide_decode_scale(&f, engine::parse(plain_opt), 0.0, 0, 0);
+        require(s_plain.mode == engine::ClipScaleMode::max_megapixels && std::abs(s_plain.max_megapixels - 0.23) < 1e-6,
+                "h3 non-RefVSR --latent-upscaler still downscales guide to 0.23MP");
+      } else {
+        require(s_def.mode == engine::ClipScaleMode::none,
+                std::string("family ") + f.name + " guide_decode_scale defaults to none (native resolution)");
+      }
     }
+    const engine::Family default_fam{};
+    const engine::Options empty_opts;
+    require(engine::guide_decode_scale(&default_fam, empty_opts).mode == engine::ClipScaleMode::none &&
+                engine::guide_decode_scale(nullptr, empty_opts).mode == engine::ClipScaleMode::none,
+            "default/null Family::guide_decode_scale returns none");
   });
 }

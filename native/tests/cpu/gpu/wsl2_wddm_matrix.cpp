@@ -1,7 +1,7 @@
 #include "common/test_support.h"
 #include "core/os.h"
 #include "gpu/memory_plan.h"
-#include "gpu/profile.h"
+#include "gpu/profile_types.h"
 
 #include <algorithm>
 #include <array>

@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/pinned_uploader.h"
+#include "core/safetensors_cuda.h"
 #include "models/seedvr2/config.h"
 
 #include <cuda_bf16.h>

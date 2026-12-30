@@ -79,7 +79,7 @@ class FastDecoder {
 
   static std::size_t host_bytes(const std::filesystem::path& checkpoint);
   static std::size_t scratch_bytes(const std::filesystem::path& checkpoint, int t, int h, int w,
-                                   std::size_t vram_budget = 0);
+                                   std::size_t vram_budget = 0, std::size_t owned_bytes = 0);
 
   static std::unique_ptr<FastDecoder> load(const Safetensors& st, DecodePrecision precision, int threads = 0,
                                            const std::atomic<bool>* cancel = nullptr,
@@ -92,7 +92,7 @@ class FastDecoder {
   void set_vram_budget(std::size_t bytes);
   void release_gpu() const noexcept;
   std::size_t host_bytes() const noexcept;
-  std::size_t scratch_bytes(int t, int h, int w) const;
+  std::size_t scratch_bytes(int t, int h, int w, std::size_t owned_bytes = 0) const;
   std::string label() const;
 
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w, void* scratch,

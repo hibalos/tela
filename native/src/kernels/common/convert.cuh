@@ -91,6 +91,13 @@ __device__ __forceinline__ float silu_f32(float x) {
   return x / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float swiglu7_f32(float gate, float up) {  // dead-wiring-ok: Wave M0 shared kernel primitive
+  const float xg = fminf(gate, 7.0f);
+  const float xu = fminf(fmaxf(up, -7.0f), 7.0f);
+  const float swish = (xg < -50.0f) ? 0.0f : (xg / (1.0f + expf(-1.702f * xg)));
+  return swish * (xu + 1.0f);
+}
+
 __device__ __forceinline__ uint32_t float_order_key(float f) {
   const uint32_t u = __float_as_uint(f);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);

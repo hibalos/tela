@@ -225,6 +225,8 @@ struct Codecs::Impl {
   BlobStore prompt_store;
   int device = 0;
   std::size_t text_est_bytes = 0;
+  bool is_comfy_nvfp4 = false;
+  text_encoder::Config probed_text_cfg = text_encoder::Config::qwen3vl_32b();
   std::atomic<std::size_t> vram_budget{0};
   std::atomic<std::size_t> peer_host_need{0};
   std::atomic<bool> is_preload_codecs{false};
@@ -275,11 +277,14 @@ struct Codecs::Impl {
         is_preload_codecs(p.is_preload_codecs.value_or(parse::default_preload_codecs())),
         is_oneshot(p.is_oneshot) {
     std::error_code ec;
-    if (paths.text_precision != text_encoder::WeightPrecision::w4a8 && !paths.text_encoder.empty() &&
-        std::filesystem::exists(paths.text_encoder, ec) && !ec) {
+    if (!paths.text_encoder.empty() && std::filesystem::exists(paths.text_encoder, ec) && !ec) {
       try {
-        if (text_encoder::is_w4a8_checkpoint(Safetensors(paths.text_encoder)))
+        const Safetensors st(paths.text_encoder);
+        if (paths.text_precision != text_encoder::WeightPrecision::w4a8 && text_encoder::is_w4a8_checkpoint(st))
           paths.text_precision = text_encoder::WeightPrecision::w4a8;
+        if (text_encoder::is_nvfp4_precision(paths.text_precision))
+          is_comfy_nvfp4 = text_encoder::detail::is_comfy_nvfp4_checkpoint(st);
+        probed_text_cfg = text_encoder::Config::load(st);
       } catch (const std::exception&) {
       }
     }
@@ -410,12 +415,7 @@ struct Codecs::Impl {
       case vram::CodecRetain::host_ram_insufficient:
         degraded_reason.store("host_ram_insufficient", std::memory_order_release);
         if (preload && !logged_degraded.exchange(true, std::memory_order_acq_rel)) {
-          log("codecs",
-              std::format("preload_codecs degraded to disk (reason=host_ram_insufficient need_gib={:.2f} avail_gib={:.2f} "
-                          "total_gib={:.2f})",
-                          double(ev.extra_ram) / double(std::size_t(1) << 30),
-                          double(ev.budget.avail_bytes) / double(std::size_t(1) << 30),
-                          double(ev.budget.total_bytes) / double(std::size_t(1) << 30)));
+          log("codecs", format_preload_degraded_log(ev.extra_ram, ev.budget));
         }
         break;
     }
@@ -801,7 +801,7 @@ struct Codecs::Impl {
       vae::Decoder& dec_vid = ensure_video_dec();
       out.vae_label = std::format("{} ({})", paths.video_vae_decode.filename().string(), dec_vid.arch_label());
       log("decode", "video_vae: " + out.vae_label);
-      ensure_arena(arena, dec_vid.scratch_bytes(t, h, w));
+      ensure_arena(arena, dec_vid.scratch_bytes(t, h, w, arena.capacity()));
       active->open(out.width, out.height, out.frame_count, 24.0, audio_src);
       auto write_cb = [](void* raw, const std::uint8_t* rgb, int) { static_cast<FrameSink*>(raw)->write_frame(rgb); };
       dec_vid.decode(video.data(), t, h, w, arena.at(0), arena.capacity(), stream, +write_cb, active, cancel);
@@ -886,6 +886,41 @@ bool Codecs::host_fits_codecs(const CodecPaths& paths) noexcept {
 }
 
 bool Codecs::has_resident_text() const noexcept { return impl_->has_resident_text(); }
+
+bool Codecs::can_preload_text() const noexcept {
+  if (impl_->is_oneshot.load(std::memory_order_acquire)) return false;
+  const bool preload = impl_->is_preload_codecs.load(std::memory_order_acquire);
+  if (!preload) return false;
+  return impl_->probe_retention(preload, false, impl_->vram_budget.load(std::memory_order_acquire),
+                                impl_->peer_host_need.load(std::memory_order_acquire))
+             .retain == vram::CodecRetain::keep;
+}
+
+bool Codecs::is_comfy_nvfp4_text() const noexcept { return impl_->is_comfy_nvfp4; }
+
+text_encoder::WeightPrecision Codecs::text_precision() const noexcept { return impl_->paths.text_precision; }
+
+text_encoder::Config Codecs::text_config() const noexcept {
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  return impl_->text ? text_encoder::config(*impl_->text) : impl_->probed_text_cfg;
+}
+
+std::size_t Codecs::text_estimated_host_bytes() const noexcept { return impl_->text_est_bytes; }
+
+std::size_t Codecs::peer_host_need_bytes() const noexcept {
+  return impl_->peer_host_need.load(std::memory_order_acquire);
+}
+
+std::string format_preload_degraded_log(std::size_t need_bytes, const os::HostBudget& budget) {
+  constexpr double k_gib = double(std::size_t(1) << 30);
+  const std::size_t reserve_base =
+      budget.budget_cap_bytes > 0 ? std::min(budget.total_bytes, budget.budget_cap_bytes) : budget.total_bytes;
+  const std::size_t reserve_bytes = os::host_reserve_bytes(reserve_base);
+  return std::format("preload_codecs degraded to disk (reason=host_ram_insufficient need_gib={:.2f} avail_gib={:.2f} "
+                     "reserve_gib={:.2f} total_gib={:.2f})",
+                     double(need_bytes) / k_gib, double(budget.avail_bytes) / k_gib, double(reserve_bytes) / k_gib,
+                     double(budget.total_bytes) / k_gib);
+}
 
 ResidencyStatus Codecs::residency_status() const noexcept {
   ResidencyStatus st{};
@@ -1490,7 +1525,8 @@ void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, c
 }
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode,
-                                         AudioWindow audio_window, bool lock_video) const {
+                                         AudioWindow audio_window, bool lock_video,
+                                         std::size_t arena_bytes) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   impl_->release_video_enc_gpu();
@@ -1510,13 +1546,13 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
       std::size_t cached_need = 0;
       {
         std::lock_guard<std::mutex> lock(impl_->state_mu);
-        if (impl_->video_dec) cached_need = impl_->video_dec->scratch_bytes(t, h, w);
+        if (impl_->video_dec) cached_need = impl_->video_dec->scratch_bytes(t, h, w, arena_bytes);
       }
       need = cached_need > 0
                  ? cached_need
                  : vae::Decoder::scratch_bytes(impl_->paths.video_vae_decode, t, h, w,
                                                impl_->paths.vae_decode_precision,
-                                               impl_->vram_budget.load(std::memory_order_acquire));
+                                               impl_->vram_budget.load(std::memory_order_acquire), arena_bytes);
     }
   }
   if (needs_audio_decode(audio_mode, audio_window) && audio_t > 0)

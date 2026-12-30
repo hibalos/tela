@@ -26,7 +26,7 @@ namespace fs = std::filesystem;
 
 using check::TempDir;
 
-enum class ProbeKind { int8, w4a8, nvfp4_native, nvfp4_comfy, dit };
+enum class ProbeKind { int8, w4a8, nvfp4_native, nvfp4_comfy, dit, qwen35_gdn_alog, qwen35_gdn_qkv, qwen35_gdn_packed };
 
 void write_probe_ckpt(const fs::path& file, ProbeKind kind) {
   std::vector<std::byte> dummy(64, std::byte{0});
@@ -35,7 +35,13 @@ void write_probe_ckpt(const fs::path& file, ProbeKind kind) {
     tensors.push_back({"model.embed_tokens.weight", {Dtype::bf16, {2, 16}, dummy.data(), 64}});
     tensors.push_back({"model.layers.0.input_layernorm.weight", {Dtype::bf16, {16}, dummy.data(), 32}});
     tensors.push_back({"visual.patch_embed.proj.weight", {Dtype::bf16, {2, 16}, dummy.data(), 64}});
-    if (kind == ProbeKind::nvfp4_native) {
+    if (kind == ProbeKind::qwen35_gdn_alog) {
+      tensors.push_back({"model.layers.0.linear_attn.A_log", {Dtype::f32, {16}, dummy.data(), 64}});
+    } else if (kind == ProbeKind::qwen35_gdn_qkv) {
+      tensors.push_back({"model.layers.0.linear_attn.in_proj_qkv.weight", {Dtype::bf16, {2, 16}, dummy.data(), 64}});
+    } else if (kind == ProbeKind::qwen35_gdn_packed) {
+      tensors.push_back({"model.layers.0.linear_attn.in_proj_qkv.packed", {Dtype::u8, {8, 8}, dummy.data(), 64}});
+    } else if (kind == ProbeKind::nvfp4_native) {
       tensors.push_back({"model.layers.0.self_attn.qkv_proj.weight", {Dtype::u8, {8, 8}, dummy.data(), 64}});
       tensors.push_back({"model.layers.0.self_attn.qkv_proj.weight_scale", {Dtype::f8_e4m3, {8, 1}, dummy.data(), 8}});
       tensors.push_back({"model.layers.0.self_attn.qkv_proj.weight_scale_2", {Dtype::f32, {1}, dummy.data(), 4}});
@@ -147,7 +153,17 @@ void test_checkpoint_detection() {
               te::detail::is_comfy_nvfp4_checkpoint(s_comfy),
           "comfy nvfp4 qwen3vl detection");
   require(!te::is_qwen3vl_checkpoint(s_dit) && !te::is_nvfp4_checkpoint(s_dit), "non-qwen3vl detection");
-  std::printf("  [PASS] checkpoint detection (int8 / w4a8 / native nvfp4 / comfy nvfp4 / non-qwen3vl)\n");
+
+  const fs::path p_gdn_a = dir.dir / "qwen35_gdn_alog.safetensors";
+  const fs::path p_gdn_w = dir.dir / "qwen35_gdn_qkv.safetensors";
+  const fs::path p_gdn_p = dir.dir / "qwen35_gdn_packed.safetensors";
+  write_probe_ckpt(p_gdn_a, ProbeKind::qwen35_gdn_alog);
+  write_probe_ckpt(p_gdn_w, ProbeKind::qwen35_gdn_qkv);
+  write_probe_ckpt(p_gdn_p, ProbeKind::qwen35_gdn_packed);
+  require(!te::is_qwen3vl_checkpoint(Safetensors(p_gdn_a)), "qwen35 GDN A_log must not detect as qwen3vl");
+  require(!te::is_qwen3vl_checkpoint(Safetensors(p_gdn_w)), "qwen35 GDN in_proj_qkv.weight must not detect as qwen3vl");
+  require(!te::is_qwen3vl_checkpoint(Safetensors(p_gdn_p)), "qwen35 GDN in_proj_qkv.packed must not detect as qwen3vl");
+  std::printf("  [PASS] checkpoint detection (int8 / w4a8 / native nvfp4 / comfy nvfp4 / non-qwen3vl / qwen35-gdn)\n");
 }
 
 void test_int8_embed_tokens() {

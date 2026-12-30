@@ -1,15 +1,14 @@
 #include "core/safetensors.h"
 
-#include "core/cast.cuh"
-#include "core/check.h"
+#include "core/bf16.h"
+#include "core/json.h"
 #include "core/os.h"
 #include "core/parse.h"
-
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -23,7 +22,7 @@ struct DtypeInfo {
   const char* name;
   std::size_t size;
 };
-constexpr std::array<DtypeInfo, 9> k_dtypes = {{
+constexpr std::array<DtypeInfo, k_dtype_count> k_dtypes = {{
     {Dtype::f32, "F32", 4},
     {Dtype::f16, "F16", 2},
     {Dtype::bf16, "BF16", 2},
@@ -59,46 +58,110 @@ void check_bytes(std::string_view name, const TensorView& v, std::size_t count, 
                              std::to_string(count * elem_bytes));
 }
 
-template <class T>
-constexpr Dtype float_dtype() {
-  if constexpr (std::is_same_v<T, float>) return Dtype::f32;
-  else if constexpr (std::is_same_v<T, __half>) return Dtype::f16;
-  else return Dtype::bf16;
-}
-
 template <class Src>
-Src load_unaligned(const std::byte* p) {
+Src load_unaligned(const std::byte* p) noexcept {
   Src val;
   std::memcpy(&val, p, sizeof(Src));
   return val;
 }
 
-template <class Src, class T>
-void convert_float(std::string_view name, const TensorView& v, T* dst, std::size_t count) {
-  check_bytes(name, v, count, sizeof(Src));
-  for (std::size_t i = 0; i < count; ++i)
-    dst[i] = from_f32<T>(to_f32(load_unaligned<Src>(v.data + i * sizeof(Src))));
+float f16_bits_to_f32(std::uint16_t h) noexcept {
+  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+  const std::uint32_t exp = (h >> 10) & 0x1Fu;
+  const std::uint32_t mant = h & 0x03FFu;
+  if (exp == 0u) {
+    if (mant == 0u) return std::bit_cast<float>(sign);
+    std::uint32_t m = mant;
+    std::uint32_t e = 127u - 14u;
+    while ((m & 0x0400u) == 0u) {
+      m <<= 1;
+      --e;
+    }
+    m &= 0x03FFu;
+    return std::bit_cast<float>(sign | (e << 23) | (m << 13));
+  }
+  if (exp == 0x1Fu) {
+    const std::uint32_t f_mant = mant != 0u ? ((mant << 13) | 0x00400000u) : 0u;
+    return std::bit_cast<float>(sign | 0x7F800000u | f_mant);
+  }
+  return std::bit_cast<float>(sign | ((exp + (127u - 15u)) << 23) | (mant << 13));
 }
 
-template <class T>
-void read_float_into(const Safetensors& file, std::string_view name, T* dst, std::size_t count) {
+std::uint16_t f32_to_f16_bits(float x) noexcept {
+  const std::uint32_t bits = std::bit_cast<std::uint32_t>(x);
+  const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000u);
+  const std::uint32_t exp = (bits >> 23) & 0xFFu;
+  const std::uint32_t mant = bits & 0x007FFFFFu;
+  if (exp == 0xFFu) {
+    if (mant == 0u) return static_cast<std::uint16_t>(sign | 0x7C00u);
+    const std::uint16_t nan_m = static_cast<std::uint16_t>((mant >> 13) | 0x0200u);
+    return static_cast<std::uint16_t>(sign | 0x7C00u | nan_m);
+  }
+  const int unbiased = static_cast<int>(exp) - 127;
+  if (unbiased > 15) return static_cast<std::uint16_t>(sign | 0x7C00u);
+  if (unbiased >= -14) {
+    const std::uint32_t h_exp = static_cast<std::uint32_t>(unbiased + 15);
+    const std::uint32_t round_bit = 0x00001000u;
+    const std::uint32_t sticky = mant & 0x00001FFFu;
+    std::uint32_t h_mant = mant >> 13;
+    if (sticky > round_bit || (sticky == round_bit && (h_mant & 1u) != 0u)) {
+      ++h_mant;
+      if (h_mant == 0x0400u) {
+        h_mant = 0u;
+        if (h_exp + 1u >= 0x1Fu) return static_cast<std::uint16_t>(sign | 0x7C00u);
+        return static_cast<std::uint16_t>(sign | ((h_exp + 1u) << 10));
+      }
+    }
+    return static_cast<std::uint16_t>(sign | (h_exp << 10) | h_mant);
+  }
+  if (unbiased < -25) return sign;
+  const std::uint32_t full_mant = mant | 0x00800000u;
+  const unsigned shift = static_cast<unsigned>(-14 - unbiased) + 13u;
+  std::uint32_t h_mant = full_mant >> shift;
+  const std::uint32_t rem_mask = (std::uint32_t{1} << shift) - 1u;
+  const std::uint32_t half = std::uint32_t{1} << (shift - 1u);
+  const std::uint32_t rem = full_mant & rem_mask;
+  if (rem > half || (rem == half && (h_mant & 1u) != 0u)) ++h_mant;
+  return static_cast<std::uint16_t>(sign | h_mant);
+}
+
+float decode_e4m3_host(std::uint8_t code) noexcept {
+  const std::uint32_t sign = (static_cast<std::uint32_t>(code) & 0x80u) << 24;
+  const std::uint8_t c = static_cast<std::uint8_t>(code & 0x7Fu);
+  if (c == 0x7Fu) return std::bit_cast<float>(sign | 0x7FC00000u);
+  const std::uint32_t exp = (c >> 3) & 0xFu;
+  const std::uint32_t mant = c & 0x7u;
+  if (exp == 0u) return std::bit_cast<float>(sign | std::bit_cast<std::uint32_t>(static_cast<float>(mant) * (1.0f / 512.0f)));
+  return std::bit_cast<float>(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+template <class Dst, class EncodeFn>
+void read_float_host_into(const Safetensors& file, std::string_view name, Dtype target, Dst* dst, std::size_t count,
+                          EncodeFn&& encode) {
   const TensorView& v = file.at(name);
-  if (v.dtype == float_dtype<T>()) {
-    check_bytes(name, v, count, sizeof(T));
+  if (v.dtype == target) {
+    check_bytes(name, v, count, sizeof(Dst));
     if (v.bytes > 0) std::memcpy(dst, v.data, v.bytes);
-  } else if (v.dtype == Dtype::f32) {
-    convert_float<float>(name, v, dst, count);
+    return;
+  }
+  if (v.dtype == Dtype::f32) {
+    check_bytes(name, v, count, 4);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = encode(load_unaligned<float>(v.data + i * 4));
   } else if (v.dtype == Dtype::f16) {
-    convert_float<__half>(name, v, dst, count);
+    check_bytes(name, v, count, 2);
+    for (std::size_t i = 0; i < count; ++i)
+      dst[i] = encode(f16_bits_to_f32(load_unaligned<std::uint16_t>(v.data + i * 2)));
   } else if (v.dtype == Dtype::bf16) {
-    convert_float<__nv_bfloat16>(name, v, dst, count);
+    check_bytes(name, v, count, 2);
+    for (std::size_t i = 0; i < count; ++i)
+      dst[i] = encode(bf16::to_f32(load_unaligned<std::uint16_t>(v.data + i * 2)));
   } else if (v.dtype == Dtype::f8_e4m3) {
     check_bytes(name, v, count, 1);
     for (std::size_t i = 0; i < count; ++i)
-      dst[i] = from_f32<T>(decode_e4m3(static_cast<std::uint8_t>(v.data[i])));
+      dst[i] = encode(decode_e4m3_host(static_cast<std::uint8_t>(v.data[i])));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype " + dtype_name(v.dtype) + " for " +
-                             dtype_name(float_dtype<T>()) + " read");
+                             dtype_name(target) + " read");
   }
 }
 
@@ -184,7 +247,7 @@ std::optional<fs::path> resolve_checkpoint_dir(const fs::path& dir, bool allow_s
   return std::nullopt;
 }
 
-}
+}  // namespace
 
 std::optional<std::filesystem::path> Safetensors::try_resolve_checkpoint_path(
     const std::filesystem::path& path) noexcept {
@@ -238,8 +301,13 @@ void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint1
   const std::byte* data = bytes + 8 + header_bytes;
   const std::size_t data_bytes = map_bytes - 8 - static_cast<std::size_t>(header_bytes);
 
-  const auto header = nlohmann::ordered_json::parse(reinterpret_cast<const char*>(bytes + 8),
-                                                    reinterpret_cast<const char*>(data), nullptr, false);
+  nlohmann::ordered_json header;
+  try {
+    const std::string_view hdr_sv(reinterpret_cast<const char*>(bytes + 8), static_cast<std::size_t>(header_bytes));
+    header = parse::ordered_json_checked(hdr_sv, std::size_t(64) << 20);
+  } catch (const parse::ValidationError&) {
+    fail(shard_path, "malformed header");
+  }
   if (!header.is_object()) fail(shard_path, "malformed header");
   for (const auto& [name, entry] : header.items()) {
     if (name == "__metadata__") {
@@ -286,9 +354,13 @@ void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint1
 
 void Safetensors::load_index(const std::filesystem::path& index_path, std::string_view key_prefix) {
   const os::MappedFile idx_map(index_path);
-  const auto root = nlohmann::ordered_json::parse(reinterpret_cast<const char*>(idx_map.data()),
-                                                  reinterpret_cast<const char*>(idx_map.data() + idx_map.size()),
-                                                  nullptr, false);
+  nlohmann::ordered_json root;
+  try {
+    const std::string_view idx_sv(reinterpret_cast<const char*>(idx_map.data()), idx_map.size());
+    root = parse::ordered_json_checked(idx_sv, std::size_t(64) << 20);
+  } catch (const parse::ValidationError&) {
+    fail(index_path, "malformed safetensors index (missing weight_map object)");
+  }
   if (!root.is_object() || !root.contains("weight_map") || !root["weight_map"].is_object())
     fail(index_path, "malformed safetensors index (missing weight_map object)");
   const auto& weight_map = root["weight_map"];
@@ -441,7 +513,7 @@ namespace {
 
 std::atomic<std::uint64_t> g_stream_writer_seq{0};
 
-}
+}  // namespace
 
 SafetensorsStreamWriter::SafetensorsStreamWriter(const std::filesystem::path& final_path,
                                                  std::span<const TensorSpec> specs,
@@ -500,14 +572,6 @@ void SafetensorsStreamWriter::write_host(const void* data, std::size_t bytes) {
   bytes_written_ += bytes;
 }
 
-void SafetensorsStreamWriter::write_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t stream) {
-  if (bytes == 0) return;
-  if (dev_stage_.size() < bytes) dev_stage_.resize(bytes);
-  CUDA_CHECK(cudaMemcpyAsync(dev_stage_.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost, stream));
-  gpu::sync_download(stream);
-  write_host(dev_stage_.data(), bytes);
-}
-
 void SafetensorsStreamWriter::finish() {
   if (finished_) return;
   if (bytes_written_ != expected_bytes_) {
@@ -526,15 +590,15 @@ void SafetensorsStreamWriter::finish() {
 }
 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count) {
-  read_float_into(file, name, dst, count);
+  read_float_host_into(file, name, Dtype::f32, dst, count, [](float x) noexcept { return x; });
 }
 
-void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count) {
-  read_float_into(file, name, dst, count);
+void read_bf16_bits_into(const Safetensors& file, std::string_view name, std::uint16_t* dst, std::size_t count) {
+  read_float_host_into(file, name, Dtype::bf16, dst, count, [](float x) noexcept { return bf16::from_f32(x); });
 }
 
-void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count) {
-  read_float_into(file, name, dst, count);
+void read_f16_bits_into(const Safetensors& file, std::string_view name, std::uint16_t* dst, std::size_t count) {
+  read_float_host_into(file, name, Dtype::f16, dst, count, [](float x) noexcept { return f32_to_f16_bits(x); });
 }
 
 double read_scalar_f64(const Safetensors& file, std::string_view name) {
@@ -545,8 +609,8 @@ double read_scalar_f64(const Safetensors& file, std::string_view name) {
                              format_shape(v.shape) + ", expected scalar [] or [1]");
   switch (v.dtype) {
     case Dtype::f32: check_bytes(name, v, 1, 4); return double(load_unaligned<float>(v.data));
-    case Dtype::f16: check_bytes(name, v, 1, 2); return double(to_f32(load_unaligned<__half>(v.data)));
-    case Dtype::bf16: check_bytes(name, v, 1, 2); return double(to_f32(load_unaligned<__nv_bfloat16>(v.data)));
+    case Dtype::f16: check_bytes(name, v, 1, 2); return double(f16_bits_to_f32(load_unaligned<std::uint16_t>(v.data)));
+    case Dtype::bf16: check_bytes(name, v, 1, 2); return double(bf16::to_f32(load_unaligned<std::uint16_t>(v.data)));
     case Dtype::f64: check_bytes(name, v, 1, 8); return load_unaligned<double>(v.data);
     case Dtype::i32: check_bytes(name, v, 1, 4); return double(load_unaligned<std::int32_t>(v.data));
     case Dtype::i64: check_bytes(name, v, 1, 8); return double(load_unaligned<std::int64_t>(v.data));
@@ -567,13 +631,15 @@ std::string format_shape(std::span<const std::int64_t> shape) {
 }
 
 namespace {
+
 void check_shape(const Safetensors& file, std::string_view name, const TensorView& view,
                  std::span<const std::int64_t> shape) {
   if (view.shape.size() != shape.size() || !std::equal(view.shape.begin(), view.shape.end(), shape.begin()))
     throw std::runtime_error(parse::utf8_from_path(file.path()) + ": " + std::string(name) + " has shape " +
                              format_shape(view.shape) + ", expected " + format_shape(shape));
 }
-}
+
+}  // namespace
 
 const TensorView& expect_tensor(const Safetensors& file, std::string_view name, Dtype dtype,
                                 std::span<const std::int64_t> shape) {
@@ -595,4 +661,4 @@ const TensorView& expect_float(const Safetensors& file, std::string_view name,
   return view;
 }
 
-}
+}  // namespace tela

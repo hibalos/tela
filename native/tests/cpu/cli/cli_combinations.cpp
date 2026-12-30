@@ -1,3 +1,4 @@
+#include "common/serve_fixture.h"
 #include "common/test_support.h"
 #include "core/os.h"
 #include "core/safetensors.h"
@@ -5,7 +6,7 @@
 #include "models/h3/pack.h"
 #include "models/h3/stages.h"
 #include "serve.h"
-#include <httplib.h>
+#include "serve/http.h"
 
 #include <algorithm>
 #include <array>
@@ -191,7 +192,7 @@ void test_serve_default_preset_and_lora_order() {
       << "knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0\n"
       << "spark=on\n";
 
-  cli::ServeOptionPolicy policy;
+  cli::ServeOptionConfig policy;
   cli::partition_startup_options({}, policy, def_preset);
   policy.startup_checkpoint = "/models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
   policy.startup_family = "h3";
@@ -209,7 +210,7 @@ void test_serve_default_preset_and_lora_order() {
 
   auto resolve_startup = [](const std::vector<std::string>& startup,
                             const std::vector<std::string>& job = {}) {
-    cli::ServeOptionPolicy pol;
+    cli::ServeOptionConfig pol;
     cli::partition_startup_options(startup, pol);
     pol.startup_checkpoint = "/models/a.safetensors";
     pol.startup_family = "h3";
@@ -259,12 +260,10 @@ void test_serve_videos_canvas_mask() {
   std::condition_variable cv;
   int completed = 0;
   cli::RenderSpec captured;
-  cli::RenderBackend backend;
+  tela::serve::RenderBackend backend;
   backend.default_model = "h3_stub.safetensors";
   backend.models_dir = tmp.dir / "models";
-  backend.work_dir = tmp.dir / "work";
-  backend.allow_local_paths = true;
-  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const tela::serve::RenderContext&) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(mu);
       captured = job;
@@ -274,9 +273,12 @@ void test_serve_videos_canvas_mask() {
     write_bin(job.out, "mp4");
     return {.out = job.out, .frames = 22, .width = 512, .height = 512};
   };
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  tela::serve::ServerOptions opts;
+  opts.work_dir = tmp.dir / "work";
+  opts.allow_local_paths = true;
+  tela::serve::Server server(std::move(backend), std::move(opts));
   server.start();
-  httplib::Client http("127.0.0.1", server.port());
+  const int port = server.port();
 
   auto wait_for_render = [&](int target) -> cli::RenderSpec {
     std::unique_lock<std::mutex> lk(mu);
@@ -286,8 +288,8 @@ void test_serve_videos_canvas_mask() {
   };
 
   auto post_videos = [&](const std::string& content_type, const std::string& body, const char* label) {
-    const auto res = http.Post("/v1/videos", body, content_type);
-    require(res && (res->status == 200 || res->status == 202), label);
+    const auto res = tela::serve_test::post(port, "/v1/videos", body, content_type);
+    require(res.status == 200 || res.status == 202, label);
   };
 
   post_videos("application/json",
@@ -314,7 +316,7 @@ void test_serve_videos_canvas_mask() {
 
   cli::RenderSpec rj;
   cli::parse_spec_json(nlohmann::json::parse(R"({"prompt":"inpaint","out":"/o.mp4","canvas":"/c.mp4"})"), rj,
-                       cli::SpecPolicy::local_fs);
+                       cli::SpecMode::local_fs);
   require(std::find(rj.options.begin(), rj.options.end(), "canvas=/c.mp4") != rj.options.end(),
           "P0-3: parse_spec_json forwards canvas");
   std::printf("P0-3 POST /v1/videos canvas+mask routing ok\n");
@@ -767,7 +769,7 @@ void test_serve_multishot_reset_matrix_540() {
       << "spark=on\n";
 
   const std::string startup_ckpt = "/models/minimax_h3_fl2va_pruned_int8_convrot.safetensors";
-  cli::ServeOptionPolicy pol;
+  cli::ServeOptionConfig pol;
   cli::partition_startup_options(
       std::vector<std::string>{"checkpoint=" + startup_ckpt, "quant=dit=int8", "quant=text=int8", "spark=on",
                                "video-vae=/models/custom_vvae.safetensors", "audio-vae=/models/custom_avae.safetensors",
@@ -849,14 +851,13 @@ void test_serve_multishot_reset_matrix_540() {
   int seen_shots = 0;
   std::vector<std::string> observed_ckpts;
   std::vector<std::size_t> observed_lora_counts;
-  cli::RenderBackend backend;
+  tela::serve::RenderBackend backend;
   backend.default_model = "custom_fl2va.safetensors";
   backend.models_dir = tmp.dir / "models";
-  backend.work_dir = tmp.dir / "work";
   backend.concat_clips = [](std::span<const fs::path>, const fs::path& out_mp4, std::string_view) {
     std::ofstream(out_mp4) << "mp4";
   };
-  backend.render = [&](const cli::RenderSpec& shot_spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& shot_spec, const tela::serve::RenderContext&) -> cli::RenderResult {
     bool is_first = false;
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -875,20 +876,20 @@ void test_serve_multishot_reset_matrix_540() {
     cv.notify_all();
     return {.out = shot_spec.out, .frames = 22, .width = 960, .height = 544};
   };
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 4);
+  tela::serve::ServerOptions opts;
+  opts.work_dir = tmp.dir / "work";
+  tela::serve::Server server(std::move(backend), std::move(opts));
   server.start();
-  httplib::Client http("127.0.0.1", server.port());
-  const httplib::UploadFormDataItems mp_items = {
-      {"size", "960x544", "", ""},
-      {"frames", "22", "", ""},
-      {"seed", "1", "", ""},
-      {"options", R"(["audio=generate"])", "", ""},
-      {"shots",
-       R"([{"prompt":"shot 1","frames":22,"chain":true},{"prompt":"shot 2","frames":22,"chain":true},{"prompt":"shot 3","frames":22,"chain":false}])",
-       "", ""},
-  };
-  const auto res = http.Post("/v1/videos", mp_items);
-  require(res && (res->status == 200 || res->status == 202), "#540: HTTP POST /v1/videos multipart shots accepted");
+  const std::array<tela::serve_test::MultipartPart, 5> mp_items = {{
+      {"size", "", "", "960x544"},
+      {"frames", "", "", "22"},
+      {"seed", "", "", "1"},
+      {"options", "", "", R"(["audio=generate"])"},
+      {"shots", "", "",
+       R"([{"prompt":"shot 1","frames":22,"chain":true},{"prompt":"shot 2","frames":22,"chain":true},{"prompt":"shot 3","frames":22,"chain":false}])"},
+  }};
+  const auto res = tela::serve_test::post_multipart(server.port(), "/v1/videos", mp_items);
+  require(res.status == 200 || res.status == 202, "#540: HTTP POST /v1/videos multipart shots accepted");
   {
     std::unique_lock<std::mutex> lk(mu);
     require(cv.wait_for(lk, std::chrono::seconds(5), [&] { return seen_shots == 3; }),
@@ -902,6 +903,45 @@ void test_serve_multishot_reset_matrix_540() {
             "#540: HTTP storyboard shot " + std::to_string(i + 1) + " kept startup checkpoint + LoRA");
   }
   std::printf("#540 serve multi-shot reset 100x matrix + live HTTP test ok\n");
+}
+
+void test_serve_v2_cli_flags_and_grouped_help() {
+  const cli::ServeConfig def = cli::parse_serve_args({});
+  require(def.max_connections == 1024 && def.reactor_shards == 0 && def.parse_threads == 0 &&
+              def.io_threads == 0 && def.drain_timeout_s == 30,
+          "serve v2 defaults: max_connections=1024, shards/parse/io=0, drain_timeout_s=30");
+
+  const cli::ServeConfig custom = cli::parse_serve_args({
+      "--max-connections", "4096",
+      "--reactor-shards", "16",
+      "--parse-threads", "64",
+      "--io-threads", "32",
+      "--drain-timeout-s", "45",
+      "--job-ttl", "1800",
+      "--no-preload-codecs",
+  });
+  require(custom.max_connections == 4096 && custom.reactor_shards == 16 && custom.parse_threads == 64 &&
+              custom.io_threads == 32 && custom.drain_timeout_s == 45 && custom.job_ttl_s == 1800 &&
+              !cli::serves_preloaded_codecs(custom.engine_options),
+          "serve v2 uncapped flags & aliases parsed cleanly");
+
+  require(!check::error_of([] { (void)cli::parse_serve_args({"--max-connections", "0"}); }).empty(),
+          "--max-connections rejects 0");
+  require(!check::error_of([] { (void)cli::parse_serve_args({"--reactor-shards", "-1"}); }).empty(),
+          "--reactor-shards rejects negative");
+  require(!check::error_of([] { (void)cli::parse_serve_args({"--parse-threads", "-1"}); }).empty(),
+          "--parse-threads rejects negative");
+  require(!check::error_of([] { (void)cli::parse_serve_args({"--io-threads", "-1"}); }).empty(),
+          "--io-threads rejects negative");
+  require(!check::error_of([] { (void)cli::parse_serve_args({"--drain-timeout-s", "-1"}); }).empty(),
+          "--drain-timeout-s rejects negative");
+
+  const std::string help = cli::help_text();
+  for (const char* section :
+       {"Network & Auth:", "Concurrency & Limits:", "Storage & Jobs:", "Model & VRAM:", "Logging & Compat:",
+        "--max-connections", "--reactor-shards", "--parse-threads", "--io-threads", "--drain-timeout-s"}) {
+    require(help.find(section) != std::string::npos, std::string("serve --help missing: ") + section);
+  }
 }
 
 }
@@ -919,5 +959,6 @@ int main() {
     test_chinese_shots_inline_and_ref_help();
     test_shots_option_isolation();
     test_serve_multishot_reset_matrix_540();
+    test_serve_v2_cli_flags_and_grouped_help();
   });
 }

@@ -185,6 +185,7 @@ struct Weights {
   const __nv_bfloat16* head_norm = nullptr;
   bool has_audio = true;
   bool adaln_unpruned = false;
+  int curve_dim = model::curve_dim;
   StepHead head;
   std::vector<lora::Factors> branch_factors;
   std::uint64_t branch_generation = 0;
@@ -209,6 +210,7 @@ struct Weights {
     head_norm = nullptr;
     has_audio = true;
     adaln_unpruned = false;
+    curve_dim = model::curve_dim;
     head = {};
     branch_factors.clear();
     branch_generation = 0;
@@ -246,6 +248,7 @@ struct Buffers {
   float* curve = nullptr;
   norm::Range* ranges = nullptr;
   int timesteps = 0, range_count = 0;
+  int curve_dim = model::curve_dim;
   void* plan_state = nullptr;
 
   __nv_bfloat16* text_rope = nullptr;
@@ -281,6 +284,7 @@ struct Buffers {
   std::array<bool, (block_count + max_control_blocks) * k_qkv_branches> qkv_stats_valid{};
   float* step_curve = nullptr;
   norm::Range* step_ranges = nullptr;
+  float* step_sigma = nullptr;
   int step_ranges_cap = 0;
   std::int32_t* row_mod = nullptr;
   std::int32_t* step_row_mod = nullptr;
@@ -352,7 +356,10 @@ struct H3Linears {
   std::span<const lora::Linear> head_io() const noexcept { return {all.data() + head_io_begin, head_io_count}; }
 };
 
-H3Linears linears_for(bool has_audio = true, int pdd_steps = 1, int pdd_audio_steps = 1);
+int probe_adaln_curve_dim(const Safetensors& file, const std::filesystem::path& path, std::string_view name);
+int probe_checkpoint_curve_dim(const Safetensors& ckpt, const std::filesystem::path& path);
+
+H3Linears linears_for(bool has_audio = true, int pdd_steps = 1, int pdd_audio_steps = 1, int adaln_rank = curve_dim);
 H3Linears linears_for(const Safetensors& ckpt);
 H3Linears linears_for(const Weights& w);
 std::vector<lora::Linear> linears();

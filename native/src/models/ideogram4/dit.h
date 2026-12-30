@@ -103,6 +103,7 @@ struct GraphKey {
   std::uintptr_t rope_sin_ptr = 0;
   std::uintptr_t adaln_slot_ptr = 0;
   std::uintptr_t final_silu_slot_ptr = 0;
+  std::uintptr_t sigma_slot_ptr = 0;
   std::uintptr_t scratch_ptr = 0;
   std::size_t scratch_bytes = 0;
   cudaStream_t stream = nullptr;
@@ -217,6 +218,8 @@ class Ideogram4Dit {
   __nv_bfloat16* final_silu_all_dev_ = nullptr;
   __nv_bfloat16* adaln_slot_dev_ = nullptr;
   __nv_bfloat16* final_silu_slot_dev_ = nullptr;
+  float* sigma_slot_dev_ = nullptr;
+  std::vector<float> step_sigmas_;
   int prepared_steps_ = 0;
 
   Arena scratch_;

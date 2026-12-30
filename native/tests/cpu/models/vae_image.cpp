@@ -3,7 +3,7 @@
 #include "core/safetensors.h"
 #include "models/h3/options.h"
 #include "models/h3/image_vae.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <filesystem>
 #include <fstream>
@@ -38,7 +38,7 @@ int main() {
       cli::RenderSpec spec;
       cli::parse_spec_json(
           nlohmann::json::parse(R"({"refs":[],"prompt":"a portrait","frames":1,"image_vae":"off","out":"/tmp/out.png"})"),
-          spec, cli::SpecPolicy::local_fs);
+          spec, cli::SpecMode::local_fs);
       bool found = false;
       for (const std::string& o : spec.options)
         if (o == "image-vae=off") found = true;
@@ -47,7 +47,7 @@ int main() {
       const std::string bad = check::error_of([] {
         cli::RenderSpec s2;
         cli::parse_spec_json(nlohmann::json::parse(R"({"refs":[],"prompt":"x","image_vae":123,"out":"/tmp/o.png"})"),
-                             s2, cli::SpecPolicy::local_fs);
+                             s2, cli::SpecMode::local_fs);
       });
       require(bad.find("image_vae") != std::string::npos, "non-string image_vae must error: " + bad);
     }

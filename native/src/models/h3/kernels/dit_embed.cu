@@ -177,15 +177,20 @@ __global__ void rope_kernel(const double* positions, int rows, const float* inv_
 }
 
 constexpr int k_curve_points = 1025;
-constexpr int k_curve_width = 8;
 
-__global__ void curve_kernel(const float* table, const float* t, int n, float* out) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n * k_curve_width) return;
-  const float position = fminf(fmaxf(t[i / k_curve_width], 0.f), 1.f) * (k_curve_points - 1);
+__global__ void curve_kernel(const float* __restrict__ table, const float* __restrict__ t, int n, int curve_dim,
+                             float* __restrict__ out) {
+  const std::size_t width = static_cast<std::size_t>(curve_dim);
+  const std::size_t total = static_cast<std::size_t>(n) * width;
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const std::size_t row = i / width;
+  const std::size_t col = i % width;
+  const float position = fminf(fmaxf(t[row], 0.f), 1.f) * float(k_curve_points - 1);
   const int low = min(int(floorf(position)), k_curve_points - 2);
-  const float weight = position - low;
-  const float start = table[low * k_curve_width + i % k_curve_width], end = table[(low + 1) * k_curve_width + i % k_curve_width];
+  const float weight = position - float(low);
+  const float start = table[static_cast<std::size_t>(low) * width + col];
+  const float end = table[static_cast<std::size_t>(low + 1) * width + col];
   out[i] = fabsf(weight) < 0.5f ? start + weight * (end - start) : end - (end - start) * (1.f - weight);
 }
 
@@ -315,9 +320,12 @@ void build_rope(const double* positions, int rows, const float* inv_freq, __nv_b
   CUDA_CHECK(cudaGetLastError());
 }
 
-void sample_curve(const float* table, const float* t, int n, float* out, cudaStream_t stream) {
+void sample_curve(const float* table, const float* t, int n, float* out, cudaStream_t stream, int curve_dim) {
   require(n > 0, "sample_curve needs rows");
-  curve_kernel<<<blocks_for(std::size_t(n) * k_curve_width, k_block), k_block, 0, stream>>>(table, t, n, out);
+  require(curve_dim > 0, "sample_curve needs positive curve_dim");
+  require(table != nullptr && t != nullptr && out != nullptr, "sample_curve needs non-null pointers");
+  curve_kernel<<<blocks_for(static_cast<std::size_t>(n) * static_cast<std::size_t>(curve_dim), k_block), k_block, 0,
+                 stream>>>(table, t, n, curve_dim, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

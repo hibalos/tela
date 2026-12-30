@@ -31,6 +31,7 @@ struct Options {
   float denoise = 1.f;
   engine::DiffDiffusion diff_diffusion = engine::DiffDiffusion::auto_;
   bool is_facefix = false;
+  bool has_step_preview = false;
   double megapixels = 0.0;
   bool has_explicit_megapixels = false;
 };
@@ -72,6 +73,8 @@ CanvasState prepare_canvas(const Options& opts, int req_w, int req_h);
 std::pair<int, int> snap_reference_size(int width, int height);
 void check_image_size(std::string_view name, int width, int height);
 std::string format_prompt(std::string_view prompt, bool has_refs);
+void denoised_latent_2x2(std::span<const float> z, std::span<const float> v, float remaining, int grid_h, int grid_w,
+                         int ae_ch, std::vector<float>& out_chw);
 std::vector<float> norm_patchify_2x2(std::span<const float> z_chw, int grid_h, int grid_w, int ae_ch);
 std::vector<float> patchify_mask_2x2(std::span<const float> mask_ae, int grid_h, int grid_w, int ae_ch);
 

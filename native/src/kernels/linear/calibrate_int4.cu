@@ -478,13 +478,17 @@ std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_ove
   }
   hash_file_head_tail(sha, in.checkpoint);
 
-  for (const auto& e : in.fold_loras) {
+  for (const auto& entry : in.fold_loras) {
     sha.update_str("|lora=");
-    if (!e.path.empty() && std::filesystem::exists(e.path)) {
-      hash_file_head_tail(sha, e.path);
-      sha.update_str(std::format(":{:.6f}", e.strength));
+    if (!entry.path.empty() && std::filesystem::exists(entry.path)) {
+      hash_file_head_tail(sha, entry.path);
+      sha.update_str(std::format(":{:.6f}", entry.strength));
     } else {
-      sha.update_str(std::format("{}:{:.6f}:{}", e.name, e.strength, e.size));
+      sha.update_str(std::format("{}:{:.6f}:{}", entry.name, entry.strength, entry.size));
+    }
+    if (!entry.blocks_spec.empty()) {
+      sha.update_str("|blocks=");
+      sha.update_str(entry.blocks_spec);
     }
   }
   if (!in.adapter_overlay.empty()) {

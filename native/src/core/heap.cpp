@@ -20,6 +20,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
+#include "core/spill_file_cuda.h"
 
 namespace tela {
 
@@ -384,12 +385,12 @@ void Heap::shrink(std::size_t target_bytes) {
 
 void Heap::trim() { shrink(used_); }
 
-void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end) {
+void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end, std::size_t slice_bytes) {
   if (!borrowed_.empty() && borrowed_.back().offset + borrowed_.back().bytes > from_bytes) {
     unpin_shadow();
     return;
   }
-  const bool ok = host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable");
+  const bool ok = host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable", slice_bytes);
   host_pin_from_ = from_bytes;
   host_pin_end_ = end;
   host_pin_failed_span_ = ok ? k_no_tail : std::min(host_pin_failed_span_, end - from_bytes);
@@ -452,7 +453,7 @@ void Heap::reserve_host(std::size_t bytes, std::size_t pin_from_bytes) {
   if (bytes > 0) ensure_host(bytes, pin_from_bytes);
 }
 
-void Heap::pin_host_tail(std::size_t from_bytes) {
+void Heap::pin_host_tail(std::size_t from_bytes, std::size_t slice_bytes) {
   host_defer_pin_ = false;
   if (!host_) {
     unpin_shadow();
@@ -463,12 +464,14 @@ void Heap::pin_host_tail(std::size_t from_bytes) {
     unpin_shadow();
     return;
   }
+  const bool want_direct_slices = slice_bytes > 0 && slice_bytes < cuda::k_pin_slice_bytes &&
+                                  slice_bytes < (end - from_bytes);
   if (host_->is_pinned() && host_pin_from_ == from_bytes && host_pin_end_ >= end &&
-      host_pin_end_ - end <= granularity_) {
+      host_pin_end_ - end <= granularity_ && (!want_direct_slices || !host_->pinned_slices().empty())) {
     return;
   }
   host_pin_failed_span_ = k_no_tail;
-  apply_pin_tail(from_bytes, end);
+  apply_pin_tail(from_bytes, end, slice_bytes);
 }
 
 void* Heap::bump_alloc(std::size_t bytes, std::size_t align, bool commit, const char* op) {
@@ -517,7 +520,7 @@ void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align, std::shared_ptr
   }
   const bool defer_commit = (file != nullptr) || defer_host_commit;
   const std::size_t pin_from = (defer_commit || host_defer_pin_) ? k_no_tail : (starting_tail ? mapped_ : tail_start_);
-  ensure_host(end, pin_from, cur_used, defer_commit ? (file ? pad : std::size_t(0)) : (end - cur_used));
+  ensure_host(end, pin_from, cur_used, defer_commit ? pad : (end - cur_used));
 
   if (file) {
     if (first_uploader) uploader_ = std::move(first_uploader);
@@ -669,7 +672,7 @@ void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void*
   std::vector<StagedSpan> staged;
   staged.reserve(unborrowed.size());
   for (const auto& [rel_off, span_bytes] : unborrowed) {
-    SpillRange spilled = session.write_device(base_dev + rel_off, span_bytes, stream, *uploader_);
+    SpillRange spilled = write_device(session, base_dev + rel_off, span_bytes, stream, *uploader_);
     staged.push_back({offset + rel_off, std::move(spilled)});
   }
   borrowed_.reserve(borrowed_.size() + staged.size());
@@ -715,12 +718,12 @@ std::vector<Copy> Heap::sources(std::size_t offset, std::size_t bytes) const {
     const std::size_t from = std::max(cursor, span.offset);
     const std::size_t to = std::min(end, span.offset + span.bytes);
     if (from >= to) continue;
-    if (cursor < from) copies.push_back({host_->data() + cursor, cursor - offset, from - cursor});
+    if (cursor < from) host_->append_copies(cursor, cursor - offset, from - cursor, copies);
     copies.push_back({span.file->data() + span.file_offset + (from - span.offset), from - offset, to - from,
                       span.file.get()});
     cursor = to;
   }
-  if (cursor < end) copies.push_back({host_->data() + cursor, cursor - offset, end - cursor});
+  if (cursor < end) host_->append_copies(cursor, cursor - offset, end - cursor, copies);
   return copies;
 }
 
@@ -838,8 +841,11 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
           uploader.upload(reinterpret_cast<void*>(base_ + old_mapped), host_->data() + old_mapped, copy_bytes, stream);
           uploader.drain();
         } else {
-          CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(base_ + old_mapped), host_->data() + old_mapped, copy_bytes,
-                                     cudaMemcpyHostToDevice, stream));
+          for (const Copy& copy : sources(old_mapped, copy_bytes)) {
+            if (copy.bytes == 0) continue;
+            CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(base_ + old_mapped + copy.offset), copy.host, copy.bytes,
+                                       cudaMemcpyHostToDevice, stream));
+          }
         }
       }
       if (need_unpin || copy_bytes > 0) gpu::sync_setup(stream);

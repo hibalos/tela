@@ -160,12 +160,15 @@ ControlHeader probe(const Safetensors& file, const std::filesystem::path& path) 
 
   const TensorView& adaln = file.at("control_blocks.0.adaln_proj.linear.weight");
   const std::string adaln_form = metadata_of(file, "minimax_h3_fun_controlnet");
-  if (adaln.shape.size() != 2 || adaln.shape[0] != k_adaln_rows || adaln.shape[1] != curve_dim ||
+  if (adaln.shape.size() != 2 || adaln.shape[0] != k_adaln_rows || !is_float_dtype(adaln.dtype) ||
+      adaln.shape[1] < 1 || adaln.shape[1] >= k_time_out_dim ||
       (!adaln_form.empty() && adaln_form != "adaln_basis"))
-    reject(path, std::format("control AdaLN is [{}, {}] ({}); tela runs the pruned adaln_basis form [{}, {}] that "
-                             "pairs with the DiT's adaln_t_table. Use the Comfy-Org *_pruned_* ControlNet files.",
+    reject(path, std::format("control AdaLN is [{}, {}] ({}); tela runs the pruned adaln_basis form [{}, rank] "
+                             "(1 <= rank < {}) that pairs with the DiT's adaln_t_table. Use the Comfy-Org *_pruned_* "
+                             "ControlNet files.",
                              adaln.shape.empty() ? 0 : adaln.shape[0], adaln.shape.size() < 2 ? 0 : adaln.shape[1],
-                             adaln_form.empty() ? "no metadata" : adaln_form, k_adaln_rows, curve_dim));
+                             adaln_form.empty() ? "no metadata" : adaln_form, k_adaln_rows, k_time_out_dim));
+  header.curve_dim = static_cast<int>(adaln.shape[1]);
   header.inpaint_post_norm = metadata_of(file, "inpaint_masked_pixel_mode") == "post_norm";
   return header;
 }
@@ -173,7 +176,7 @@ ControlHeader probe(const Safetensors& file, const std::filesystem::path& path) 
 std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format format) {
   const Safetensors file(path);
   const ControlHeader header = probe(file, path);
-  std::size_t per_block = detail::block_header_bytes() +
+  std::size_t per_block = detail::block_header_bytes(header.curve_dim) +
                           round_up(linear::weight_bytes(linear::Format::bf16, hidden, hidden), std::size_t(256)) +
                           round_up(std::size_t(hidden) * sizeof(float), std::size_t(256));
   for (const LinearShape& s : k_block_linears)
@@ -205,6 +208,7 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
   const lora::Stack stack;
   std::optional<Safetensors> overlay;
   detail::Load l = detail::make_load(path, file, stack, net->heap, stream, {}, overlay);
+  l.curve_dim = net->header.curve_dim;
   l.root = k_root;
   Heap scratch;
   if (const ConversionBytes bytes = conversion_bytes(l, format, net->header.blocks); bytes.values > 0) {
@@ -393,6 +397,12 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
     throw std::runtime_error(
         "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
         "adaln_basis; use a pruned checkpoint or convert via `tela quantize`");
+  if (model.controlnet->header.curve_dim != model.weights.curve_dim)
+    throw std::runtime_error(
+        std::format("controlnet: {} expects AdaLN curve rank {} but DiT checkpoint has adaln_t_table rank {}; "
+                    "use a ControlNet matching the DiT's adaln_t_table rank",
+                    parse::utf8_from_path(model.controlnet->path.filename()), model.controlnet->header.curve_dim,
+                    model.weights.curve_dim));
   if (request.control_latent.size() != request.video.size())
     throw std::runtime_error(std::format("controlnet: control latent has {} values, the video latent {}",
                                          request.control_latent.size(), request.video.size()));

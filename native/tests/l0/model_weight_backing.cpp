@@ -1,7 +1,7 @@
 #include "common/gpu_support.h"
 #include "core/check.h"
 #include "core/os.h"
-#include "core/spill_file.h"
+#include "core/spill_file_cuda.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/lora_policy.h"
 

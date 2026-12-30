@@ -1,10 +1,11 @@
+#include "common/serve_fixture.h"
 #include "common/test_support.h"
 #include "core/log.h"
 #include "core/perf.h"
 #include "engine/options.h"
 #include "serve.h"
+#include "serve/http.h"
 
-#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <array>
@@ -205,20 +206,19 @@ void test_serve_health_perf_exposure_survives_run_scope() {
   const check::ScratchDir tmp("fastpath_contracts_health");
 
   const cli::ServeConfig strict_cfg = cli::parse_serve_args({"--strict-fastpath"});
-  cli::RenderBackend backend;
-  backend.work_dir = tmp.dir / "work";
+  tela::serve::RenderBackend backend;
   backend.models_dir = tmp.dir / "models";
   backend.strict_fastpath = cli::serves_strict_fastpath(strict_cfg.engine_options);
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+  tela::serve::ServerOptions opts;
+  opts.work_dir = tmp.dir / "work";
+  tela::serve::Server server(std::move(backend), std::move(opts));
   server.start();
-
-  httplib::Client client("127.0.0.1", server.port());
-  client.set_read_timeout(10, 0);
+  const int port = server.port();
 
   {
-    const auto res = client.Get("/health");
-    require(res && res->status == 200, "initial GET /health failed");
-    const auto h = nlohmann::json::parse(res->body);
+    const auto res = tela::serve_test::get(port, "/health", {}, 10000);
+    require(res.status == 200, "initial GET /health failed");
+    const auto h = nlohmann::json::parse(res.body);
     require(h.contains("perf") && !h.at("perf").at("has_render").get<bool>(),
             "initial /health perf.has_render must be false");
     require(h.at("perf").at("strict_fastpath").get<bool>(),
@@ -236,9 +236,9 @@ void test_serve_health_perf_exposure_survives_run_scope() {
   }
 
   {
-    const auto res = client.Get("/health");
-    require(res && res->status == 200, "post-render GET /health failed");
-    const auto h = nlohmann::json::parse(res->body);
+    const auto res = tela::serve_test::get(port, "/health", {}, 10000);
+    require(res.status == 200, "post-render GET /health failed");
+    const auto h = nlohmann::json::parse(res.body);
     const auto& p = h.at("perf");
     require(p.at("has_render").get<bool>(), "post-render perf.has_render must be true after RunScope exit");
     require(p.at("strict_fastpath").get<bool>(), "strict_fastpath=true must remain reported in /health");

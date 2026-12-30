@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -214,13 +215,45 @@ struct RefTokenPlan {
 RefTokenPlan plan_ref_tokens(const engine::Geometry& g, const engine::CodecOpsdSettings& settings,
                              bool is_windowed) noexcept;
 
+struct WindowPlanChoice {
+  engine::WindowPlan plan;
+  plan::Settings attn;
+  bool dropped_cache = false;
+};
+
 void check_inputs(const tela_inputs& in);
-engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
-                                   std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
-                                   float cfg_scale, bool has_dwd, model::looped::Run* loop = nullptr);
+WindowPlanChoice plan_windows_for_attention(
+    int total_video_t, int total_audio_t, int total_ref_audio_t, int window_frames, int window_overlap,
+    const model::StepCacheCheck& cache_check, const plan::Settings& attn,
+    const std::function<engine::WindowFit(int, const plan::Settings&)>& fit_for);
+WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
+                                 const engine::PackSettings& pack, std::span<const engine::RefModBlock> refmods,
+                                 const plan::Settings& attn, int steps, float cfg_scale, bool has_dwd,
+                                 bool has_early_stop = false, model::looped::Run* loop = nullptr);
+void commit_window_plan(RenderState& s, WindowPlanChoice choice);
+struct EncodeEvictInputs {
+  bool has_resident_text = false;
+  bool dit_load_pending = false;
+  bool can_preload_text = false;
+  bool is_comfy_nvfp4 = false;
+  text_encoder::WeightPrecision precision = text_encoder::WeightPrecision::int8;
+  text_encoder::Config config = text_encoder::Config::qwen3vl_32b();
+  std::size_t full_host_bytes = 0;
+  std::size_t peer_host_need_bytes = 0;
+  os::HostBudget host_budget{};
+};
+
+std::size_t encode_evict_host_need_bytes(const EncodeEvictInputs& in);
+void invoke_on_prompt_miss(bool need_prompt, const std::function<void()>* on_prompt_miss);
+engine::Prompt resolve_window_prompt(bool use_cache,
+                                     const std::function<std::optional<engine::Prompt>()>& try_cache,
+                                     const std::function<void()>* on_prompt_miss,
+                                     const std::function<engine::Prompt()>& encode_fn);
+
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s);
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
-                               engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out);
+                               engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out,
+                               const std::function<void()>* on_prompt_miss = nullptr);
 void encode_guide_clips(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
                         cudaStream_t stream, engine::RenderResult& out);
 
@@ -232,7 +265,9 @@ std::vector<std::uint8_t> edge_pad_video_rgb(const std::uint8_t* rgb, int src_fr
 void init_refvsr_canvas(const std::uint8_t* rgb, int src_frames, int src_w, int src_h,
                         const model::LatentUpscalerSpec& spec, std::string_view mode_label, tela_inputs& eff,
                         CanvasState& canvas);
+plan::Settings effective_attention(const model::Options& opts) noexcept;
 plan::Settings stage2_attention(const model::Options& opts, const plan::Settings& base) noexcept;
+plan::Settings stage2_attention(const model::Options& opts) noexcept;
 bool carry_standalone_canvas_audio(bool skip_stage1_dit, bool has_canvas_audio, engine::AudioMode audio_mode,
                                    engine::AudioWindow audio_window = {}) noexcept;
 engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::AudioMode stage1_mode,
@@ -254,7 +289,8 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
 void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                const engine::Encoded& encoded, bool has_guide, bool is_pcrg,
                                const engine::GazeSet* gazes, double gaze_ms, std::size_t eff_budget_bytes,
-                               cudaStream_t stream, RenderState& s, engine::RenderResult& out);
+                               cudaStream_t stream, RenderState& s, engine::RenderResult& out,
+                               const std::function<void()>* on_prompt_miss = nullptr);
 bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                 model::Result& stage1_res, cudaStream_t stream, RenderState& s,
                                 engine::RenderResult& out);

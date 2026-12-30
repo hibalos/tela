@@ -38,7 +38,7 @@ struct ShiftSchedule {
     std::vector<int> tile_win;
     std::vector<int> tile_q0;
     std::vector<int> blocks_done;
-    std::vector<WindowDesc> descs;
+    std::vector<WindowSpec> descs;
   };
   std::vector<BlockStep> steps;
 };
@@ -311,7 +311,7 @@ struct SolH3DWDHead::Impl {
     struct StepViews {
       const int* q_idx = nullptr;
       const int* k_idx = nullptr;
-      const WindowDesc* descs = nullptr;
+      const WindowSpec* descs = nullptr;
       const int* tile_win = nullptr;
       const int* tile_q0 = nullptr;
       int tiles = 0;
@@ -321,7 +321,7 @@ struct SolH3DWDHead::Impl {
       const auto& sched = geo.shifts[si];
       gpu_shifts[si].resize(geo.nb);
       std::vector<int> h_q, h_k, h_tw, h_tq;
-      std::vector<WindowDesc> h_d;
+      std::vector<WindowSpec> h_d;
       std::vector<std::array<std::size_t, 5>> offs(geo.nb);
       for (int b = 0; b < geo.nb; ++b) {
         const auto& st = sched.steps[b];
@@ -334,7 +334,7 @@ struct SolH3DWDHead::Impl {
       }
       auto d_q = c.alloc<int>(int(h_q.size()), 1);
       auto d_k = c.alloc<int>(int(h_k.size()), 1);
-      auto d_d = c.alloc<WindowDesc>(int(h_d.size()), 1);
+      auto d_d = c.alloc<WindowSpec>(int(h_d.size()), 1);
       auto d_tw = c.alloc<int>(int(h_tw.size()), 1);
       auto d_tq = c.alloc<int>(int(h_tq.size()), 1);
       if (!c.is_measuring()) {

@@ -2,7 +2,7 @@
 
 #include "engine/media.h"
 #include "tela/engine.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <algorithm>
 #include <charconv>
@@ -25,7 +25,7 @@ inline std::string usage_text() {
       "                   [--guidance off|linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]|tcfg|norm=<f>[:pre|:post],...] [--slg off|<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]]\n"
       "                   [--spectral [off|on[:<delta>[:<min_scale>]|:<schedule>]|speed[:<delta>[:<min_scale>]|:<schedule>]]]\n"
       "                   [--audio forced|generate|none|<path>[:<start>-<end>]]\n"
-      "                   [--lora none|file[:s[:fold|branch|ref]]] [--dial none|<name|path>[:strength[:hold]] ...]\n"
+      "                   [--lora none|file[:s[:fold|branch|ref]][:sigma=<lo>..<hi>][:blocks=<spec>]] [--dial none|<name|path>[:strength[:hold]] ...]\n"
       "                   [--quant <part>=<type> ...] [--text-encoder <file>] [--plato-key <path>] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
       "                   [--looped-adapter <path>] [--looped-pih3 <path>] [--looped-loops 0..4] [--looped-xsa on|off]\n"
       "                   [--looped-lora-scale <n>] [--looped-alpha-mult <n>] [--grain-stabilize 0..1]\n"

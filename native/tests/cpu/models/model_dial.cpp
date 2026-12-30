@@ -6,7 +6,7 @@
 #include "models/h3/dit.h"
 #include "models/h3/lora_policy.h"
 #include "models/h3/options.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <array>
 #include <cmath>
@@ -59,10 +59,10 @@ void test_parse_http_and_gates(const fs::path& dir) {
               check::error_of([&] { engine::validate_dials(opts, sup); }).empty() &&
               check::error_of([&] { engine::validate_dials(engine::Options{}, unsup); }).empty(), "engine parse & gate");
   cli::RenderSpec spec, evil;
-  cli::parse_spec_json({{"prompt", "hi"}, {"dials", {"motion:1.5:hold", "other:-0.5"}}}, spec, cli::SpecPolicy::http_upload, nullptr, nullptr, true);
+  cli::parse_spec_json({{"prompt", "hi"}, {"dials", {"motion:1.5:hold", "other:-0.5"}}}, spec, cli::SpecMode::http_upload, nullptr, nullptr, true);
   require(spec.options == std::vector<std::string>{"dial=motion:1.5:hold", "dial=other:-0.5"} &&
               !check::error_of([&] {
-                 cli::parse_spec_json({{"prompt", "hi"}, {"dials", {"../evil:1.0"}}}, evil, cli::SpecPolicy::http_upload, nullptr, nullptr, true);
+                 cli::parse_spec_json({{"prompt", "hi"}, {"dials", {"../evil:1.0"}}}, evil, cli::SpecMode::http_upload, nullptr, nullptr, true);
                }).empty(), "JSON dials array & HTTP traversal guard");
   const fs::path h3_dial = dir / "h3_dial.safetensors";
   write_st(h3_dial, model::k_dial_shift_names[0], ramp(model::hidden, 0.f, 0.001f));

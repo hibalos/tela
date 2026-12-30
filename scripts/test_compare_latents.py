@@ -101,7 +101,7 @@ class CompareLatentsTest(unittest.TestCase):
         audio = _gauss_vec(self.rng, 32 * 2 * 8)
         text = _gauss_vec(self.rng, 12 * 64)
         cond_video = _gauss_vec(self.rng, 6 * 96)
-        cond_audio: list[float] = []
+        cond_audio = _gauss_vec(self.rng, 2 * 32)
 
         before = self._write(
             "before.safetensors",
@@ -110,7 +110,7 @@ class CompareLatentsTest(unittest.TestCase):
                 "audio": ("F32", [32, 2, 8], audio),
                 "text": ("BF16", [12, 64], text),
                 "cond_video": ("F32", [6, 96], cond_video),
-                "cond_audio": ("F32", [0, 32], cond_audio),
+                "cond_audio": ("F32", [2, 32], cond_audio),
             },
             meta={"format": "tela_av_latent_v1"},
         )
@@ -121,7 +121,7 @@ class CompareLatentsTest(unittest.TestCase):
                 "audio": ("F32", [32, 2, 8], list(audio)),
                 "text": ("BF16", [12, 64], list(text)),
                 "cond_video": ("F32", [6, 96], list(cond_video)),
-                "cond_audio": ("F32", [0, 32], list(cond_audio)),
+                "cond_audio": ("F32", [2, 32], list(cond_audio)),
             },
             meta={"format": "tela_av_latent_v1"},
         )
@@ -136,8 +136,7 @@ class CompareLatentsTest(unittest.TestCase):
             self.assertEqual(by_name[name]["rmse"], 0.0)
             self.assertEqual(by_name[name]["rel_l2"], 0.0)
             self.assertEqual(by_name[name]["global_cos"], 1.0)
-        self.assertEqual(by_name["text"]["min_row_cos"], 1.0)
-        self.assertIsNone(by_name["video"]["min_row_cos"])
+            self.assertEqual(by_name[name]["min_row_cos"], 1.0)
 
     def test_exact_fails_on_single_ulp_change(self) -> None:
         video = [1.0] * (24 * 1 * 2 * 2)
@@ -264,6 +263,34 @@ class CompareLatentsTest(unittest.TestCase):
         rep = cl.compare_files(p_a, p_b, mode="exact")
         self.assertFalse(rep["passed"])
         self.assertTrue(any("non-finite" in f for f in rep["failures"]))
+
+    def test_empty_tensor_numel_zero_fails_closed(self) -> None:
+        p_a = self._write("empty_a.safetensors", {"cond_audio": ("F32", [0, 32], [])})
+        p_b = self._write("empty_b.safetensors", {"cond_audio": ("F32", [0, 32], [])})
+        for mode in ("exact", "tight", "quant"):
+            rep = cl.compare_files(p_a, p_b, mode=mode)
+            self.assertFalse(rep["passed"], f"mode={mode} must fail closed on numel=0")
+            self.assertTrue(any("empty tensor" in f for f in rep["failures"]), rep["failures"])
+
+    def test_nd_min_row_cos_detects_single_corrupted_slice_numpy_and_stdlib(self) -> None:
+        # 4D video latent [24, 2, 4, 4]: flip ONE inner row of length 4.
+        video = [1.0 + 0.01 * (i % 13) for i in range(24 * 2 * 4 * 4)]
+        bad_video = list(video)
+        for c in range(4):
+            bad_video[4 + c] = -bad_video[4 + c]
+        p_a = self._write("nd_a.safetensors", {"video": ("F32", [24, 2, 4, 4], video)})
+        p_b = self._write("nd_b.safetensors", {"video": ("F32", [24, 2, 4, 4], bad_video)})
+
+        rep_np = cl.compare_files(p_a, p_b, mode="quant", threshold_overrides={"max_abs": 10.0, "rmse": 10.0, "rel_l2": 10.0, "global_cos": 0.5})
+        self.assertFalse(rep_np["passed"])
+        self.assertAlmostEqual(float(rep_np["tensors"][0]["min_row_cos"]), -1.0, places=6)
+        self.assertTrue(any("min_row_cos" in f for f in rep_np["failures"]), rep_np["failures"])
+
+        with mock.patch.object(cl, "np", None):
+            rep_py = cl.compare_files(p_a, p_b, mode="quant", threshold_overrides={"max_abs": 10.0, "rmse": 10.0, "rel_l2": 10.0, "global_cos": 0.5})
+        self.assertFalse(rep_py["passed"])
+        self.assertAlmostEqual(float(rep_py["tensors"][0]["min_row_cos"]), -1.0, places=6)
+        self.assertTrue(any("min_row_cos" in f for f in rep_py["failures"]), rep_py["failures"])
 
     def test_cli_json_out_and_exit_codes(self) -> None:
         arr = _gauss_vec(self.rng, 24 * 1 * 2 * 2)

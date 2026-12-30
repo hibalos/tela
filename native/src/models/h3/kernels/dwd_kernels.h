@@ -32,7 +32,7 @@ inline constexpr float k_rope_theta = 100.f;
 inline constexpr float k_dit_norm_eps = 1e-5f;
 inline constexpr float k_dec_eps = 1e-5f;
 
-struct WindowDesc {
+struct WindowSpec {
   int q_off;
   int q_len;
   int k_off;
@@ -54,7 +54,7 @@ void split_rms_rope_qkv(const __nv_bfloat16* qkv, const float2* rope, int rows,
 
 void indexed_attend(const __nv_bfloat16* q_ring, const __nv_bfloat16* k_ring,
                     const __nv_bfloat16* v_ring, const int* q_idx, const int* k_idx,
-                    const WindowDesc* descs, const int* tile_win, const int* tile_q0,
+                    const WindowSpec* descs, const int* tile_win, const int* tile_q0,
                     int total_tiles, __nv_bfloat16* out_ring, cudaStream_t stream);
 
 void unpatchify_rgb(const __nv_bfloat16* patches, int n_lat, int h, int w, int pt,

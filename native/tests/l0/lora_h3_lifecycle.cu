@@ -1,7 +1,7 @@
 #include "common/test_support.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
-#include "core/safetensors.h"
+#include "core/safetensors_cuda.h"
 #include "kernels/linear/blas.h"
 #include "lora/lora.h"
 #include "common/lora_oracle.h"

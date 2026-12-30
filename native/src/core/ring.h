@@ -3,21 +3,19 @@
 #include "core/admission.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
+#include "core/ring_feeder.h"
 
 #include <cuda_runtime.h>
 
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -26,154 +24,30 @@ namespace tela {
 namespace cuda {
 
 inline constexpr std::size_t k_pin_slice_bytes = std::size_t(2) << 30;
-inline constexpr std::size_t k_pin_max_slices = 16;
+inline constexpr std::size_t k_pin_max_slices = 256;
 
 struct PinSlice { std::size_t offset_bytes = 0, bytes = 0; };
+
+using HostRangeEmitFn = std::function<void(std::size_t offset_bytes, std::size_t bytes)>;
 
 std::vector<PinSlice> plan_pin_slices(std::size_t total_bytes, std::size_t page_bytes,
                                       std::size_t slice_bytes = k_pin_slice_bytes,
                                       std::size_t max_slices = k_pin_max_slices);
 
+void split_registered_host_range(std::size_t offset_bytes, std::size_t bytes, bool is_pinned,
+                                 std::size_t pin_offset_bytes, std::size_t pin_bytes,
+                                 std::span<const PinSlice> slices, const HostRangeEmitFn& emit);
+
 struct SlicedPinnedHost {
   static bool register_slices(std::byte* base, std::size_t span_bytes, unsigned flags,
-                              std::vector<PinSlice>& out_slices, std::vector<void*>* out_dev_ptrs = nullptr) noexcept;
+                              std::vector<PinSlice>& out_slices, std::vector<void*>* out_dev_ptrs = nullptr,
+                              std::size_t slice_bytes = k_pin_slice_bytes) noexcept;
   static void unregister_slices(std::byte* base, std::vector<PinSlice>& slices) noexcept;
 };
 
 }  // namespace cuda
 
 class PinnedUploader;
-
-struct RingWindow {
-  int count = 0;
-  int slots = 0;
-  int issued = 0;
-  int released = 0;
-
-  int slot_of(int piece) const noexcept { return piece % slots; }
-  bool can_issue() const noexcept { return issued < count && issued < released + slots; }
-  int next_issue() noexcept { return issued++; }
-  void check_acquire_range(int piece) const {
-    if (piece < 0 || piece >= count)
-      throw std::out_of_range("Ring::acquire: no piece " + std::to_string(piece));
-  }
-  void check_acquired(int piece) const {
-    if (piece >= issued)
-      throw std::logic_error("Ring::acquire: piece " + std::to_string(piece) + " waits for piece " +
-                             std::to_string(piece - slots) + " to be released");
-  }
-  void check_release(int piece) const {
-    if (piece != released)
-      throw std::logic_error("Ring::release: pieces are released in order, expected " + std::to_string(released));
-  }
-};
-
-class RingFeeder {
- public:
-  using UploadFn = std::function<void(int)>;
-  using OnErrorFn = std::function<void()>;
-
-  RingFeeder(int count, int slots, UploadFn upload, OnErrorFn on_error = {})
-      : count_(count), slots_(slots), upload_(std::move(upload)), on_error_(std::move(on_error)) {
-    thread_ = std::thread([this] { loop(); });
-  }
-  ~RingFeeder() noexcept { stop(); }
-  RingFeeder(const RingFeeder&) = delete;
-  RingFeeder& operator=(const RingFeeder&) = delete;
-
-  void prefetch() {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      active_ = true;
-    }
-    cv_feeder_.notify_one();
-  }
-
-  void wait_issued(int piece) {
-    std::unique_lock<std::mutex> lock(mu_);
-    if (!active_) {
-      active_ = true;
-      cv_feeder_.notify_one();
-    }
-    cv_main_.wait(lock, [&] { return issued_ > piece || error_ != nullptr || stop_; });
-    if (error_) std::rethrow_exception(error_);
-  }
-
-  void notify_released(int released, bool rethrow_error) {
-    std::exception_ptr err;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      released_ = released;
-      if (rethrow_error) err = error_;
-    }
-    cv_feeder_.notify_one();
-    if (err) std::rethrow_exception(err);
-  }
-
-  void stop() noexcept {
-    if (!thread_.joinable()) return;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      stop_ = true;
-    }
-    cv_feeder_.notify_all();
-    thread_.join();
-  }
-
-  bool had_activity() const noexcept {
-    std::lock_guard<std::mutex> lock(mu_);
-    return issued_ > 0 || active_;
-  }
-
- private:
-  void loop() noexcept {
-    try {
-      for (;;) {
-        int piece = -1;
-        {
-          std::unique_lock<std::mutex> lock(mu_);
-          cv_feeder_.wait(lock, [&] {
-            return stop_ || (active_ && issued_ < count_ && issued_ < released_ + slots_);
-          });
-          if (stop_ || issued_ >= count_) return;
-          piece = issued_;
-        }
-        upload_(piece);
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          ++issued_;
-        }
-        cv_main_.notify_all();
-      }
-    } catch (...) {
-      if (on_error_) {
-        try {
-          on_error_();
-        } catch (...) {
-        }
-      }
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        error_ = std::current_exception();
-      }
-      cv_main_.notify_all();
-    }
-  }
-
-  int count_ = 0;
-  int slots_ = 0;
-  UploadFn upload_;
-  OnErrorFn on_error_;
-  mutable std::mutex mu_;
-  std::condition_variable cv_feeder_;
-  std::condition_variable cv_main_;
-  std::thread thread_;
-  int issued_ = 0;
-  int released_ = 0;
-  bool active_ = false;
-  bool stop_ = false;
-  std::exception_ptr error_;
-};
 
 struct Copy {
   const std::byte* host = nullptr;
@@ -207,8 +81,11 @@ class Pinned {
   void commit(std::size_t offset_bytes, std::size_t bytes);
   void decommit(std::size_t offset_bytes, std::size_t bytes) noexcept;
   bool pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes = 0,
-           const char* perf_key = "host_pin_pageable");
+           const char* perf_key = "host_pin_pageable",
+           std::size_t slice_bytes = cuda::k_pin_slice_bytes);
   void unpin() noexcept;
+  void append_copies(std::size_t offset_bytes, std::size_t dst_offset_bytes, std::size_t bytes,
+                     std::vector<Copy>& out) const;
 
   std::byte* data() const noexcept { return data_; }
   std::size_t size() const noexcept { return size_; }
@@ -217,6 +94,7 @@ class Pinned {
   std::size_t pinned_offset() const noexcept {
     return pinned_base_ ? std::size_t(pinned_base_ - data_) : 0;
   }
+  std::span<const cuda::PinSlice> pinned_slices() const noexcept { return pinned_slices_; }
 
  private:
   struct UnpinnedTag {};
@@ -323,6 +201,7 @@ class Ring {
   Ring& operator=(const Ring&) = delete;
   const std::byte* slot(int piece) const { return device_ + std::size_t(window_.slot_of(piece)) * pieces_.slot_bytes; }
   void prefetch();
+  void reset(cudaStream_t compute);
   const std::byte* acquire(int piece);
   [[nodiscard]] Guard lease(int piece) { return Guard(this, piece, acquire(piece)); }
   [[nodiscard]] DualGuard lease_pair(int p0, int p1) {
@@ -341,9 +220,11 @@ class Ring {
   std::vector<gpu::Event> copied_, freed_;
   std::vector<std::uint8_t> pending_release_;
   gpu::Stream copy_;
+  gpu::Event start_;
   std::exception_ptr issue_error_;
   int dev_ = 0;
   bool copy_dirty_ = false;
+  bool uploader_used_ = false;
   std::unique_ptr<RingFeeder> feeder_;
   void upload_piece(int piece);
   void issue();

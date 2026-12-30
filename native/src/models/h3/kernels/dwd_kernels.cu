@@ -125,7 +125,7 @@ __global__ void split_rms_rope_qkv_kernel(const __nv_bfloat16* __restrict__ qkv,
 __global__ void __launch_bounds__(128, 2)
 indexed_attn_kernel(const __nv_bfloat16* __restrict__ q_ring, const __nv_bfloat16* __restrict__ k_ring,
                     const __nv_bfloat16* __restrict__ v_ring, const int* __restrict__ q_idx,
-                    const int* __restrict__ k_idx, const WindowDesc* __restrict__ descs,
+                    const int* __restrict__ k_idx, const WindowSpec* __restrict__ descs,
                     const int* __restrict__ tile_win, const int* __restrict__ tile_q0, int total_tiles,
                     __nv_bfloat16* __restrict__ out_ring) {
   namespace ptx = tela::attn::ptx;
@@ -138,7 +138,7 @@ indexed_attn_kernel(const __nv_bfloat16* __restrict__ q_ring, const __nv_bfloat1
   const int tile = blockIdx.x, head = blockIdx.y;
   if (tile >= total_tiles) return;
 
-  const WindowDesc desc = descs[tile_win[tile]];
+  const WindowSpec desc = descs[tile_win[tile]];
   const int q0 = tile_q0[tile];
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
@@ -335,7 +335,7 @@ void split_rms_rope_qkv(const __nv_bfloat16* qkv, const float2* rope, int rows,
 
 void indexed_attend(const __nv_bfloat16* q_ring, const __nv_bfloat16* k_ring,
                     const __nv_bfloat16* v_ring, const int* q_idx, const int* k_idx,
-                    const WindowDesc* descs, const int* tile_win, const int* tile_q0,
+                    const WindowSpec* descs, const int* tile_win, const int* tile_q0,
                     int total_tiles, __nv_bfloat16* out_ring, cudaStream_t stream) {
   if (total_tiles <= 0) return;
   indexed_attn_kernel<<<dim3(total_tiles, k_heads), 128, 0, stream>>>(

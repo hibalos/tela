@@ -223,12 +223,14 @@ int main() {
 
     {
       const auto cfg = text_encoder::Config::qwen3vl_32b();
-      const text::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), model::prompt_format::added_tokens());
+      const seppia::text::Tokenizer tok =
+          text_encoder::load_tokenizer_dir(check::repo("native/assets/qwen2-tokenizer"),
+                                           model::prompt_format::added_tokens());
       const text_encoder::Picture pic{nullptr, 512, 512, {}};
       const text_encoder::Tokens t_video = model::prompt_format::format_sheets(tok, pic, cfg);
       const text_encoder::Tokens t_image = model::prompt_format::format_sheets(tok, pic, cfg, "Picture %d: ");
-      const std::vector<std::int32_t> want_video = tok.encode("<Picture 1>: ");
-      const std::vector<std::int32_t> want_image = tok.encode("Picture 1: ");
+      const std::vector<std::int32_t> want_video = tok.encode("<Picture 1>: ", true);
+      const std::vector<std::int32_t> want_image = tok.encode("Picture 1: ", true);
       require(want_video != want_image, "video and image picture prefixes must tokenize differently");
       require(std::equal(want_video.begin(), want_video.end(), t_video.ids.begin()), "default prefix is <Picture 1>: ");
       require(std::equal(want_image.begin(), want_image.end(), t_image.ids.begin()), "H3-Image prefix is Picture 1: ");
@@ -296,9 +298,10 @@ int main() {
 
       const check::ScratchDir tmp("pdd_omni_st");
       const fs::path p = tmp.dir / "omni_32bin.safetensors";
-      const std::vector<float> zeros(std::size_t(32) * model::video_in, 0.f);
+      const std::size_t adaln_elems = std::size_t(model::curve_rows) * model::curve_dim;
+      const std::vector<float> zeros(std::max(std::size_t(32) * model::video_in, adaln_elems), 0.f);
       const std::vector<TensorSpec> specs = {
-          {"adaln_t_table", "F32", {4}, 4 * sizeof(float)},
+          {"adaln_t_table", "F32", {model::curve_rows, model::curve_dim}, adaln_elems * sizeof(float)},
           {"audio_patch_proj.weight", "F32", {1}, sizeof(float)},
           {"final_layer.video_out.weight", "F32", {32 * model::video_in, 1}, std::size_t(32) * model::video_in * sizeof(float)},
           {"final_layer.audio_out.weight", "F32", {32 * model::audio_in, 1}, std::size_t(32) * model::audio_in * sizeof(float)},

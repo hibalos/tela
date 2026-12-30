@@ -1,6 +1,6 @@
 #include "common/test_support.h"
 
-#include "render_spec.h"
+#include "spec/render_spec.h"
 #include "core/spill_file.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -57,7 +57,7 @@ void test_http_bare_asset_security_and_serve_policy() {
   // Valid bare upscaler + bare vae + modifiers passes HTTP policy
   cli::apply_spec_field(spec, "upscaler",
                         "seedvr2_3b_int8_convrot.safetensors:x2:vae=seedvr2_ema_vae_fp16.safetensors:color-fix=lab",
-                        cli::SpecPolicy::http_upload);
+                        cli::SpecMode::http_upload);
   require(!spec.options.empty(), "bare upscaler accepted over HTTP");
 
   // Traversal attacks rejected over HTTP
@@ -70,7 +70,7 @@ void test_http_bare_asset_security_and_serve_policy() {
            R"(C:evil.safetensors:x2)",
        }) {
     cli::RenderSpec s2;
-    require(!error_of([&] { cli::apply_spec_field(s2, "upscaler", bad, cli::SpecPolicy::http_upload); }).empty(),
+    require(!error_of([&] { cli::apply_spec_field(s2, "upscaler", bad, cli::SpecMode::http_upload); }).empty(),
             "HTTP traversal rejected: " + std::string(bad));
   }
 
@@ -83,7 +83,7 @@ void test_http_bare_asset_security_and_serve_policy() {
     std::fwrite(txt, 1, std::strlen(txt), fp);
     std::fclose(fp);
   }
-  cli::ServeOptionPolicy pol;
+  cli::ServeOptionConfig pol;
   const std::vector<std::string> up_opts = {"upscaler=seedvr2:x2"};
   cli::partition_startup_options(up_opts, pol, fake_preset);
   require(pol.default_preset_options.empty(), "standalone upscaler suppresses default_preset");

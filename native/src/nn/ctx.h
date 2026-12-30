@@ -46,6 +46,7 @@ struct Ctx {
   cudaStream_t stream = nullptr;
   Tap tap{};
   bool record_perf = false;
+  const float* sigma_dev = nullptr;
 
   Ctx() = default;
   Ctx(Bump b, std::size_t peak, cudaStream_t s, Tap t, bool perf) noexcept

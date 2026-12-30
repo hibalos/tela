@@ -6,7 +6,7 @@
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
-#include "core/spill_file.h"
+#include "core/spill_file_cuda.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -15,7 +15,8 @@
 #include "tela/engine.h"
 #include "preview.h"
 #include "serve.h"
-#include "serve/preview.h"
+#include "serve/http.h"
+#include "serve_cuda.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -638,29 +639,28 @@ struct StubBackendState {
   std::atomic<int> free_calls{0};
 };
 
-cli::RenderBackend make_stub_backend(const fs::path& root_dir, StubBackendState& st) {
-  cli::RenderBackend backend;
+serve::RenderBackend make_stub_backend(const fs::path& root_dir, StubBackendState& st) {
+  serve::RenderBackend backend;
   backend.gpu_name = "TSan-CPU";
   backend.default_model = "default_h3.safetensors";
   backend.models_dir = root_dir;
   backend.model_roots = {{root_dir, "test"}};
-  backend.work_dir = root_dir / "work";
-  backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{8192, 16384}; };
+  backend.vram_info = [] { return serve::VramInfo{8192, 16384}; };
   backend.free_vram = [&] {
     st.free_calls.fetch_add(1, std::memory_order_relaxed);
-    return std::pair<std::uint64_t, std::uint64_t>{12288, 16384};
+    return serve::VramInfo{12288, 16384};
   };
-  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const serve::RenderContext& ctx) -> cli::RenderResult {
     const int id = st.render_calls.fetch_add(1, std::memory_order_relaxed);
     if (job.frames > 1) {
-      if (on_progress) on_progress(25);
+      if (ctx.on_progress) ctx.on_progress(25);
       if (job.prompt == "hold me") {
         std::unique_lock<std::mutex> lk(st.gate_mu);
         st.video_started = true;
         st.gate_cv.notify_all();
         st.gate_cv.wait(lk, [&] { return !st.hold_video; });
       }
-      if (on_progress) on_progress(80);
+      if (ctx.on_progress) ctx.on_progress(80);
     }
     const std::string payload = "TELA_TSAN_MEDIA_" + std::to_string(id);
     std::vector<std::byte> bytes(payload.size());
@@ -738,13 +738,17 @@ void test_http_serve_tcp_stress() {
   write_stub_h3_safetensors(diff_dir / "default_h3.safetensors");
 
   StubBackendState st;
-  cli::HttpServer server(make_stub_backend(tmp.dir, st), "127.0.0.1", 0, 32);
+  serve::ServerOptions srv_opts;
+  srv_opts.work_dir = tmp.dir / "work";
+  srv_opts.max_video_jobs = cli::k_max_video_jobs;
+  serve::Server server(make_stub_backend(tmp.dir, st), std::move(srv_opts));
+  server.start();
   const int port = server.port();
-  require(port > 0, "HttpServer bound ephemeral port");
+  require(port > 0, "Server bound ephemeral port");
 
   std::thread server_thread([&] { server.run(); });
   struct ServerGuard {
-    cli::HttpServer& srv;
+    serve::Server& srv;
     std::thread& th;
     StubBackendState& st;
     ~ServerGuard() noexcept {
@@ -1120,13 +1124,10 @@ void test_serve_idle_unload_tsan_stress() {
   std::mutex free_mu;
   std::condition_variable free_cv;
 
-  cli::RenderBackend backend;
+  serve::RenderBackend backend;
   backend.gpu_name = "TSan-Idle";
   backend.default_model = "default_h3.safetensors";
-  backend.work_dir = tmp.dir / "work";
-  backend.start_free = true;
-  backend.idle_unload_ms = 20;
-  backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{12288, 16384}; };
+  backend.vram_info = [] { return serve::VramInfo{12288, 16384}; };
   backend.free_vram = [&] {
     if (active_frees.fetch_add(1, std::memory_order_acq_rel) != 0)
       overlapped_free.store(true, std::memory_order_release);
@@ -1137,11 +1138,11 @@ void test_serve_idle_unload_tsan_stress() {
       std::lock_guard<std::mutex> lk(free_mu);
     }
     free_cv.notify_all();
-    return std::pair<std::uint64_t, std::uint64_t>{16384, 16384};
+    return serve::VramInfo{16384, 16384};
   };
-  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const serve::RenderContext& ctx) -> cli::RenderResult {
     const int n = render_calls.fetch_add(1, std::memory_order_acq_rel);
-    if (on_progress) on_progress(50);
+    if (ctx.on_progress) ctx.on_progress(50);
     const std::string payload = "IDLE_TSAN_" + std::to_string(n);
     std::vector<std::byte> bytes(payload.size());
     std::memcpy(bytes.data(), payload.data(), payload.size());
@@ -1150,7 +1151,11 @@ void test_serve_idle_unload_tsan_stress() {
                              job.frames > 0 ? job.frames : 1, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  serve::ServerOptions idle_opts;
+  idle_opts.work_dir = tmp.dir / "work";
+  idle_opts.start_free = true;
+  idle_opts.idle_unload_ms = 20;
+  serve::Server server(std::move(backend), std::move(idle_opts));
   server.start();
   const int port = server.port();
 
@@ -1214,13 +1219,11 @@ void test_serve_live_preview_tsan_stress() {
   bool readers_done = false;
   std::atomic<int> preview_hits{0};
 
-  cli::RenderBackend backend;
+  serve::RenderBackend backend;
   backend.gpu_name = "TSan-Preview";
   backend.default_model = "default_h3.safetensors";
-  backend.work_dir = tmp.dir / "work";
-  backend.render_with_preview = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress,
-                                    const cli::PreviewFn& on_preview) -> cli::RenderResult {
-    cli::ServePreviewCapture cap(on_preview, 128);
+  backend.render = [&](const cli::RenderSpec& job, const serve::RenderContext& ctx) -> cli::RenderResult {
+    cli::ServePreviewCapture cap(ctx.on_preview, 128);
     constexpr int H = 4, W = 4, T = 2;
     std::vector<float> z(std::size_t(cli::k_latent_rgb_channels) * T * H * W, 0.25f);
     std::vector<std::uint8_t> rgb(32 * 32 * 3, 140);
@@ -1237,7 +1240,7 @@ void test_serve_live_preview_tsan_stress() {
     gate_cv.notify_all();
 
     for (int step = 0; step < 24; ++step) {
-      if (on_progress) on_progress(18 + step * 2);
+      if (ctx.on_progress) ctx.on_progress(18 + step * 2);
       tela_progress_event ev = start_ev;
       ev.stage = TELA_STAGE_STEP_X0;
       ev.step = step, ev.steps = 24;
@@ -1260,7 +1263,9 @@ void test_serve_live_preview_tsan_stress() {
     return cli::RenderResult{job.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  serve::ServerOptions prev_opts;
+  prev_opts.work_dir = tmp.dir / "work";
+  serve::Server server(std::move(backend), std::move(prev_opts));
   server.start();
   const int port = server.port();
 
@@ -1439,6 +1444,77 @@ void test_av_latent_and_decode_cpu_stress() {
   });
 }
 
+void test_serve_loader_signal_race_tsan() {
+  TempDir tmp("serve_loader_signal_race");
+  constexpr int k_iters = 24;
+
+  for (int i = 0; i < k_iters; ++i) {
+    serve::RenderBackend backend;
+    backend.default_model = "tsan-race";
+    serve::ServerOptions opts;
+    opts.work_dir = tmp.dir / ("throw_" + std::to_string(i));
+    opts.reactor_shards = 1;
+    opts.parse_threads = 1;
+    opts.io_threads = 1;
+    opts.initially_ready = false;
+
+    serve::Server server(std::move(backend), std::move(opts));
+    server.start();
+    seppia::os::SignalWaiter signals;
+    std::barrier gate(2);
+
+    std::thread sig_thr([&] {
+      gate.arrive_and_wait();
+      signals.trigger();
+    });
+    const std::string err = check::error_of([&] {
+      cli::run_with_loader(
+          server, signals,
+          [&] {
+            gate.arrive_and_wait();
+            throw std::runtime_error("simulated startup loader failure");
+          },
+          5);
+    });
+    sig_thr.join();
+    require(err.find("simulated startup loader failure") != std::string::npos,
+            "run_with_loader propagates throwing loader error without race under SIGINT");
+  }
+
+  for (int i = 0; i < k_iters; ++i) {
+    serve::RenderBackend backend;
+    backend.default_model = "tsan-race";
+    serve::ServerOptions opts;
+    opts.work_dir = tmp.dir / ("ok_" + std::to_string(i));
+    opts.reactor_shards = 1;
+    opts.parse_threads = 1;
+    opts.io_threads = 1;
+    opts.initially_ready = false;
+
+    serve::Server server(std::move(backend), std::move(opts));
+    server.start();
+    seppia::os::SignalWaiter signals;
+    std::barrier gate(2);
+    std::atomic<bool> loaded{false};
+
+    std::thread sig_thr([&] {
+      gate.arrive_and_wait();
+      signals.trigger();
+    });
+    cli::run_with_loader(
+        server, signals,
+        [&] {
+          gate.arrive_and_wait();
+          server.set_ready(true);
+          loaded.store(true, std::memory_order_release);
+        },
+        5);
+    sig_thr.join();
+    require(loaded.load(std::memory_order_acquire),
+            "run_with_loader joins succeeding loader cleanly under concurrent SIGINT");
+  }
+}
+
 }
 
 int main() {
@@ -1453,6 +1529,7 @@ int main() {
     test_http_serve_tcp_stress();
     test_serve_idle_unload_tsan_stress();
     test_serve_live_preview_tsan_stress();
+    test_serve_loader_signal_race_tsan();
     test_concurrent_shared_mapped_file_read_direct();
     test_concurrent_ram_budget_and_mem_info();
     test_concurrent_session_dirs_unique();

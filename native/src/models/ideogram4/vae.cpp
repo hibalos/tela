@@ -6,6 +6,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
+#include "core/safetensors_cuda.h"
 #include "kernels/conv/conv3d_bf16.h"
 #include "models/common/tile.h"
 #include "core/capacity.h"

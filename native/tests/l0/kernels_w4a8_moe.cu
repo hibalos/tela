@@ -283,7 +283,7 @@ std::pair<int, double> verify_route_and_combine(Rng& rng, const tela::kernels::m
   require(route_counts == ref_counts, std::string(tag) + ": route counts mismatch");
   const auto tiles_n = test_gpu::download_vec<std::int32_t>(work.tiles_n, 1)[0];
   require(tiles_n > 0 && tiles_n <= work.max_tiles, std::string(tag) + ": invalid tiles_n");
-  const auto tiles = test_gpu::download_vec<moe::TileDesc>(work.tiles, static_cast<std::size_t>(tiles_n));
+  const auto tiles = test_gpu::download_vec<moe::TileSpec>(work.tiles, static_cast<std::size_t>(tiles_n));
   const auto pair_tok = test_gpu::download_vec<std::int32_t>(work.pair_token, sz(tokens, top_k));
   const auto pair_dst = test_gpu::download_vec<std::int32_t>(work.pair_dst, sz(tokens, top_k));
   const int expected_tr = moe::tile_rows(tokens);
@@ -291,7 +291,7 @@ std::pair<int, double> verify_route_and_combine(Rng& rng, const tela::kernels::m
   int total_covered = 0;
   for (const auto& td : tiles) {
     require(td.expert >= 0 && td.expert < experts && td.pairs > 0 && td.pairs <= expected_tr,
-            std::string(tag) + ": bad TileDesc");
+            std::string(tag) + ": bad TileSpec");
     for (int i = 0; i < td.pairs; ++i) {
       const int p = td.pair_begin + i;
       const int dst = pair_dst[p];

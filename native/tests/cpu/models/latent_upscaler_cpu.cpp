@@ -18,7 +18,7 @@
 #include "models/h3/pipeline/internal.h"
 #include "models/h3/stages.h"
 #include "output_name.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -158,16 +158,16 @@ void test_option_grammar_and_colon_splitter() {
 
 void test_validation_guards_and_http_policy() {
   const auto* stop_def = engine::find_option("stop-after-step", &models::h3::family());
-  require(stop_def != nullptr && stop_def->http == engine::HttpPolicy::deny &&
+  require(stop_def != nullptr && stop_def->http == engine::HttpMode::deny &&
               stop_def->role == engine::OptionRole::latent_only,
           "stop-after-step policy and role");
   const auto* dec_def = engine::find_option("decode");
-  require(dec_def != nullptr && dec_def->http == engine::HttpPolicy::deny, "decode HttpPolicy::deny");
+  require(dec_def != nullptr && dec_def->http == engine::HttpMode::deny, "decode HttpMode::deny");
   const auto* lu_def = engine::find_option("latent-upscaler", &models::h3::family());
-  require(lu_def != nullptr && lu_def->http == engine::HttpPolicy::bare_model_id && lu_def->allow_colon_suffix,
+  require(lu_def != nullptr && lu_def->http == engine::HttpMode::bare_model_id && lu_def->allow_colon_suffix,
           "latent-upscaler bare_model_id + colon suffix");
   const auto* res_def = engine::find_option("resume-step", &models::h3::family());
-  require(res_def != nullptr && res_def->http == engine::HttpPolicy::allow, "resume-step HttpPolicy::allow");
+  require(res_def != nullptr && res_def->http == engine::HttpMode::allow, "resume-step HttpMode::allow");
 
   auto check_err = [](std::initializer_list<std::string_view> pairs, const char* label) {
     const std::vector<std::string_view> v(pairs);
@@ -1328,13 +1328,13 @@ void test_unified_refine_modifiers_same_size_and_sampler() {
     const nlohmann::json ok_body = {{"prompt", "hi"},
                                     {"latent-upscaler", "none:denoise=0.3:steps=4:sampler=euler"}};
     require(error_of([&] {
-              cli::parse_spec_json(ok_body, http_spec, cli::SpecPolicy::http_upload, &models::h3::family());
+              cli::parse_spec_json(ok_body, http_spec, cli::SpecMode::http_upload, &models::h3::family());
             }).empty(),
             "HTTP bare_model_id accepts none:denoise=0.3:steps=4:sampler=euler");
     cli::RenderSpec bad_http;
     const nlohmann::json deny_body = {{"prompt", "hi"}, {"stop-preview", "on"}};
     require(!error_of([&] {
-              cli::parse_spec_json(deny_body, bad_http, cli::SpecPolicy::http_upload, &models::h3::family());
+              cli::parse_spec_json(deny_body, bad_http, cli::SpecMode::http_upload, &models::h3::family());
             }).empty(),
             "HTTP policy denies stop-preview");
   }

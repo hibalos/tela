@@ -15,8 +15,8 @@
 #include "core/parse.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
-#include "core/safetensors.h"
-#include "core/spill_file.h"
+#include "core/safetensors_cuda.h"
+#include "core/spill_file_cuda.h"
 #include "gpu/memory_plan.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
@@ -1532,15 +1532,15 @@ std::size_t FastDecoder::host_bytes(const std::filesystem::path& checkpoint) {
 }
 
 std::size_t FastDecoder::scratch_bytes(const std::filesystem::path& checkpoint, int t, int h, int w,
-                                       std::size_t vram_budget) {
+                                       std::size_t vram_budget, std::size_t owned_bytes) {
   if (t <= 0 || h <= 0 || w <= 0) throw std::invalid_argument("FastDecoder::scratch_bytes: invalid dims");
   const FastHeaderInfo info = cached_fast_header(checkpoint);
   const bool still = (t == 1);
   const int t_eff = still ? info.cfg.block : t;
   const FastGeometry geo = FastGeometry::build(t_eff, h, w, info.cfg.window, info.cfg.block, info.cfg.time_shift,
                                                info.cfg.num_registers + 1, k_fast_ring, k_fast_max_windows);
-  return select_fast_plan(info.cfg, geo, info.static_bytes, info.slot_bytes, usable_decode_budget(vram_budget),
-                          still, false)
+  return select_fast_plan(info.cfg, geo, info.static_bytes, info.slot_bytes,
+                          usable_decode_budget(vram_budget, owned_bytes), still, false)
       .bytes;
 }
 
@@ -1571,7 +1571,7 @@ std::string FastDecoder::label() const {
   return std::format("{} {}L {}", arch, impl_->cfg.num_layers, prec);
 }
 
-std::size_t FastDecoder::scratch_bytes(int t, int h, int w) const {
+std::size_t FastDecoder::scratch_bytes(int t, int h, int w, std::size_t owned_bytes) const {
   if (t <= 0 || h <= 0 || w <= 0) throw std::invalid_argument("FastDecoder::scratch_bytes: invalid dims");
   const bool still = (t == 1);
   const int t_eff = still ? impl_->cfg.block : t;
@@ -1579,7 +1579,7 @@ std::size_t FastDecoder::scratch_bytes(int t, int h, int w) const {
                                                impl_->cfg.time_shift, impl_->cfg.num_registers + 1, k_fast_ring,
                                                k_fast_max_windows);
   return select_fast_plan(impl_->cfg, geo, impl_->static_bytes, impl_->slot_bytes,
-                          usable_decode_budget(impl_->vram_budget_bytes), still, false)
+                          usable_decode_budget(impl_->vram_budget_bytes, owned_bytes), still, false)
       .bytes;
 }
 

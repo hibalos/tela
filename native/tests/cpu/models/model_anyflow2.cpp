@@ -141,7 +141,7 @@ void test_basis_math_oracle() {
 void test_policy_prefixes_and_guards() {
   const check::ScratchDir tmp("anyflow2_policy");
   const auto linears = model::linears();
-  const lora::KeyPolicy pol = model::lora_policy();
+  const lora::KeyOps pol = model::lora_policy();
   const int inner = model::heads * model::head_dim;
 
   for (auto [raw, dst, off, swap] : std::array<std::tuple<std::string_view, std::string_view, int, bool>, 4>{{
@@ -200,6 +200,22 @@ void test_policy_prefixes_and_guards() {
            {ckpt_both, {}, {}, "both PDD"}, {ckpt_va, {{af_no_aud, 1.f}}, {}, "audio_proj_out.basis_proj"},
            {ckpt_va, {{af_va, std::numeric_limits<float>::quiet_NaN()}}, {}, "non-finite"}})
     require(fails([&] { model::validate_head_compat(ckpt, loras, dwd, {}); }, needle), needle);
+  {
+    lora::File sigma_basis{.path = af_va, .strength = 1.f, .apply = lora::Apply::branch, .sigma = {0.5f, 1.f}};
+    lora::BlockMask basis_blocks;
+    basis_blocks.set(0);
+    lora::File blocked_basis{.path = af_va, .strength = 1.f, .apply = lora::Apply::fold, .blocks = basis_blocks};
+    require(fails([&] { model::validate_head_compat(ckpt_va, std::array{sigma_basis}, {}, {}); }, ":sigma="),
+            "validate_head_compat rejects sigma-gated basis-head LoRA");
+    require(fails([&] { model::validate_head_compat(ckpt_va, std::array{blocked_basis}, {}, {}); }, ":blocks="),
+            "validate_head_compat rejects block-gated basis-head LoRA");
+    const lora::Stack sigma_stack = lora::open(std::array{sigma_basis}, linears, pol);
+    require(fails([&] { (void)model::find_basis_source(sigma_stack, lora::Apply::branch, true); }, ":sigma="),
+            "find_basis_source rejects sigma-gated basis-head LoRA");
+    const lora::Stack blocked_stack = lora::open(std::array{blocked_basis}, linears, pol);
+    require(fails([&] { (void)model::find_basis_source(blocked_stack, lora::Apply::fold, true); }, ":blocks="),
+            "find_basis_source rejects block-gated basis-head LoRA");
+  }
   require(!model::find_basis_source(lora::open(std::array{lora::File{af_va, 0.f}}, linears, pol), lora::Apply::fold, true).has_value(), "strength==0");
 }
 

@@ -6,7 +6,7 @@
 #include "engine/media.h"
 #include "models/h3/pipeline.h"
 #include "output_name.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <atomic>
 #include <chrono>

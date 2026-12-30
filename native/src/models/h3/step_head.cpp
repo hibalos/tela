@@ -4,7 +4,9 @@
 #include "models/common/sampler.h"
 #include "models/h3/adaln_prune.h"
 #include "models/h3/config.h"
+#include "models/h3/dit.h"
 #include "models/h3/kernels/dit_embed.h"
+#include "models/h3/kernels/dwd_kernels.h"
 #include "models/h3/lora_policy.h"
 
 #include <nlohmann/json.hpp>
@@ -30,6 +32,14 @@ basis::Meta validate_basis(const Safetensors& st, const std::filesystem::path& p
 void fail_duplicate_basis(const std::filesystem::path& a, const std::filesystem::path& b) {
   throw std::runtime_error(std::format("conflicting AnyFlow 2.0 basis heads: {} and {} (only one active)",
                                        a.filename().string(), b.filename().string()));
+}
+
+void check_basis_lora_gates(const lora::File& file) {
+  if (file.sigma.active() || file.blocks.active) {
+    throw std::runtime_error(std::format(
+        "AnyFlow 2.0 basis-head LoRA ({}) does not support :sigma= or :blocks= gating",
+        file.path.filename().string()));
+  }
 }
 
 void check_head_conflicts(const std::filesystem::path& ckpt_path, int pdd_steps, bool ckpt_basis,
@@ -215,10 +225,18 @@ PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
 void validate_head_compat(const Safetensors& ckpt, const std::filesystem::path& checkpoint,
                           std::span<const lora::File> eff_loras, const std::filesystem::path& dwd_adapter,
                           const std::filesystem::path& overlay) {
-  if (!dwd_adapter.empty() && is_unpruned_adaln_checkpoint(ckpt)) {
-    throw std::runtime_error(std::format(
-        "{}: --dwd-adapter ({}) requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`",
-        checkpoint.filename().string(), dwd_adapter.filename().string()));
+  if (!dwd_adapter.empty()) {
+    if (is_unpruned_adaln_checkpoint(ckpt)) {
+      throw std::runtime_error(std::format(
+          "{}: --dwd-adapter ({}) requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`",
+          checkpoint.filename().string(), dwd_adapter.filename().string()));
+    }
+    const int ckpt_curve_dim = probe_checkpoint_curve_dim(ckpt, checkpoint);
+    if (ckpt_curve_dim != dwd::k_t_dim) {
+      throw std::runtime_error(std::format(
+          "{}: --dwd-adapter ({}) requires AdaLN curve rank {} but DiT checkpoint has adaln_t_table rank {}",
+          checkpoint.filename().string(), dwd_adapter.filename().string(), dwd::k_t_dim, ckpt_curve_dim));
+    }
   }
   bool has_audio = true;
   const PddConfig pdd = probe_checkpoint_pdd(ckpt, has_audio);
@@ -232,6 +250,7 @@ void validate_head_compat(const Safetensors& ckpt, const std::filesystem::path& 
     if (f.strength == 0.f) continue;
     const Safetensors st(f.path);
     if (!basis::has_any_stream(st, streams)) continue;
+    check_basis_lora_gates(f);
     (void)validate_basis(st, f.path, streams, f.strength);
     if (!basis_lora.empty()) fail_duplicate_basis(basis_lora, f.path);
     basis_lora = f.path;
@@ -254,6 +273,7 @@ std::optional<BasisSource> find_basis_source(const lora::Stack& stack, std::opti
     if (filter && f.apply != *filter) continue;
     if (!std::isfinite(f.strength)) throw std::runtime_error(f.path.string() + ": non-finite LoRA strength");
     if (f.strength == 0.f || !basis::has_any_stream(stack.maps[i], streams)) continue;
+    check_basis_lora_gates(f);
     if (found) fail_duplicate_basis(found->path, f.path);
     found = BasisSource{&stack.maps[i], f.path, f.strength};
   }

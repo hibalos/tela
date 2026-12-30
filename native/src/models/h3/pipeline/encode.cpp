@@ -40,6 +40,7 @@ struct EncodeContext {
   int prompt_frames = 0;
   bool capture_saliency = false;
   std::string_view picture_label;
+  const std::function<void()>* on_prompt_miss = nullptr;
 };
 
 struct ConditioningResult {
@@ -212,7 +213,10 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
       },
       .prepare = [&opts, &model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g, bool np, bool nsh,
                                                bool ng, bool ns, bool nkf) {
-        if (np) release_dit_pins_for_text(opts, model, codecs, ctx.stream);
+        if (np) {
+          invoke_on_prompt_miss(true, ctx.on_prompt_miss);
+          release_dit_pins_for_text(opts, model, codecs, ctx.stream);
+        }
         int pf = 0;
         for (const engine::GuideGeometry& gg : g.guides)
           pf += (ctx.prompt_frames > 0) ? std::min(gg.frames, ctx.prompt_frames) : gg.frames;
@@ -254,21 +258,24 @@ engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model
   engine::Geometry g = s.geometry;
   if (ctx.prompt_frames > 0)
     for (engine::GuideGeometry& gg : g.guides) gg.frames = std::min(gg.frames, ctx.prompt_frames);
-  if (opts.is_cache) {
-    if (std::optional<engine::Prompt> hit =
-            codecs.try_load_cached_prompt(in, g, ctx.gazes, false, ctx.picture_label, ctx.keyframes, window_index))
-      return *hit;
-  }
-  release_dit_pins_for_text(opts, model, codecs, ctx.stream);
-  ensure_vram(model, opts.device, opts.vram_budget_bytes, ctx.stream,
-              codecs.encode_scratch_bytes(g, true, false, false, false, false), std::size_t(512) << 20);
-  return codecs.encode_prompt(in, g, model.arena, ctx.stream, opts.is_cache, ctx.gazes, false, ctx.picture_label,
-                              ctx.keyframes, window_index);
+  return resolve_window_prompt(
+      opts.is_cache,
+      [&] {
+        return codecs.try_load_cached_prompt(in, g, ctx.gazes, false, ctx.picture_label, ctx.keyframes, window_index);
+      },
+      ctx.on_prompt_miss,
+      [&] {
+        release_dit_pins_for_text(opts, model, codecs, ctx.stream);
+        ensure_vram(model, opts.device, opts.vram_budget_bytes, ctx.stream,
+                    codecs.encode_scratch_bytes(g, true, false, false, false, false), std::size_t(512) << 20);
+        return codecs.encode_prompt(in, g, model.arena, ctx.stream, opts.is_cache, ctx.gazes, false, ctx.picture_label,
+                                    ctx.keyframes, window_index);
+      });
 }
 
 ConditioningResult run_conditioning(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                     engine::Cache& cache, cudaStream_t stream, RenderState& s,
-                                    engine::RenderResult& out) {
+                                    engine::RenderResult& out, const std::function<void()>* on_prompt_miss) {
   const RefTokenPlan ref_plan = plan_ref_tokens(s.geometry, opts.codec_opsd, s.wplan.is_windowed());
   ConditioningResult cond;
   cond.has_guide = ref_plan.has_guide;
@@ -290,6 +297,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
       .capture_saliency = prompt_frames == 0 && opts.codec_opsd.mode == engine::RefTokensMode::pcrg,
       .picture_label = model.weights.has_audio ? model::prompt_format::k_video_picture_label
                                                : model::prompt_format::k_image_picture_label,
+      .on_prompt_miss = on_prompt_miss,
   };
   const engine::Encoders encoders = make_encoders(opts, model, codecs, ctx);
   const engine::Cache::Result encoded =
@@ -316,7 +324,8 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
 }
 
 std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
-                                           RenderState& s, cudaStream_t stream, engine::RenderResult& out) {
+                                           RenderState& s, cudaStream_t stream, engine::RenderResult& out,
+                                           const std::function<void()>* on_prompt_miss) {
   std::vector<engine::Prompt> win_prompts;
   if (!s.eff.prompt) return win_prompts;
   const std::string_view prompt_sv(s.eff.prompt);
@@ -350,6 +359,7 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
       .capture_saliency = false,
       .picture_label = model.weights.has_audio ? model::prompt_format::k_video_picture_label
                                                : model::prompt_format::k_image_picture_label,
+      .on_prompt_miss = on_prompt_miss,
   };
   const auto sp_t0 = Clock::now();
   win_prompts.reserve(s.wplan.windows.size());
@@ -450,7 +460,8 @@ void encode_guide_clips(const model::Options& opts, model::Model& model, engine:
     }
 
     const bool from_tail = extend_uses_tail(spec, false);
-    const engine::Clip clip = engine::read_clip(spec.path, from_tail ? 0 : spec.max_frames, 24.0);
+    const engine::ClipScale extend_scale{engine::ClipScaleMode::cover, g.width, g.height, 0.0, "lanczos"};
+    const engine::Clip clip = engine::read_clip(spec.path, from_tail ? 0 : spec.max_frames, 24.0, {}, extend_scale);
     if (clip.count <= 0) throw std::runtime_error("extend: video has no frames");
     const int raw_frames = spec.max_frames > 0 ? std::min(clip.count, spec.max_frames) : clip.count;
     if (clip.width != g.width || clip.height != g.height) {
@@ -512,7 +523,8 @@ void encode_guide_clips(const model::Options& opts, model::Model& model, engine:
 void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                const engine::Encoded& encoded, bool has_guide, bool is_pcrg,
                                const engine::GazeSet* gazes, double gaze_ms, std::size_t eff_budget_bytes,
-                               cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
+                               cudaStream_t stream, RenderState& s, engine::RenderResult& out,
+                               const std::function<void()>* on_prompt_miss) {
   const auto mark = Clock::now();
   std::optional<engine::Encoded> augmented;
   const engine::Encoded* src_encoded = &encoded;
@@ -555,7 +567,8 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
   }
   if (opts.spectral.active()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
 
-  const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
+  const std::vector<engine::Prompt> win_prompts =
+      window_prompts(opts, model, codecs, s, stream, out, on_prompt_miss);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
   s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, has_guide);
@@ -606,9 +619,10 @@ namespace {
 
 void pack_request(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                   const ConditioningResult& cond, std::size_t eff_budget_bytes, cudaStream_t stream, RenderState& s,
-                  engine::RenderResult& out) {
+                  engine::RenderResult& out, const std::function<void()>* on_prompt_miss) {
   pack_request_from_encoded(opts, model, codecs, cond.source(), cond.has_guide, cond.is_pcrg,
-                            cond.gazes ? &*cond.gazes : nullptr, cond.gaze_ms, eff_budget_bytes, stream, s, out);
+                            cond.gazes ? &*cond.gazes : nullptr, cond.gaze_ms, eff_budget_bytes, stream, s, out,
+                            on_prompt_miss);
   const bool stage1_two = s.two_stage.active;
   const int stop_step = stage1_two ? s.two_stage.stage1_stop_after_step : opts.stop_after_step;
   if (!s.wplan.is_windowed()) {
@@ -668,9 +682,27 @@ void check_inputs(const tela_inputs& in) {
     throw std::runtime_error("inputs: cfg_scale must be finite and >= 0");
 }
 
-engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
-                                   std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
-                                   float cfg_scale, bool has_dwd, model::looped::Run* loop) {
+WindowPlanChoice plan_windows_for_attention(
+    int total_video_t, int total_audio_t, int total_ref_audio_t, int window_frames, int window_overlap,
+    const model::StepCacheCheck& cache_check, const plan::Settings& attn,
+    const std::function<engine::WindowFit(int, const plan::Settings&)>& fit_for) {
+  const plan::Settings fit_attn = model::effective_step_attention(cache_check, attn, false);
+  const plan::Settings bare_attn = model::windowed_attention(fit_attn);
+  engine::WindowFitFn bare_fn;
+  if (!(bare_attn == fit_attn)) {
+    bare_fn = [&](int win_t) { return fit_for(win_t, bare_attn); };
+  }
+  engine::WindowPlan plan = engine::plan_windows(
+      total_video_t, total_audio_t, total_ref_audio_t, window_frames, window_overlap,
+      [&](int win_t) { return fit_for(win_t, fit_attn); }, std::move(bare_fn));
+  const bool dropped = plan.dropped_step_cache;
+  return {std::move(plan), dropped ? model::windowed_attention(attn) : attn, dropped};
+}
+
+WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
+                                 const engine::PackSettings& pack, std::span<const engine::RefModBlock> refmods,
+                                 const plan::Settings& attn, int steps, float cfg_scale, bool has_dwd,
+                                 bool has_early_stop, model::looped::Run* loop) {
   std::size_t deferred_dit_bytes = 0;
   if (model.heap.used() == 0) {
     constexpr std::size_t k_inner = std::size_t(model::heads) * model::head_dim;
@@ -691,19 +723,45 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
           deferred_dit_bytes, model::controlnet::estimate_bytes(opts.controlnet.path, model.profile.precision.weights));
     }
   }
-  return engine::plan_windows(
-      g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
-      [&](int win_t) -> engine::WindowFit {
+  const bool has_cond_guides = std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),
+                                           [](const engine::GuideClipSpec& gc) { return gc.mode == engine::AnchorMode::cond; });
+  const bool has_mask_guides = std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),
+                                           [](const engine::GuideClipSpec& gc) { return gc.mode == engine::AnchorMode::mask; });
+  const model::StepCacheCheck cache_check{
+      .steps = steps,
+      .sampler = pack.sampler,
+      .has_dwd = has_dwd,
+      .has_early_stop = has_early_stop,
+      .has_control = !opts.controlnet.path.empty(),
+      .has_spectral = opts.spectral.active(),
+      .has_slg = pack.guidance.has_slg(),
+      .has_keyframe_until = pack.keyframe_until > 0.f && (g.has_keyframes() || has_cond_guides),
+      .has_heterogeneous_mask = pack.has_audio_window() || has_mask_guides || !opts.mask.empty(),
+      .has_sigma_lora = std::any_of(opts.loras.begin(), opts.loras.end(), [](const lora::File& f) {
+        return f.apply == lora::Apply::branch && f.strength != 0.f && f.sigma.active();
+      }),
+  };
+  return plan_windows_for_attention(
+      g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap, cache_check, attn,
+      [&](int win_t, const plan::Settings& probe_attn) -> engine::WindowFit {
         const engine::WindowTokenEstimate est =
             engine::estimate_window_tokens(g, refmods, win_t, opts.guide_clips);
         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
         const model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
-            est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
-            model::guidance::workspace_bytes(opts.pack.guidance, est.latent_floats, cfg_scale > 1.0f) +
+            est.latent_floats, steps, probe_attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
+            model::guidance::workspace_bytes(pack.guidance, est.latent_floats, cfg_scale > 1.0f) +
                 deferred_dit_bytes, loop, loop ? std::size_t(est.audio_t) * model::audio_in * model::audio_streams : 0);
         return {fe.fits, fe.peak_bytes};
       });
+}
+
+void commit_window_plan(RenderState& s, WindowPlanChoice choice) {
+  s.wplan = std::move(choice.plan);
+  if (choice.dropped_cache) {
+    s.eff_attn = choice.attn;
+    perf::state().note("step_cache_drop", "reason=window_fit impact=step_cache_off");
+  }
 }
 
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s) {
@@ -847,8 +905,9 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   if (s.eff_pack.resume_step > 0 && s.eff_pack.resume_step >= steps)
     throw engine::ValidationError(
         std::format("resume-step={} must be < total steps ({})", s.eff_pack.resume_step, steps), "resume-step");
-  s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps, s.eff.cfg_scale,
-                            !opts.dwd_adapter.empty() && !s.two_stage.active, s.loop.get());
+  commit_window_plan(s, plan_h3_windows(opts, model, s.geometry, s.eff_pack, s.refmod_blocks, s.eff_attn, steps,
+                                        s.eff.cfg_scale, !opts.dwd_adapter.empty() && !s.two_stage.active,
+                                        stop_step > 0, s.loop.get()));
   if (opts.spectral.active()) {
     if (s.wplan.is_windowed()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
     model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,
@@ -887,8 +946,24 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   }
 }
 
+void invoke_on_prompt_miss(bool need_prompt, const std::function<void()>* on_prompt_miss) {
+  if (need_prompt && on_prompt_miss && *on_prompt_miss) (*on_prompt_miss)();
+}
+
+engine::Prompt resolve_window_prompt(bool use_cache,
+                                     const std::function<std::optional<engine::Prompt>()>& try_cache,
+                                     const std::function<void()>* on_prompt_miss,
+                                     const std::function<engine::Prompt()>& encode_fn) {
+  if (use_cache && try_cache) {
+    if (std::optional<engine::Prompt> hit = try_cache()) return std::move(*hit);
+  }
+  invoke_on_prompt_miss(true, on_prompt_miss);
+  return encode_fn();
+}
+
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
-                               engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
+                               engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out,
+                               const std::function<void()>* on_prompt_miss) {
   const bool has_video_guide_clip = std::any_of(
       opts.guide_clips.begin(), opts.guide_clips.end(),
       [](const engine::GuideClipSpec& gc) { return !av_latent::is_path(gc.path); });
@@ -915,7 +990,7 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   ScopeGuard finish_codecs{[&] { codecs.finish_encode(); }};
 
   const std::size_t eff_budget_bytes = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
-  const ConditioningResult cond = run_conditioning(opts, model, codecs, cache, stream, s, out);
+  const ConditioningResult cond = run_conditioning(opts, model, codecs, cache, stream, s, out, on_prompt_miss);
   encode_canvas(opts, model, codecs, s.geometry, s.canvas, stream, out);
   if (s.two_stage.active && opts.latent_upscaler.mode != model::LatentUpscaleMode::upscale_only) {
     s.stage2_encoded = cond.source();
@@ -926,7 +1001,7 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   }
   encode_control(opts, model, codecs, s, stream, out);
   encode_guide_clips(opts, model, codecs, s, stream, out);
-  pack_request(opts, model, codecs, cond, eff_budget_bytes, stream, s, out);
+  pack_request(opts, model, codecs, cond, eff_budget_bytes, stream, s, out, on_prompt_miss);
 }
 
 }

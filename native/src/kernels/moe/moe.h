@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/linear/w4a8_signmag.h"
+#include "kernels/moe/types.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -14,9 +15,6 @@
 namespace tela::kernels::moe {
 
 inline constexpr std::size_t k_workspace_align_bytes = 256;
-
-enum class Format : std::uint8_t { bf16, w4a8_signmag };
-enum class ActKind : std::uint8_t { gelu_exact };
 
 struct Shape {
   int hidden = 0;
@@ -39,21 +37,21 @@ struct ExpertWeight {
   bool row_sharded = false;
 };
 
-struct alignas(16) TileDesc {
+struct alignas(16) TileSpec {
   std::int32_t expert = 0;
   std::int32_t pair_begin = 0;
   std::int32_t pairs = 0;
   std::int32_t pad = 0;
 };
-static_assert(sizeof(TileDesc) == 16 && alignof(TileDesc) == 16);
+static_assert(sizeof(TileSpec) == 16 && alignof(TileSpec) == 16);
 static_assert(std::is_trivially_copyable_v<Shape>);
 static_assert(std::is_trivially_copyable_v<ExpertWeight>);
-static_assert(std::is_trivially_copyable_v<TileDesc>);
+static_assert(std::is_trivially_copyable_v<TileSpec>);
 
 struct RouteWork {
   std::int32_t* counts = nullptr;
   std::int32_t* tiles_n = nullptr;
-  TileDesc* tiles = nullptr;
+  TileSpec* tiles = nullptr;
   std::int32_t* pair_token = nullptr;
   std::int32_t* pair_dst = nullptr;
   int max_tiles = 0;
@@ -83,7 +81,7 @@ constexpr std::size_t route_bytes(int max_tokens, const Shape& shape) noexcept {
   std::size_t bytes = 0;
   bytes += tela::round_up(static_cast<std::size_t>(shape.experts) * sizeof(std::int32_t), k_workspace_align_bytes);
   bytes += tela::round_up(sizeof(std::int32_t), k_workspace_align_bytes);
-  bytes += tela::round_up(cap_tiles * sizeof(TileDesc), k_workspace_align_bytes);
+  bytes += tela::round_up(cap_tiles * sizeof(TileSpec), k_workspace_align_bytes);
   bytes += tela::round_up(pairs * sizeof(std::int32_t), k_workspace_align_bytes);
   bytes += tela::round_up(pairs * sizeof(std::int32_t), k_workspace_align_bytes);
   return bytes;
@@ -112,7 +110,7 @@ inline RouteWork bind_route_work(void* scratch, std::size_t scratch_bytes, int m
   RouteWork w{};
   w.counts = static_cast<std::int32_t*>(take(static_cast<std::size_t>(shape.experts) * sizeof(std::int32_t)));
   w.tiles_n = static_cast<std::int32_t*>(take(sizeof(std::int32_t)));
-  w.tiles = static_cast<TileDesc*>(take(static_cast<std::size_t>(cap_tiles) * sizeof(TileDesc)));
+  w.tiles = static_cast<TileSpec*>(take(static_cast<std::size_t>(cap_tiles) * sizeof(TileSpec)));
   w.pair_token = static_cast<std::int32_t*>(take(pairs * sizeof(std::int32_t)));
   w.pair_dst = static_cast<std::int32_t*>(take(pairs * sizeof(std::int32_t)));
   w.max_tiles = cap_tiles;

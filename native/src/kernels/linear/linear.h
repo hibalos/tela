@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/linear/types.h"
 #include "kernels/norm/norm.h"
 
 #include <cuda_bf16.h>
@@ -13,22 +14,6 @@
 #include <utility>
 
 namespace tela::linear {
-
-enum class Format : std::uint8_t {
-  int8,
-  bf16,
-  int4,
-  nvfp4,
-};
-inline constexpr std::pair<std::string_view, Format> format_names[] = {
-    {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}, {"nvfp4", Format::nvfp4}};
-
-enum class Path : std::uint8_t { base, w4a8 };
-inline constexpr std::pair<std::string_view, Path> path_names[] = {{"base", Path::base}, {"w4a8", Path::w4a8}};
-
-inline constexpr bool is_quantized(Format format) {
-  return format == Format::int8 || format == Format::int4 || format == Format::nvfp4;
-}
 
 struct Weight {
   void* codes = nullptr;
@@ -46,14 +31,6 @@ struct Weight {
   int hadamard = 0;
   int scale_stride = 0;
 };
-
-enum class Input : std::uint8_t {
-  plain,
-  swiglu,
-  gelu_tanh,
-};
-inline constexpr std::pair<std::string_view, Input> input_names[] = {
-    {"plain", Input::plain}, {"swiglu", Input::swiglu}, {"gelu_tanh", Input::gelu_tanh}};
 
 struct Coded {
   const void* codes = nullptr;
@@ -115,7 +92,6 @@ void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, co
 
 void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 
-enum class SwiGLUQuantGate : std::uint8_t { ready, old_arch, small_smem, unsupported_format, unknown };
 SwiGLUQuantGate swiglu_quant_gate_for(Format format, Path path, int group_size, int cc,
                                       std::size_t smem_optin_bytes) noexcept;
 SwiGLUQuantGate swiglu_quant_gate(Format format, Path path, int group_size = 0);

@@ -246,7 +246,7 @@ struct RestoreReblock {
   }
 };
 
-struct QkvStatsBank {
+struct QkvStats {
   bool enabled = false;
   std::size_t slot_floats = 0;
   std::size_t slot_bytes = 0;
@@ -254,13 +254,13 @@ struct QkvStatsBank {
   std::vector<decltype(Buffers::qkv_stats_valid)> valid;
 };
 
-void copy_qkv_stats_branch0_d2h(const Buffers& b, QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
+void copy_qkv_stats_branch0_d2h(const Buffers& b, QkvStats& bank, std::size_t wi, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpy2DAsync(bank.stats[wi].data(), bank.slot_bytes, b.qkv_stats,
                                k_qkv_branches * bank.slot_bytes, bank.slot_bytes, block_count, cudaMemcpyDeviceToHost,
                                stream));
 }
 
-void copy_qkv_stats_branch0_h2d(const Buffers& b, const QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
+void copy_qkv_stats_branch0_h2d(const Buffers& b, const QkvStats& bank, std::size_t wi, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpy2DAsync(b.qkv_stats, k_qkv_branches * bank.slot_bytes, bank.stats[wi].data(), bank.slot_bytes,
                                bank.slot_bytes, block_count, cudaMemcpyHostToDevice, stream));
 }
@@ -528,7 +528,8 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
       plan::begin(ctx.win_attn, win.layout.plan, k_plan_dims, model.plan, b.plan_state, stream, false);
   }
   upload(b.curve_t, ctx.win_curve_t[wi], stream);
-  embed::sample_curve(model.weights.curve_table, b.curve_t, int(ctx.win_curve_t[wi].size()), b.curve, stream);
+  embed::sample_curve(model.weights.curve_table, b.curve_t, int(ctx.win_curve_t[wi].size()), b.curve, stream,
+                      model.weights.curve_dim);
   upload(b.ranges, ctx.win_ranges[wi], stream);
   if (b.row_mod) upload(b.row_mod, ctx.win_row_mod[wi], stream);
   if (b.video_head_t) upload(b.video_head_t, ctx.win_video_head_t[wi], stream);
@@ -725,8 +726,19 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
   detail::StepHistory hist{b.res_prev, b.res_prev2};
   const bool defer = !wp.has_step_x0();
   if (defer) marks[0].record(stream);
+  const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
+  std::uint64_t prev_regime =
+      (has_sigma && !ctx.evals.empty()) ? lora::sigma_regime_hash(model.weights.branch_factors, ctx.evals[0].sigma) : 0;
   auto eval_stage = [&](int eidx, const EvalPoint& ev, const float* x_src) {
     wp.active_unit = int(wi) * ctx.seq_evals + eidx;
+    if (has_sigma) {
+      const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
+      if (cur_regime != prev_regime) {
+        model.buffers.qkv_stats_valid.fill(false);
+        if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
+        prev_regime = cur_regime;
+      }
+    }
     std::unique_ptr<plan::ReblockCache> detached;
     if (win_can_reblock && eidx == ctx.seq_evals - 1 && model.plan.reblock_cache &&
         !model.plan.reblock_cache->can_reuse(0, eidx, ctx.phase1_reblock_sparse, heads))
@@ -773,7 +785,7 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
 }
 
 SeqState run_sequential_phase(Model& model, const Request& base, std::span<const ContextWindow> windows,
-                              WindowContext& ctx, RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank,
+                              WindowContext& ctx, RestoreReblock& restore_reblock, QkvStats& qkv_bank,
                               WindowProgress& wp, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const bool need_step_noise = noise_count(base.sampler, base.sigmas) > 0;
@@ -1020,7 +1032,7 @@ void stage_joint_window(const Buffers& b, const Request& base, const WindowConte
 }
 
 void run_joint_phase(Model& model, const Request& base, std::span<const ContextWindow> windows, WindowContext& ctx,
-                     RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank, WindowProgress& wp,
+                     RestoreReblock& restore_reblock, QkvStats& qkv_bank, WindowProgress& wp,
                      std::vector<float>& x_video, std::vector<float>& x_audio, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   Latents phase2_latents = b.latents;
@@ -1044,8 +1056,24 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     x_mid_audio.resize(ctx.total_a_floats);
   }
 
+  const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
+  const std::size_t init_eval_idx = (ctx.seq_evals > 0) ? std::size_t(ctx.seq_evals - 1) : std::size_t(0);
+  std::uint64_t prev_regime =
+      (has_sigma && init_eval_idx < ctx.evals.size())
+          ? lora::sigma_regime_hash(model.weights.branch_factors, ctx.evals[init_eval_idx].sigma)
+          : 0;
   auto eval_joint_stage = [&](int eidx, const EvalPoint& ev, const std::vector<float>& src_v,
                               const std::vector<float>& src_a, double& seam_sum, double& seam_max, int& seam_pairs) {
+    if (has_sigma) {
+      const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
+      if (cur_regime != prev_regime) {
+        model.buffers.qkv_stats_valid.fill(false);
+        for (auto& valid : qkv_bank.valid) valid.fill(false);
+        for (auto& cache : restore_reblock.per_win)
+          if (cache) cache->invalidate(stream);
+        prev_regime = cur_regime;
+      }
+    }
     std::fill(acc_video.begin(), acc_video.end(), 0.f);
     std::fill(w_video.begin(), w_video.end(), 0.f);
     if (!ctx.audio_forced && ctx.total_a_floats > 0) {
@@ -1239,7 +1267,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   WindowContext ctx = prepare_window_tables(model, base, windows, attention, restore_reblock, seq_steps, stream);
 
   const Buffers& b = model.buffers;
-  QkvStatsBank qkv_bank;
+  QkvStats qkv_bank;
   qkv_bank.enabled = seq_steps < ctx.steps && b.qkv_chunk > 0 && b.qkv_stats != nullptr &&
                      windows.size() > 1 && (ctx.seq_evals > 0 || (ctx.eval_count - ctx.seq_evals) > 1);
   if (qkv_bank.enabled) {

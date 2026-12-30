@@ -5,6 +5,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/safetensors_cuda.h"
 #include "core/sha256.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/nvfp4_format.h"
@@ -12,8 +13,6 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -89,34 +88,12 @@ std::string read_interior_probes(const std::filesystem::path& path) {
   return out;
 }
 
-bool parse_u64(std::string_view sv, std::uint64_t& out) {
-  if (sv.empty()) return false;
-  const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
-  return ec == std::errc{} && end == sv.data() + sv.size();
-}
-
-std::optional<std::uint64_t> parse_tmp_pid(std::string_view filename) {
-  constexpr std::string_view k_marker = ".tmp.";
-  const std::size_t pos = filename.rfind(k_marker);
-  if (pos == std::string_view::npos) return std::nullopt;
-  const std::string_view rest = filename.substr(pos + k_marker.size());
-  const std::size_t dot = rest.find('.');
-  std::uint64_t pid = 0, seq = 0;
-  if (dot != std::string_view::npos && !parse_u64(rest.substr(dot + 1), seq)) return std::nullopt;
-  if (!parse_u64(dot == std::string_view::npos ? rest : rest.substr(0, dot), pid) || pid == 0) return std::nullopt;
-  return pid;
-}
-
 bool matches_probe_layer(const Safetensors& file, Format format, std::string_view root, std::string_view probe_layer) {
   const std::string base = std::string(root) + std::string(probe_layer);
   if (format == Format::w4a4) return file.has(base + ".q_weight");
   return file.has(base + ".weight") && file.has(base + ".weight_scale") && file.has(base + ".weight_scale_2") &&
          file.at(base + ".weight").dtype == Dtype::u8 && file.at(base + ".weight_scale").dtype == Dtype::f8_e4m3 &&
          file.at(base + ".weight_scale_2").dtype == Dtype::f32;
-}
-
-bool is_power_of_four(std::int64_t n) noexcept {
-  return n >= 4 && (n & (n - 1)) == 0 && (n & 0x5555555555555555LL) != 0;
 }
 
 }
@@ -233,7 +210,8 @@ std::string build_cache_key(const std::filesystem::path& checkpoint, const lora:
   for (const lora::File& lf : stack.files) {
     if (lf.apply != lora::Apply::fold) continue;
     const std::uint64_t fsz = std::filesystem::exists(lf.path) ? std::filesystem::file_size(lf.path) : 0;
-    kin.fold_loras.push_back({lf.path.filename().string(), lf.strength, fsz, lf.path});
+    kin.fold_loras.push_back(
+        {lf.path.filename().string(), lf.strength, fsz, lf.path, lora::format_blocks(lf.blocks)});
   }
   return linear::int4::compute_cache_key(kin, tag_override, opts_override);
 }
@@ -279,184 +257,6 @@ std::optional<Safetensors> try_open_nvfp4_cache(const std::filesystem::path& cac
     detail::unlink_corrupt_cache("nvfp4", cache_path, err.what());
     return std::nullopt;
   }
-}
-
-std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::string_view log_tag) noexcept {
-  std::error_code ec;
-  if (cache_dir.empty() || !std::filesystem::is_directory(cache_dir, ec) || ec) return 0;
-  std::size_t removed = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
-    if (ec) break;
-    std::error_code file_ec;
-    if (!entry.is_regular_file(file_ec) || file_ec) continue;
-    const auto pid_opt = parse_tmp_pid(entry.path().filename().string());
-    if (!pid_opt || os::is_process_alive(*pid_opt)) continue;
-    if (std::filesystem::remove(entry.path(), file_ec) && !file_ec) ++removed;
-  }
-  if (removed > 0) log(log_tag, std::format("swept {} stale orphan .tmp file(s) from {}", removed, cache_dir.string()));
-  return removed;
-}
-
-namespace {
-
-struct QuantLayerJson {
-  nlohmann::json json;
-  std::string source;
-};
-
-const nlohmann::json* read_quant_metadata_layers(const Safetensors& st) {
-  constexpr std::size_t k_max_quant_metadata_bytes = std::size_t(16) << 20;
-  const auto it = st.metadata().find("_quantization_metadata");
-  if (it == st.metadata().end()) return nullptr;
-  if (it->second.size() > k_max_quant_metadata_bytes)
-    throw std::runtime_error(st.path().string() + ": _quantization_metadata exceeds 16 MiB limit");
-
-  struct QuantMetaCache {
-    bool valid = false;
-    std::string raw;
-    nlohmann::json layers;
-  };
-  thread_local QuantMetaCache cache;
-  if (!cache.valid || cache.raw != it->second) {
-    nlohmann::json root = nlohmann::json::parse(it->second, nullptr, false);
-    if (root.is_discarded() || !root.is_object() || !root.contains("layers") || !root["layers"].is_object())
-      throw std::runtime_error(st.path().string() +
-                               ": malformed _quantization_metadata (expected JSON object with object 'layers')");
-    cache.layers = std::move(root["layers"]);
-    cache.raw = it->second;
-    cache.valid = true;
-  }
-  return &cache.layers;
-}
-
-constexpr std::string_view k_model_diff_prefix = "model.diffusion_model.";
-constexpr std::string_view k_diff_prefix = "diffusion_model.";
-constexpr std::array<std::string_view, 3> k_safetensors_prefixes = {"", k_model_diff_prefix, k_diff_prefix};
-
-std::string_view strip_diffusion_root(std::string_view prefix) noexcept {
-  if (prefix.starts_with(k_model_diff_prefix)) return prefix.substr(k_model_diff_prefix.size());
-  if (prefix.starts_with(k_diff_prefix)) return prefix.substr(k_diff_prefix.size());
-  return prefix;
-}
-
-std::optional<QuantLayerJson> find_quant_metadata_layer(const Safetensors& st, std::string_view prefix) {
-  const nlohmann::json* layers = read_quant_metadata_layers(st);
-  if (!layers) return std::nullopt;
-  const std::string_view bare = strip_diffusion_root(prefix);
-  const std::array<std::string, 4> candidates{
-      std::string(prefix),
-      std::string(bare),
-      std::string(k_model_diff_prefix) + std::string(bare),
-      std::string(k_diff_prefix) + std::string(bare),
-  };
-  for (const std::string& cand : candidates) {
-    const auto lit = layers->find(cand);
-    if (lit == layers->end()) continue;
-    if (!lit->is_object())
-      throw std::runtime_error(st.path().string() + ": _quantization_metadata.layers['" + cand +
-                               "'] must be a JSON object");
-    return QuantLayerJson{*lit, "_quantization_metadata.layers['" + cand + "']"};
-  }
-  return std::nullopt;
-}
-
-std::optional<QuantLayerJson> read_comfy_quant_json(const Safetensors& st, std::string_view prefix) {
-  constexpr std::size_t k_max_comfy_quant_bytes = 4096;
-  const std::string key = std::string(prefix) + ".comfy_quant";
-  if (st.has(key)) {
-    const TensorView& cq = st.at(key);
-    if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > k_max_comfy_quant_bytes)
-      throw std::runtime_error(st.path().string() + ": " + key + " must be 1D U8 with 1..4096 bytes");
-    std::string raw(cq.bytes, '\0');
-    const ByteSource src = st.slice(cq);
-    if (src.file) src.file->read_cached(src.offset_bytes, raw.data(), src.bytes);
-    else std::memcpy(raw.data(), src.ptr(), src.bytes);
-
-    nlohmann::json j = nlohmann::json::parse(raw, nullptr, false);
-    if (j.is_discarded() || !j.is_object())
-      throw std::runtime_error(st.path().string() + ": " + key + " is not a valid JSON object");
-    return QuantLayerJson{std::move(j), key};
-  }
-  return find_quant_metadata_layer(st, prefix);
-}
-
-}
-
-bool has_comfy_quant(const Safetensors& st, std::string_view prefix) {
-  if (st.has(std::string(prefix) + ".comfy_quant")) return true;
-  return find_quant_metadata_layer(st, prefix).has_value();
-}
-
-std::optional<ComfyQuantSpec> read_comfy_quant_spec(const Safetensors& st, std::string_view prefix) {
-  const auto layer = read_comfy_quant_json(st, prefix);
-  if (!layer) return std::nullopt;
-  ComfyQuantSpec out;
-  out.source = layer->source;
-  if (layer->json.contains("format") && layer->json["format"].is_string())
-    out.format = layer->json["format"].get<std::string>();
-  if (layer->json.contains("convrot")) {
-    if (!layer->json["convrot"].is_boolean())
-      throw std::runtime_error(st.path().string() + ": " + layer->source + " requires boolean 'convrot'");
-    out.convrot = layer->json["convrot"].get<bool>();
-  }
-  return out;
-}
-
-int read_int8_convrot_groupsize(const Safetensors& st, std::string_view prefix, int cols) {
-  if (cols <= 0)
-    throw std::runtime_error(std::string(prefix) + ": INT8-ConvRot requires cols > 0 (got " + std::to_string(cols) +
-                             ")");
-  const auto layer = read_comfy_quant_json(st, prefix);
-  if (!layer) throw std::runtime_error(st.path().string() + ": missing " + std::string(prefix) + ".comfy_quant");
-  const nlohmann::json& j = layer->json;
-  const std::string& key = layer->source;
-  if (!j.contains("format") || !j["format"].is_string())
-    throw std::runtime_error(st.path().string() + ": " + key + " missing string 'format'");
-  const std::string fmt = j["format"].get<std::string>();
-  if (fmt == "asym_w4a8_int8")
-    throw std::runtime_error(st.path().string() + ": " + key +
-                             " uses unsupported format 'asym_w4a8_int8' (expected 'int8_tensorwise')");
-  if (fmt != "int8_tensorwise")
-    throw std::runtime_error(st.path().string() + ": " + key + " has unsupported format '" + fmt +
-                             "' (expected 'int8_tensorwise')");
-  if (!j.contains("convrot")) return 0;
-  if (!j["convrot"].is_boolean())
-    throw std::runtime_error(st.path().string() + ": " + key + " requires boolean 'convrot'");
-  if (!j["convrot"].get<bool>()) return 0;
-  if (!j.contains("convrot_groupsize") || !j["convrot_groupsize"].is_number_integer() ||
-      j["convrot_groupsize"].is_boolean())
-    throw std::runtime_error(st.path().string() + ": " + key + " requires integer 'convrot_groupsize'");
-  const auto& gs_node = j["convrot_groupsize"];
-  std::uint64_t gs_u64 = 0;
-  if (gs_node.is_number_unsigned()) {
-    gs_u64 = gs_node.get<std::uint64_t>();
-  } else {
-    const std::int64_t gs_i64 = gs_node.get<std::int64_t>();
-    if (gs_i64 <= 0)
-      throw std::runtime_error(st.path().string() + ": " + key + " has unsupported convrot_groupsize=" +
-                               std::to_string(gs_i64) + " for cols=" + std::to_string(cols) +
-                               " (must be a power of 4 >= 4 dividing cols)");
-    gs_u64 = static_cast<std::uint64_t>(gs_i64);
-  }
-  if (gs_u64 > static_cast<std::uint64_t>(cols) || !is_power_of_four(static_cast<std::int64_t>(gs_u64)) ||
-      (static_cast<std::uint64_t>(cols) % gs_u64) != 0)
-    throw std::runtime_error(st.path().string() + ": " + key + " has unsupported convrot_groupsize=" +
-                             std::to_string(gs_u64) + " for cols=" + std::to_string(cols) +
-                             " (must be a power of 4 >= 4 dividing cols)");
-  return static_cast<int>(gs_u64);
-}
-
-void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols) {
-  constexpr int k_convrot_group_size = 256;
-  if (cols <= 0 || (cols % k_convrot_group_size) != 0)
-    throw std::runtime_error(std::string(prefix) + ": INT8-ConvRot requires cols > 0 and divisible by 256 (got " +
-                             std::to_string(cols) + ")");
-  const int gs = read_int8_convrot_groupsize(st, prefix, cols);
-  if (gs == 0)
-    throw std::runtime_error(st.path().string() + ": " + std::string(prefix) + ".comfy_quant requires convrot=true");
-  if (gs != k_convrot_group_size)
-    throw std::runtime_error(st.path().string() + ": " + std::string(prefix) +
-                             ".comfy_quant requires convrot_groupsize=256");
 }
 
 void convrot_inplace(float* x, int cols, int group_size) {
@@ -728,7 +528,7 @@ std::optional<std::string> detect_safetensors_prefix(const Safetensors& st,
                                                      std::span<const std::string_view> required_keys,
                                                      std::span<const std::string_view> any_of_keys) {
   if (required_keys.empty() && any_of_keys.empty()) return std::nullopt;
-  for (const std::string_view pfx : k_safetensors_prefixes) {
+  for (const std::string_view pfx : safetensors_prefixes()) {
     const std::string p(pfx);
     bool ok = true;
     for (const std::string_view key : required_keys) {

@@ -11,6 +11,8 @@
 namespace tela::model {
 
 enum class CfgMode : std::uint8_t { linear, zero_star, apg };
+inline constexpr std::size_t k_cfg_mode_count = static_cast<std::size_t>(CfgMode::apg) + 1;
+static_assert(k_cfg_mode_count == 3 && static_cast<std::size_t>(CfgMode::linear) == 0);
 
 struct GuidanceConfig {
   CfgMode mode = CfgMode::linear;

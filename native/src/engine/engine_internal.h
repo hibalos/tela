@@ -36,7 +36,7 @@ struct tela_engine {
   bool needs_reconfigure = false;
   bool standalone_upscaler = false;
   std::atomic<bool> cancelled{false};
-  tela::engine::ProgressBandTracker progress_bands;
+  tela::engine::ProgressBands progress_bands;
   mutable std::mutex api_mu;
   mutable std::mutex meta_mu;
   mutable std::mutex status_mu;
