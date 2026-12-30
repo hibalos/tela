@@ -39,6 +39,7 @@ struct Load {
   ::tela::PinnedUploader* uploader = nullptr;
   std::shared_ptr<const Safetensors> checkpoint_owner{};
   std::shared_ptr<const UnprunedAdaln> unpruned_adaln{};
+  int curve_dim = model::curve_dim;
   std::string_view root = detail::root;
   const std::filesystem::path* overlay_path = nullptr;
   const Safetensors* overlay = nullptr;
@@ -151,7 +152,7 @@ struct Bf16Materialized {
 };
 Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin, void* d_out,
                                          __nv_bfloat16* host_dst, std::vector<__nv_bfloat16>& host_tmp);
-std::size_t block_header_bytes();
+std::size_t block_header_bytes(int adaln_rank = curve_dim);
 void load_block_header(const Load& l, int i, Block& block);
 void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* stage_src, std::size_t bytes);
 void save_stage_range(Model& model, const Load& l, std::size_t heap_off, const std::byte* stage_src,
@@ -186,7 +187,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   Weights& w = model.weights;
   const std::size_t gran = model.heap.ensure_granularity();
   if (gran == 0) throw std::runtime_error("model::load: heap granularity is zero");
-  const std::size_t hdr_bytes = block_header_bytes();
+  const std::size_t hdr_bytes = block_header_bytes(l.curve_dim);
   std::array<std::size_t, block_count> aligned_bytes{};
   std::size_t max_block_raw = 0, max_linear_out = 0, total_blocks = 0, total_logical = w.non_block_bytes;
   for (int i = 0; i < block_count; ++i) {

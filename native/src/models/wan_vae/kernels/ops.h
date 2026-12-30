@@ -4,8 +4,11 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace tela::wan_vae::ops {
+
+enum class NormAct : std::uint8_t { none, silu, relu };
 
 struct FeatherSpec {
   int y0 = 0;
@@ -28,6 +31,9 @@ void normalize_feathered(float* data, const float* weight_acc, int dim0, int dim
 
 void rms_norm_3d(const __nv_bfloat16* x, const float* gamma, __nv_bfloat16* out, int rows, int cols, bool apply_silu,
                  cudaStream_t stream);
+
+void rms_norm_no_affine_3d(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols, float eps, NormAct act,  // dead-wiring-ok: Wave M0 shared VAE primitive
+                           cudaStream_t stream);
 
 void f32_bias_to_bf16(const float* src, const float* bias, const __nv_bfloat16* residual, __nv_bfloat16* dst, int rows,
                       int cols, cudaStream_t stream);

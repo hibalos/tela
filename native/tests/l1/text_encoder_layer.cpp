@@ -16,14 +16,14 @@ using namespace tela;
 using namespace tela::text_encoder;
 using test_gpu::DeviceBuf;
 
-void run_case(const char* name, const Config& cfg, const text::Tokenizer& tok, const Host& host, cudaStream_t stream) {
+void run_case(const char* name, const Config& cfg, const seppia::text::Tokenizer& tok, const Host& host, cudaStream_t stream) {
   const Safetensors dump(check::data(std::string("r3cap/") + name + "/text.safetensors"));
   const Safetensors oracle(check::data(std::string("R3-TE/oracle/") + name + ".safetensors"));
   const auto ids = check::read<std::int32_t>(dump, "lm.input_ids");
   const auto is_vision = check::read<std::uint8_t>(dump, "lm.visual_pos_mask");
   const auto spans = check::read<std::int32_t>(dump, "lm.image_spans");
   const int rows = int(ids.size()), prefix = spans[0] + spans[1] + 1;
-  check::require(ids[prefix - 1] == tok.special_id("<|vision_end|>"),
+  check::require(ids[prefix - 1] == require_token_id(tok, "<|vision_end|>"),
                  std::string(name) + ": the sheet span does not end at a vision_end token");
 
   Tokens tokens;
@@ -82,7 +82,7 @@ int main() {
   return test_gpu::run("text_encoder_layer", [] {
     const Safetensors file(te_test::checkpoint());
     const Config cfg = Config::load(file);
-    const text::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"));
+    const seppia::text::Tokenizer tok = load_tokenizer_dir(check::repo("native/assets/qwen2-tokenizer"));
     const Host host = load(file, cfg);
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));

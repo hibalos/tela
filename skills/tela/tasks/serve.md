@@ -74,6 +74,14 @@ curl -fsS -X POST http://127.0.0.1:8765/v1/images/generations \
   }'
 ```
 
+**Stream step previews.** Pass `"stream": true` and `"partial_images": N` on either image route to get Server-Sent Events: up to `N` `image_generation.partial_image` events, then one `image_generation.completed` event with the final image. A render that fails after the stream has opened ends with an `error` event instead. Upscalers send no previews. Edits use the `image_edit.` prefix. Streaming needs `n` = 1 and `response_format` = `b64_json`. Closing the stream stops the render at the next step.
+
+```bash
+curl -fsSN -X POST http://127.0.0.1:8765/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "A red kettle on a white table", "seed": 5, "stream": true, "partial_images": 4}'
+```
+
 ### 3. Sync image edit & inpainting (`/v1/images/edits`)
 
 Accepts `multipart/form-data` (`image`, `image[]`, `ref`, `ref[]`, `mask`) or JSON (`image`/`ref`/`images`/`refs` as file paths, base64, or `data:` URIs).
@@ -163,5 +171,5 @@ Provides `TelaImageRender` (`/v1/images/*`) and `TelaVideoRender` (`/v1/videos/*
 - **Per-request state resets to startup defaults.** Each call starts fresh from startup flags plus that call's overrides. Startup `--sampler`/`--knots` carry over across same-family `"model"` switches unless overridden (or omitted at startup).
 - **Switching LoRAs per request:** Startup `--lora` persists on same-family calls unless `"lora=none"` appears before `"lora=new_lora.safetensors:1.0:branch"` in `"options"`.
 - **Top-level `mask` semantics:** On `/v1/images/edits`, `image` + `mask` auto-promotes `image` to `canvas=` and sets inpaint `mask=`. On `/v1/videos`, top-level `mask` (and `inpaint_mask`) routes through `OptionRole::edit_mask` to inpaint `mask=` on every endpoint, not `ref_mask=`; passing both `mask` and `inpaint_mask` is rejected.
-- **Blocked per-request `"options"` keys (`HttpPolicy::deny`):** Host paths and server/hardware controls are rejected per request and must be set at `tela serve` startup: `quant`, `reset`, `preset`, `models`, `text-encoder`, `tokenizer`, `act-scales`, `hessians`, `capture-hessians`, `format`, `hadamard`, `device`, `encode-cache`, `preload-codecs`, `strict-fastpath`, `one-shot`, `decode`, `vram-budget`, `ram-budget`, `spill-dir`, `gpu-limit`, `preview` (use top-level `"preview"` on `/v1/videos` instead), `residency`, `cuda-graph`, `vae`, `video-vae`, `video-vae-decode`, `image-vae`, `audio-vae`, `dwd-adapter`, `plato-key`, `prompt-refs`, `stop-after-step`, `stop-preview`, `save-request`, `av-lambda`, `keep-int8-blocks`, `refiner-residency`, `qkv-chunk`.
+- **Blocked per-request `"options"` keys (`HttpMode::deny`):** Host paths and server/hardware controls are rejected per request and must be set at `tela serve` startup: `quant`, `reset`, `preset`, `models`, `text-encoder`, `tokenizer`, `act-scales`, `hessians`, `capture-hessians`, `format`, `hadamard`, `device`, `encode-cache`, `preload-codecs`, `strict-fastpath`, `one-shot`, `decode`, `vram-budget`, `ram-budget`, `spill-dir`, `gpu-limit`, `preview` (use top-level `"preview"` on `/v1/videos` instead), `residency`, `cuda-graph`, `vae`, `video-vae`, `video-vae-decode`, `image-vae`, `audio-vae`, `dwd-adapter`, `plato-key`, `prompt-refs`, `stop-after-step`, `stop-preview`, `save-request`, `av-lambda`, `keep-int8-blocks`, `refiner-residency`, `qkv-chunk`.
 - **Artifact retention:** Keeps up to `64` video jobs (`DELETE /v1/videos/{id}` frees temp `.mp4` files) and `32` URL-format image artifacts (oldest auto-evict FIFO; all temp files delete on exit).

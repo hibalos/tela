@@ -343,7 +343,8 @@ void run_real_checkpoint_smoke(const fs::path& ckpt, const fs::path& tok_dir, co
     const te::Config& cfg = te::config(*enc);
     require(cfg.hidden == want_hidden && cfg.vision_blocks == want_vblocks,
             std::string(label) + ": real checkpoint Config::load mismatch");
-    const auto ids = te::tokenizer(*enc).encode("A sharp photograph of a red ceramic espresso cup on a marble counter.");
+    const auto ids =
+        te::tokenizer(*enc).encode("A sharp photograph of a red ceramic espresso cup on a marble counter.", true);
     const auto states = te::encode(*enc, {.ids = ids, .apply_final_norm = true}, stream);
     const double rms = check_finite_rms(states, ids.size() * std::size_t(cfg.hidden), label);
     std::printf("  [PASS] %-14s text-only (load_vision=false) hidden=%d layers=%d rows=%zu rms=%.3f\n", label,

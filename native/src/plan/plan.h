@@ -2,12 +2,11 @@
 
 #include "kernels/attn/attn.h"
 #include "plan/layout.h"
+#include "plan/types.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -17,47 +16,9 @@
 
 namespace tela::plan {
 
-inline constexpr int k_reuse_auto = -1;
-inline constexpr double k_default_reuse_ratio = 0.60;
-inline constexpr double k_adaptive_step1_ratio = 0.48;
-inline constexpr double k_adaptive_step2_ratio = 0.60;
-inline constexpr double k_adaptive_max_ratio = 0.72;
-
-inline int scaled_blocks(double ratio, int blocks) noexcept {
-  return blocks > 0 ? std::clamp(int(std::lround(ratio * double(blocks))), 0, blocks) : 0;
-}
-
 class ReuseCache;
 class ReblockCache;
 struct AdaptiveBoundary;
-
-enum class Variant : std::uint8_t { dense, spark };
-enum class StepCache : std::uint8_t { off, reuse, tea, taylor, liteca };
-enum class CudaGraph : std::uint8_t { off, on, auto_ };
-enum class RefCache : std::uint8_t { off, on, auto_, steps };
-
-struct Settings {
-  Variant variant = Variant::dense;
-  float warmup = 0.2f;
-  bool warmup_explicit = false;
-  int min_rows = 12288;
-  float topk = 0.2f;
-  float tau = 1.f;
-  bool reblock_reuse = true;
-  StepCache step_cache = StepCache::off;
-  int reuse_blocks = 0;
-  int reuse_anchor = 0;
-  bool reuse_adaptive = false;
-  bool reuse_explicit = false;
-  float tea_threshold = 0.22f;
-  float taylor_alpha = -0.15f;
-  int qkv_chunk = -1;
-  bool swiglu_quant = true;
-  CudaGraph cuda_graph = CudaGraph::auto_;
-  RefCache ref_cache = RefCache::off;
-  std::uint64_t ref_cache_mask = 0;
-  bool operator==(const Settings&) const = default;
-};
 
 int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t l2_bytes);
 
@@ -102,7 +63,6 @@ int reusable_begin(const plan::Layout& layout);
 
 bool ref_cache_active(const Settings& settings, const plan::Layout& layout);
 std::string ref_cache_steps_label(const Settings& settings, int steps);
-std::string ref_cache_mode_label(const Settings& settings);
 void record_ref_cache_perf(const Settings& settings, const plan::Layout& layout, int steps,
                            const Resources& resources);
 
@@ -133,7 +93,6 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 void finish(const Settings& settings, const Position& at, const attn::Plan& plan, Resources& resources, void* state,
             __nv_bfloat16* out, cudaStream_t stream);
 
-CudaGraph parse_cuda_graph(std::string_view key, std::string_view value);
 bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks);
 
 int warmup_steps(const Settings& settings, int steps);

@@ -8,6 +8,7 @@
 #include "common/test_support.h"
 #include "engine/banner.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 
 namespace {
 

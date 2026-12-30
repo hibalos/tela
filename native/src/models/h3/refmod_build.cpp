@@ -54,8 +54,14 @@ Item encode_source(const engine::RefModSource& src, const model::Options& opts, 
     engine::Sheet encoded = codecs.encode_sheets(in, engine::geometry(in, opts.pack), arena, stream).at(0);
     item.t = 1, item.h = encoded.h, item.w = encoded.w, item.latent = std::move(encoded.latent), item.source = "image";
   } else if (kind == Kind::video) {
-    const engine::Clip clip =
-        engine::read_clip(src.path, req.max_frames <= 0 ? 0 : engine::round_up_frames(req.max_frames));
+    const double guide_mp = (std::isfinite(src.megapixels) && src.megapixels > 0.0) ? src.megapixels
+                                                                                    : opts.pack.guide_megapixels;
+    const engine::ClipScale scale =
+        (std::isfinite(guide_mp) && guide_mp > 0.0)
+            ? engine::ClipScale{engine::ClipScaleMode::max_megapixels, 0, 0, guide_mp, "area"}
+            : engine::ClipScale{};
+    const engine::Clip clip = engine::read_clip(
+        src.path, req.max_frames <= 0 ? 0 : engine::round_up_frames(req.max_frames), 24.0, {}, scale);
     const tela_video vid{clip.frames.data(), clip.count, clip.width, clip.height, 24.f, src.megapixels, nullptr, 0, 0, 0};
     tela_inputs in{};
     in.guides = &vid, in.guide_count = 1, in.frames = req.max_frames;

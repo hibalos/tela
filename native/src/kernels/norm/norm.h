@@ -14,7 +14,7 @@ struct Range {
 };
 
 void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const float* bias, int outputs, float* out,
-                   cudaStream_t stream);
+                   cudaStream_t stream, int curve_dim = 8);
 
 void modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, const float* shift,
               const float* scale, int stride, const Range* ranges, int count, int width, __nv_bfloat16* out,

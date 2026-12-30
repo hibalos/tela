@@ -170,6 +170,7 @@ def test_source_markers_ignore_comments_strings_and_include_guards() -> None:
         )
         m = rp.collect_source_markers(root, ["native/src/models"])
         assert m["perf_note"] == 2, m
+        assert m["perf_note_tags"] == ["engine_fb", "fallback"], m
         assert m["nvtx"] == 2, m
         assert m["register_model"] == 3, m
         assert m["ifdef_guard"] == 1, m
@@ -382,10 +383,10 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
         # Conserved CTest labels + TIMEOUT + RESOURCE_LOCK
         lbl_before = {
             "ctest_tests": ["t_cpu", "t_gpu"],
-            "ctest_labels": {"t_cpu": ["cpu", "mt"], "t_gpu": ["l0", "sanitizer_fast"]},
+            "ctest_labels": {"t_cpu": ["cpu", "mt"], "t_gpu": ["l0", "sanitizer_kernel"]},
             "ctest_properties": {
                 "t_cpu": {"labels": ["cpu", "mt"], "timeout": 60.0, "resource_lock": []},
-                "t_gpu": {"labels": ["l0", "sanitizer_fast"], "timeout": 120.0, "resource_lock": ["gpu"]},
+                "t_gpu": {"labels": ["l0", "sanitizer_kernel"], "timeout": 120.0, "resource_lock": ["gpu"]},
             },
         }
         ok_lbl, rep_lbl = rp.compare_snapshots(lbl_before, copy.deepcopy(lbl_before), {})
@@ -407,12 +408,194 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
         assert not ok_to and any("TIMEOUT" in ln for ln in rep_to), rep_to
 
 
+def test_test_and_prod_consolidation_modes() -> None:
+    with tempfile.TemporaryDirectory(prefix="rp_consol_") as td:
+        work = Path(td)
+        good_matrix = work / "matrix.json"
+        good_matrix.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "missing_cells": 0,
+                    "missing_binaries": [],
+                    "invalid_entries": 0,
+                    "total_entries": 42,
+                }
+            ),
+            encoding="utf-8",
+        )
+        good_purge = work / "purge.json"
+        good_purge.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "killed_by_old": 5,
+                    "killed_by_new": 5,
+                    "uncovered_by_new": [],
+                    "covered_branches_old": 12,
+                    "covered_branches_new": 12,
+                    "equiv_ok_before": 0,
+                    "equiv_ok_after": 0,
+                    "protected_ifdef_dropped": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        bad_purge = work / "bad_purge.json"
+        bad_purge.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "killed_by_old": 0,
+                    "killed_by_new": 0,
+                    "uncovered_by_new": [],
+                    "covered_branches_old": 10,
+                    "covered_branches_new": 10,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        before = {
+            "compile_flags": {
+                "native/src/engine/fake.cpp": ["-O3"],
+                "native/src/models/h3/a.cpp": ["-O3"],
+                "native/src/models/ideogram4/a.cpp": ["-O3"],
+                "native/tests/l0/old_clone.cpp": ["-O3", "-fno-fast-math", "-ffp-contract=off"],
+                "native/tests/l0/surviving.cpp": ["-O3", "-fno-fast-math", "-ffp-contract=off"],
+            },
+            "cuda_kernels": {
+                "sm_89::keep_kernel": {"regs": 40, "stack": 0, "local": 0, "stl": 0, "ldl": 0},
+                "sm_89::dead_kernel": {"regs": 32, "stack": 0, "local": 0, "stl": 0, "ldl": 0},
+            },
+            "ctest_tests": ["cpu_a", "cpu_b", "l0_old", "l0_surviving", "l0_life"],
+            "ctest_labels": {
+                "cpu_a": ["cpu", "mt"],
+                "cpu_b": ["cpu"],
+                "l0_old": ["l0", "sanitizer_kernel"],
+                "l0_surviving": ["l0", "sanitizer_kernel"],
+                "l0_life": ["l0", "sanitizer_lifecycle"],
+            },
+            "source_markers": {
+                "perf_note": 4,
+                "nvtx": 2,
+                "register_model": 6,
+                "files_scanned": 10,
+                "perf_note_tags": ["qkv_chunk_fallback", "unpinned_host"],
+            },
+        }
+
+        # 1. --allow-test-consolidation fails without receipts
+        after_tc = copy.deepcopy(before)
+        after_tc["compile_flags"].pop("native/tests/l0/old_clone.cpp")
+        after_tc["ctest_tests"] = ["cpu_a", "l0_surviving", "l0_life"]
+        after_tc["ctest_labels"] = {
+            "cpu_a": ["cpu", "mt"],
+            "l0_surviving": ["l0", "sanitizer_kernel"],
+            "l0_life": ["l0", "sanitizer_lifecycle"],
+        }
+        ok, rep = rp.compare_snapshots(before, after_tc, {}, allow_test_consolidation=True)
+        assert not ok and any("--matrix-receipt" in ln for ln in rep), rep
+
+        # Fails with vacuous purge receipt
+        ok, rep = rp.compare_snapshots(
+            before, after_tc, {}, allow_test_consolidation=True, matrix_receipt=good_matrix, purge_receipt=bad_purge
+        )
+        assert not ok and any("invalid purge receipt" in ln for ln in rep), rep
+
+        # Passes with both valid receipts
+        ok, rep = rp.compare_snapshots(
+            before, after_tc, {}, allow_test_consolidation=True, matrix_receipt=good_matrix, purge_receipt=good_purge
+        )
+        assert ok, rep
+
+        # Fails if conserved label class (sanitizer_lifecycle) is emptied
+        emptied_lbl = copy.deepcopy(after_tc)
+        emptied_lbl["ctest_labels"].pop("l0_life")
+        ok, rep = rp.compare_snapshots(
+            before, emptied_lbl, {}, allow_test_consolidation=True, matrix_receipt=good_matrix, purge_receipt=good_purge
+        )
+        assert not ok and any("sanitizer_lifecycle" in ln for ln in rep), rep
+
+        # Fails if surviving L0 test drops -fno-fast-math / -ffp-contract=off
+        bad_fp = copy.deepcopy(after_tc)
+        bad_fp["compile_flags"]["native/tests/l0/surviving.cpp"] = ["-O3"]
+        ok, rep = rp.compare_snapshots(
+            before, bad_fp, {}, allow_test_consolidation=True, matrix_receipt=good_matrix, purge_receipt=good_purge
+        )
+        assert not ok and any("-fno-fast-math" in ln for ln in rep), rep
+
+        # 2. --allow-prod-consolidation with --deleted-tu, --deleted-kernel, N:1 --rename-map, unique perf_note_tags
+        after_pc = copy.deepcopy(before)
+        after_pc["compile_flags"].pop("native/src/engine/fake.cpp")
+        after_pc["compile_flags"].pop("native/src/models/h3/a.cpp")
+        after_pc["compile_flags"].pop("native/src/models/ideogram4/a.cpp")
+        after_pc["compile_flags"]["native/src/models/common/a.cpp"] = ["-O3"]
+        after_pc["cuda_kernels"].pop("sm_89::dead_kernel")
+        after_pc["source_markers"]["perf_note"] = 2
+        after_pc["source_markers"]["perf_note_tags"] = ["qkv_chunk_fallback", "unpinned_host"]
+        rmap = {
+            "native/src/models/h3/a.cpp": ["native/src/models/common/a.cpp"],
+            "native/src/models/ideogram4/a.cpp": ["native/src/models/common/a.cpp"],
+        }
+        # --deleted-kernel requires --matrix-receipt
+        ok, rep = rp.compare_snapshots(
+            before,
+            after_pc,
+            rmap,
+            allow_prod_consolidation=True,
+            deleted_tus={"native/src/engine/fake.cpp"},
+            deleted_kernels={"dead_kernel"},
+        )
+        assert not ok and any("--deleted-kernel requires --matrix-receipt" in ln for ln in rep), rep
+
+        ok, rep = rp.compare_snapshots(
+            before,
+            after_pc,
+            rmap,
+            allow_prod_consolidation=True,
+            matrix_receipt=good_matrix,
+            deleted_tus={"native/src/engine/fake.cpp"},
+            deleted_kernels={"dead_kernel"},
+        )
+        assert ok, rep
+
+        # Fails if a unique perf_note tag disappears
+        drop_tag = copy.deepcopy(after_pc)
+        drop_tag["source_markers"]["perf_note_tags"] = ["unpinned_host"]
+        ok, rep = rp.compare_snapshots(
+            before,
+            drop_tag,
+            rmap,
+            allow_prod_consolidation=True,
+            matrix_receipt=good_matrix,
+            deleted_tus={"native/src/engine/fake.cpp"},
+            deleted_kernels={"dead_kernel"},
+        )
+        assert not ok and any("qkv_chunk_fallback" in ln for ln in rep), rep
+
+        # Fails if register_model drops
+        drop_reg = copy.deepcopy(after_pc)
+        drop_reg["source_markers"]["register_model"] = 5
+        ok, rep = rp.compare_snapshots(
+            before,
+            drop_reg,
+            rmap,
+            allow_prod_consolidation=True,
+            matrix_receipt=good_matrix,
+            deleted_tus={"native/src/engine/fake.cpp"},
+            deleted_kernels={"dead_kernel"},
+        )
+        assert not ok and any("register_model" in ln for ln in rep), rep
+
+
 def main() -> int:
     test_windows_paths_and_flag_extraction()
     test_source_markers_ignore_comments_strings_and_include_guards()
     test_cuda_kernels_overloads_and_anon_ns_normalization()
     test_end_to_end_snapshot_and_compare_cases()
-    print("PASS test_check_refactor_parity (4/4 suites)")
+    test_test_and_prod_consolidation_modes()
+    print("PASS test_check_refactor_parity (5/5 suites)")
     return 0
 
 

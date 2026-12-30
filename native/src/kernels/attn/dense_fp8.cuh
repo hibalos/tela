@@ -15,14 +15,16 @@
 namespace tela::attn::detail {
 
 inline constexpr int k_bytes = tile * head_dim;
-inline constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+inline constexpr float k_log2e = 1.4426950408889634f;
+inline constexpr float scale_log2 = 0.08838834764831845f * k_log2e;
 
 struct DenseParams {
   Source src;
   const std::int32_t* order;
   DenseOperands ops;
-  int rows, tiles, heads, out_heads;
+  int rows, tiles, heads, out_heads, kv_heads;
   __nv_bfloat16* out;
+  const float* sinks;
   float pv_tau;
   float pv_eps;
   bool reverse_kv;
@@ -274,14 +276,30 @@ __device__ __forceinline__ void process_fp8_tile(std::uint32_t kt, std::uint32_t
   }
 }
 
-template <int warps, bool no_unroll_q>
-__device__ __forceinline__ bool load_q_stage(const DenseParams& p, unsigned char* smem, int h, int row0, int warp,
-                                             int lane, int gid, std::uint32_t (&qa)[4][4], float (&qs)[2]) {
+template <int warps, bool no_unroll_q, bool with_sinks = false>
+__device__ __forceinline__ bool load_q_stage(const DenseParams& p, unsigned char* smem, int h, int kv_h, int row0,
+                                             int warp, int lane, int gid, std::uint32_t (&qa)[4][4], float (&qs)[2],
+                                             float* eff_sink = nullptr) {
   constexpr int block_rows = warps * 16;
   unsigned char* q8 = smem + warp * 16 * head_dim;
   float* qscale = reinterpret_cast<float*>(smem + block_rows * head_dim) + warp * 16;
+  float* qsink = reinterpret_cast<float*>(smem + block_rows * head_dim) + block_rows + warp * 16;
   bool any_query = false;
   if (p.ops.q) {
+    float km_rot[4] = {0.f, 0.f, 0.f, 0.f};
+    float sink_log2 = 0.f;
+    const bool use_sinks = with_sinks && (p.sinks != nullptr);
+    if (use_sinks) {
+      sink_log2 = p.sinks[h] * k_log2e;
+      if (p.src.input != Input::centred) {
+        const float4 km = *reinterpret_cast<const float4*>(p.ops.k_mean + kv_h * head_dim + 4 * lane);
+        km_rot[0] = km.x;
+        km_rot[1] = km.y;
+        km_rot[2] = km.z;
+        km_rot[3] = km.w;
+        rotate(km_rot, lane);
+      }
+    }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #pragma unroll(no_unroll_q ? 1 : 16)
 #endif
@@ -297,15 +315,46 @@ __device__ __forceinline__ bool load_q_stage(const DenseParams& p, unsigned char
         }
       }
       *reinterpret_cast<std::uint32_t*>(q8 + ptx::swizzle_xor8(i, lane >> 2, head_dim) + 4 * (lane & 3)) = word;
-      if (lane == 0) qscale[i] = qs_i;
+      if (use_sinks) {
+        float dot = 0.f;
+        if (qs_i >= 0.f && p.src.input != Input::centred) {
+          dot = float(static_cast<std::int8_t>(word & 0xffu)) * km_rot[0] +
+                float(static_cast<std::int8_t>((word >> 8) & 0xffu)) * km_rot[1] +
+                float(static_cast<std::int8_t>((word >> 16) & 0xffu)) * km_rot[2] +
+                float(static_cast<std::int8_t>(word >> 24)) * km_rot[3];
+#pragma unroll
+          for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        }
+        if (lane == 0) qsink[i] = sink_log2 - dot * qs_i;
+      }
+      if (lane == 0) qscale[i] = qs_i >= 0.f ? fmaxf(qs_i, 1e-30f) : -1.f;
     }
   } else {
+    float4 km = make_float4(0.f, 0.f, 0.f, 0.f);
+    float sink_log2 = 0.f;
+    const bool use_sinks = with_sinks && (p.sinks != nullptr);
+    if (use_sinks) {
+      sink_log2 = p.sinks[h] * k_log2e;
+      if (p.src.input != Input::centred) {
+        km = *reinterpret_cast<const float4*>(p.ops.k_mean + kv_h * head_dim + 4 * lane);
+      }
+    }
     for (int i = 0; i < 16; ++i) {
       const int r = row0 + i, e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
       float x[4] = {0.f, 0.f, 0.f, 0.f};
-      if (e >= 0 && e < p.src.queries) {
+      const bool live = e >= 0 && e < p.src.queries;
+      if (live) {
         any_query = true;
         load_head_row(p.src.q, p.src.q_norm, p.src, e, h, lane, x);
+      }
+      if (use_sinks) {
+        float dot = 0.f;
+        if (live && p.src.input != Input::centred) {
+          dot = x[0] * km.x + x[1] * km.y + x[2] * km.z + x[3] * km.w;
+#pragma unroll
+          for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        }
+        if (lane == 0) qsink[i] = sink_log2 - dot * scale_log2;
       }
       rotate(x, lane);
       float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
@@ -314,7 +363,7 @@ __device__ __forceinline__ bool load_q_stage(const DenseParams& p, unsigned char
       const float inv = a > 0.f ? 127.f / a : 0.f;
       *reinterpret_cast<std::uint32_t*>(q8 + ptx::swizzle_xor8(i, lane >> 2, head_dim) + 4 * (lane & 3)) =
           pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv);
-      if (lane == 0) qscale[i] = (e >= 0 && e < p.src.queries) ? a * (scale_log2 / 127.f) : -1.f;
+      if (lane == 0) qscale[i] = live ? fmaxf(a * (scale_log2 / 127.f), 1e-30f) : -1.f;
     }
   }
   __syncwarp();
@@ -324,6 +373,14 @@ __device__ __forceinline__ bool load_q_stage(const DenseParams& p, unsigned char
     ptx::ldsm4(qa[kc], ptx::to_smem(q8) + ptx::swizzle_xor8(row, 2 * kc + (lane >> 4), head_dim));
   qs[0] = qscale[gid];
   qs[1] = qscale[gid + 8];
+  if constexpr (with_sinks) {
+    if (p.sinks != nullptr && eff_sink != nullptr) {
+      eff_sink[0] = qsink[gid];
+      eff_sink[1] = qsink[gid + 8];
+    }
+  } else {
+    (void)eff_sink;
+  }
   return __syncthreads_or(any_query);
 }
 

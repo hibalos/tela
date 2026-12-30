@@ -263,9 +263,11 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
       float y0 = o[nt][2 * rr] * inv * vs.x;
       float y1 = o[nt][2 * rr + 1] * inv * vs.y;
       if constexpr (AddMean) {
-        const float2 vm = *reinterpret_cast<const float2*>(v_mean + h * 128 + d);
-        y0 += vm.x;
-        y1 += vm.y;
+        if (v_mean != nullptr) {
+          const float2 vm = *reinterpret_cast<const float2*>(v_mean + h * 128 + d);
+          y0 += vm.x;
+          y1 += vm.y;
+        }
       }
       const __nv_bfloat162 packed = __floats2bfloat162_rn(y0, y1);
       if constexpr (CsStore) {

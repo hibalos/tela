@@ -7,103 +7,45 @@ import argparse
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import gate_contract  # noqa: E402
 
-
-def _fmt_cmd(cmd: list[str]) -> str:
-    return " ".join(shlex.quote(c) for c in cmd)
+ROOT = gate_contract.ROOT
 
 
 def _run(cmd: list[str], env: dict[str, str] | None = None) -> None:
-    print(f"\n==> {_fmt_cmd(cmd)}", flush=True)
+    print(f"\n==> {gate_contract.fmt_cmd(cmd)}", flush=True)
     rc = subprocess.run(cmd, cwd=ROOT, env=env).returncode
     if rc != 0:
-        print(f"\nPREMERGE GATE FAILED (exit {rc}): {_fmt_cmd(cmd)}", file=sys.stderr, flush=True)
+        print(f"\nPREMERGE GATE FAILED (exit {rc}): {gate_contract.fmt_cmd(cmd)}", file=sys.stderr, flush=True)
         raise SystemExit(rc)
 
 
-def _ctest_cfg_flags(build_dir: Path) -> list[str]:
-    cache = build_dir / "CMakeCache.txt"
-    if cache.is_file() and re.search(r"^CMAKE_CONFIGURATION_TYPES:[^=]*=\S+", cache.read_text(errors="replace"), re.M):
-        return ["-C", "Release"]
-    if os.name == "nt" and (build_dir / "Release").is_dir():
-        return ["-C", "Release"]
-    return []
-
-
 def _default_ctest_jobs() -> int:
-    return min(max(1, os.cpu_count() or 1), 4)
+    return min(gate_contract.default_ctest_jobs(), 4)
 
 
 def _ctest_zero_skip(
     build_dir: Path, label: str, filt: str | None, repeat: int = 1, hide_gpu: bool = False, jobs: int | None = None
 ) -> None:
-    cfg = _ctest_cfg_flags(build_dir)
-    list_cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", label, "-N"]
-    if filt:
-        list_cmd += ["-R", filt]
-    list_out = subprocess.check_output(list_cmd, cwd=ROOT, text=True)
-    m = re.search(r"Total Tests:\s*(\d+)", list_out)
-    expected = int(m.group(1)) if m else 0
-    if expected <= 0:
-        print(f"\nPREMERGE GATE FAILED: 0 tests matched label '{label}' (cmd: {_fmt_cmd(list_cmd)})", file=sys.stderr)
-        raise SystemExit(1)
-
     n_jobs = _default_ctest_jobs() if jobs is None else max(1, jobs)
-    cmd = [
-        "ctest",
-        "--test-dir",
-        str(build_dir),
-        *cfg,
-        "-L",
+    gate_contract.ctest_zero_skip(
+        build_dir,
         label,
-        "-j",
-        str(n_jobs),
-        "--no-tests=error",
-        "--output-on-failure",
-    ]
-    if filt:
-        cmd += ["-R", filt]
-    if repeat > 1:
-        cmd += ["--repeat", f"until-fail:{repeat}"]
-    env = os.environ.copy()
-    if hide_gpu:
-        env["CUDA_VISIBLE_DEVICES"] = ""
-        print(f"\n==> CUDA_VISIBLE_DEVICES=\"\" {_fmt_cmd(cmd)}", flush=True)
-    else:
-        print(f"\n==> {_fmt_cmd(cmd)}", flush=True)
-
-    proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    lines: list[str] = []
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        lines.append(line)
-    rc = proc.wait()
-    log = "".join(lines)
-    if rc != 0:
-        print(f"\nPREMERGE GATE FAILED (exit {rc}): {_fmt_cmd(cmd)}", file=sys.stderr, flush=True)
-        raise SystemExit(rc)
-
-    passed = sum(1 for ln in lines if re.search(r"   Passed\s+\d", ln))
-    expected_runs = expected * repeat
-    skipped = re.search(r"\*\*\*Skipped|Not Run|did not run", log)
-    summary_ok = re.search(rf"100% tests passed(, 0 tests failed)? out of {expected}\b", log)
-    if skipped or not summary_ok or passed != expected_runs:
-        print(
-            f"\nPREMERGE GATE FAILED: expected {expected}/{expected} '{label}' tests passed ({expected_runs} runs) "
-            f"with 0 skipped (counted passed={passed}, skipped={bool(skipped)})",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
+        filt=filt,
+        repeat=repeat,
+        hide_gpu=hide_gpu,
+        jobs=n_jobs,
+        cwd=ROOT,
+    )
 
 
 def _detect_dead_wiring_base() -> str | None:
@@ -186,8 +128,12 @@ def _spills_cmd(build_dir: Path, baseline: str | None) -> list[str]:
     return cmd
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _find_shared_lib(build_dir: Path, stem: str) -> Path | None:
-    if os.name == "nt":
+    if _is_windows():
         cands = [build_dir / "Release" / f"{stem}.dll", build_dir / f"{stem}.dll"]
     else:
         cands = [build_dir / f"lib{stem}.so", build_dir / "lib" / f"lib{stem}.so"]
@@ -201,14 +147,18 @@ def step_abi(build_dir: Path) -> None:
         ("tela", "scripts/abi_exports_tela.txt"),
         ("tela_w4a4", "scripts/abi_exports_w4a4.txt"),
     )
-    found_any = False
+    missing: list[str] = []
     for stem, manifest in pairs:
         lib = _find_shared_lib(build_dir, stem)
-        if lib is not None:
+        if lib is None:
+            missing.append(stem)
+        else:
             cmd += ["--lib", str(lib), "--manifest", manifest]
-            found_any = True
-    if not found_any:
-        print(f"\nPREMERGE GATE FAILED: no libtela/libtela_w4a4 shared libraries found in {build_dir}", file=sys.stderr)
+    if missing:
+        print(
+            f"\nPREMERGE GATE FAILED: missing required ABI shared library(ies) {missing} in {build_dir}",
+            file=sys.stderr,
+        )
         raise SystemExit(1)
     _run(cmd)
 
@@ -224,14 +174,14 @@ def _run_parallel(cmds: list[list[str]]) -> None:
     failed: tuple[list[str], int] | None = None
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for cmd, rc, out in pool.map(_exec, cmds):
-            print(f"\n==> {_fmt_cmd(cmd)}", flush=True)
+            print(f"\n==> {gate_contract.fmt_cmd(cmd)}", flush=True)
             if out:
                 print(out, end="" if out.endswith("\n") else "\n", flush=True)
             if rc != 0 and failed is None:
                 failed = (cmd, rc)
     if failed is not None:
         cmd, rc = failed
-        print(f"\nPREMERGE GATE FAILED (exit {rc}): {_fmt_cmd(cmd)}", file=sys.stderr, flush=True)
+        print(f"\nPREMERGE GATE FAILED (exit {rc}): {gate_contract.fmt_cmd(cmd)}", file=sys.stderr, flush=True)
         raise SystemExit(rc)
 
 
@@ -245,6 +195,8 @@ def step_lint(base: str | None = None) -> None:
         style_cmd,
         [py, "scripts/perf_lint.py", "--strict"],
         [py, "scripts/verify_seppia_sync.py"],
+        [py, "scripts/test_gate_contract.py"],
+        [py, "scripts/test_check_sdk_install.py"],
         [py, "scripts/test_verify_seppia_sync.py"],
         [py, "scripts/test_perf_lint.py"],
         [py, "scripts/test_check_nsys_budget.py"],
@@ -269,15 +221,19 @@ def step_lint(base: str | None = None) -> None:
 def step_gpu(build_dir: Path, filt: str | None, baseline: str | None) -> None:
     py = sys.executable
     _run(_spills_cmd(build_dir, baseline))
-    if sys.platform.startswith("linux") and (
-        (build_dir / "CMakeFiles" / "tela-cli.dir").is_dir() or (build_dir / "CMakeFiles" / "tela.dir").is_dir()
-    ):
+    if sys.platform.startswith("linux"):
+        if not (
+            (build_dir / "CMakeFiles" / "tela-cli.dir").is_dir()
+            or (build_dir / "CMakeFiles" / "tela.dir").is_dir()
+        ):
+            print(
+                f"\nPREMERGE GATE FAILED: missing CMake object dirs (CMakeFiles/tela-cli.dir or tela.dir) "
+                f"for check_dead_kernels.py in {build_dir}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
         _run([py, "scripts/check_dead_kernels.py", "--build", str(build_dir)])
-    cfg = _ctest_cfg_flags(build_dir)
-    l0_cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", "l0", "--no-tests=error", "--output-on-failure"]
-    if filt:
-        l0_cmd += ["-R", filt]
-    _run(l0_cmd)
+    _ctest_zero_skip(build_dir, "l0", filt, repeat=1, hide_gpu=False, jobs=1)
     san_cmd = [py, str(ROOT / "scripts" / "check_cuda_sanitizers.py"), "--build", str(build_dir)]
     if filt:
         san_cmd += ["--filter", filt]
@@ -323,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--manifest is required with --step release-gpu")
         if args.tela_bin:
             bin_path = args.tela_bin
-        elif os.name == "nt":
+        elif _is_windows():
             rel_exe = build_dir / "Release" / "tela.exe"
             bin_path = str(rel_exe if rel_exe.is_file() else (build_dir / "tela.exe"))
         else:
@@ -377,11 +333,7 @@ def main(argv: list[str] | None = None) -> int:
         _run([sys.executable, "scripts/check_dead_kernels.py", "--build", str(build_dir)])
         return 0
     if args.step == "ctest-l0":
-        cfg = _ctest_cfg_flags(build_dir)
-        cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", "l0", "--no-tests=error", "--output-on-failure"]
-        if args.filter:
-            cmd += ["-R", args.filter]
-        _run(cmd)
+        _ctest_zero_skip(build_dir, "l0", args.filter, repeat=1, hide_gpu=False, jobs=1)
         return 0
     if args.step == "gpu":
         step_gpu(build_dir, args.filter, args.baseline)

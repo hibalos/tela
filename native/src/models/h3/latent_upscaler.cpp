@@ -9,6 +9,7 @@
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
+#include "core/safetensors_cuda.h"
 #include "kernels/conv/conv3d_bf16.h"
 #include "kernels/linear/blas.h"
 #include "kernels/norm/norm.h"

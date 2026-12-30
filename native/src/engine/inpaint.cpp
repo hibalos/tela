@@ -200,13 +200,13 @@ DiffDiffusion parse_diff_diffusion(std::string_view key, std::string_view value)
   return parse::named(key, value, k_diff, parse::ascii_lower(value));
 }
 
-CanvasMedia load_canvas(const std::filesystem::path& path, int max_frames, double target_fps) {
+CanvasMedia load_canvas(const std::filesystem::path& path, int max_frames, double target_fps, const ClipScale& scale) {
   check_file(path, "canvas");
   if (is_image_path(path)) {
-    Picture pic = read_picture(path);
+    Picture pic = read_picture(path, {}, scale);
     return {std::move(pic.rgb), 1, pic.width, pic.height, {}, 0, 0};
   }
-  Clip clip = read_clip(path, max_frames, target_fps);
+  Clip clip = read_clip(path, max_frames, target_fps, {}, scale);
   return {std::move(clip.frames), clip.count, clip.width, clip.height,
           std::move(clip.audio), clip.audio_samples, clip.audio_rate};
 }
@@ -239,11 +239,12 @@ std::vector<float> mask_from_rgb(const std::uint8_t* rgb, int src_frames, int sr
 
 std::vector<float> load_mask(const MaskSpec& spec, int dst_frames, int dst_h, int dst_w, double target_fps) {
   check_file(spec.path, "mask");
+  const ClipScale scale{ClipScaleMode::exact, dst_w, dst_h, 0.0, "bilinear"};
   if (is_image_path(spec.path)) {
-    const Picture pic = read_picture(spec.path);
+    const Picture pic = read_picture(spec.path, {}, scale);
     return mask_from_rgb(pic.rgb.data(), 1, pic.height, pic.width, dst_frames, dst_h, dst_w, spec);
   }
-  const Clip clip = read_clip(spec.path, dst_frames, target_fps);
+  const Clip clip = read_clip(spec.path, dst_frames, target_fps, {}, scale);
   return mask_from_rgb(clip.frames.data(), clip.count, clip.height, clip.width, dst_frames, dst_h, dst_w, spec);
 }
 

@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/perf.h"
 #include "core/sha256.h"
+#include "tela/version.h"
 
 #include <cuda_runtime.h>
 
@@ -333,7 +334,7 @@ Cache::Result Cache::refresh(const tela_inputs& in, const Geometry& g, bool is_b
 
 std::string prompt_blob_key(const PromptKeyInputs& in) {
   Sha256 h;
-  h.update_len_str(in.version);
+  h.update_len_str(in.version.empty() ? std::string_view(TELA_VERSION) : in.version);
   hash_file_stamp(h, in.text_encoder);
   hash_file_stamp(h, in.tokenizer_dir.empty() ? std::filesystem::path{} : in.tokenizer_dir / "vocab.json");
   hash_file_stamp(h, in.tokenizer_dir.empty() ? std::filesystem::path{} : in.tokenizer_dir / "merges.txt");

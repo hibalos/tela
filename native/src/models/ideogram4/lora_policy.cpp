@@ -75,7 +75,7 @@ std::optional<lora::Alias> lora_alias(const ArchConfig& arch, std::string_view r
   return std::nullopt;
 }
 
-lora::KeyPolicy lora_policy(const ArchConfig& arch) noexcept {
+lora::KeyOps lora_policy(const ArchConfig& arch) noexcept {
   return {&arch, &policy_alias, nullptr, nullptr, nullptr};
 }
 

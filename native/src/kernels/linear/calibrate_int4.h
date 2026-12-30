@@ -39,6 +39,7 @@ struct CacheLoraEntry {
   float strength = 0.f;
   std::uint64_t size = 0;
   std::filesystem::path path = {};
+  std::string blocks_spec = {};
 };
 
 struct CacheKeyInputs {

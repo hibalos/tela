@@ -20,7 +20,7 @@ std::optional<OverlayAliasMatch> resolve_h3_overlay_name(const Safetensors& over
                                                          std::string_view rel_name);
 bool is_h3_overlay_tensor(std::string_view tensor_name);
 bool is_h3_basis_tensor(std::string_view tensor_name) noexcept;
-lora::KeyPolicy lora_policy() noexcept;
+lora::KeyOps lora_policy() noexcept;
 
 bool has_dit_overlay_tensors(const std::filesystem::path& path);
 bool has_dit_adapter_tensors(const std::filesystem::path& path);

@@ -20,7 +20,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 import check_spills  # noqa: E402
-import premerge_gate  # noqa: E402
+import gate_contract  # noqa: E402
 
 CPP_EXTS = frozenset({".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu", ".c"})
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
@@ -50,7 +50,11 @@ ANON_NS_DEMANGLED_RE = re.compile(r"(?:\(anonymous namespace\)|_GLOBAL__N_[A-Za-
 NM_LINE_RE = re.compile(r"^[0-9a-fA-F]+\s+([A-Za-z?])\s+(.+)$")
 INTERNAL_SYM_TOKENS = ("(anonymous namespace)", "{lambda", ".cold", ".constprop", ".isra", ".part", ".lto_priv", "[clone ")
 CONSERVED_MARKERS = ("perf_note", "nvtx", "register_model")
-CONSERVED_CTEST_LABELS = frozenset({"cpu", "mt", "l0", "l1", "sanitizer_fast", "bench"})
+CONSERVED_CTEST_LABELS = gate_contract.CONSERVED_CTEST_LABELS
+CONSERVED_TEST_FP_FLAGS = frozenset({"-fno-fast-math", "-ffp-contract=off"})
+PERF_NOTE_TAG_RE = re.compile(
+    r'\bperf::state\s*\(\s*\)\s*\.\s*note(?:_engine)?\s*\(\s*"((?:\\.|[^"\\\n])*)"'
+)
 
 
 def norm_posix_path(raw: str) -> str:
@@ -211,20 +215,30 @@ def collect_compile_flags(repo_root: Path, build_dir: Path | None) -> dict[str, 
     return {k: sorted(v) for k, v in sorted(by_file.items())}
 
 
-def strip_cpp_comments(text: str) -> str:
+def strip_cpp_comments(text: str, *, keep_strings: bool = False) -> str:
     def _repl(m: re.Match[str]) -> str:
         s = m.group(0)
         if s.startswith("//"):
             return ""
         if s.startswith("/*"):
             return "\n" * s.count("\n")
+        if keep_strings:
+            return s
         return '""' if s.startswith('"') else "''"
 
     return COMMENT_OR_STR_RE.sub(_repl, text)
 
 
-def collect_source_markers(repo_root: Path, scopes: list[str]) -> dict[str, int]:
-    counts = {"perf_note": 0, "nvtx": 0, "register_model": 0, "ifdef_guard": 0, "total_code_lines": 0, "files_scanned": 0}
+def collect_source_markers(repo_root: Path, scopes: list[str]) -> dict[str, object]:
+    counts: dict[str, object] = {
+        "perf_note": 0,
+        "nvtx": 0,
+        "register_model": 0,
+        "ifdef_guard": 0,
+        "total_code_lines": 0,
+        "files_scanned": 0,
+    }
+    perf_note_tags: set[str] = set()
     seen: set[Path] = set()
     for scope in scopes:
         base = (repo_root / norm_posix_path(scope)).resolve()
@@ -235,23 +249,29 @@ def collect_source_markers(repo_root: Path, scopes: list[str]) -> dict[str, int]
             if path.suffix.lower() not in CPP_EXTS or path in seen:
                 continue
             seen.add(path)
-            counts["files_scanned"] += 1
-            stripped = strip_cpp_comments(path.read_text(encoding="utf-8", errors="replace"))
-            counts["perf_note"] += len(PERF_NOTE_RE.findall(stripped))
-            counts["nvtx"] += len(NVTX_RE.findall(stripped))
-            counts["register_model"] += len(REG_MODEL_RE.findall(stripped))
+            counts["files_scanned"] = int(counts["files_scanned"]) + 1
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            stripped = strip_cpp_comments(raw_text)
+            keep_str = strip_cpp_comments(raw_text, keep_strings=True)
+            counts["perf_note"] = int(counts["perf_note"]) + len(PERF_NOTE_RE.findall(stripped))
+            counts["nvtx"] = int(counts["nvtx"]) + len(NVTX_RE.findall(stripped))
+            counts["register_model"] = int(counts["register_model"]) + len(REG_MODEL_RE.findall(stripped))
+            for tag_m in PERF_NOTE_TAG_RE.finditer(keep_str):
+                if tag_m.group(1):
+                    perf_note_tags.add(tag_m.group(1))
             for line in stripped.splitlines():
                 if line.strip():
-                    counts["total_code_lines"] += 1
+                    counts["total_code_lines"] = int(counts["total_code_lines"]) + 1
                 if IFDEF_LINE_RE.match(line) and not INCLUDE_GUARD_RE.match(line):
-                    counts["ifdef_guard"] += 1
+                    counts["ifdef_guard"] = int(counts["ifdef_guard"]) + 1
+    counts["perf_note_tags"] = sorted(perf_note_tags)
     return counts
 
 
 def collect_ctest_tests(build_dir: Path | None, ctest_bin: str = "ctest") -> list[str] | None:
     if build_dir is None or not (build_dir / "CTestTestfile.cmake").is_file():
         return None
-    cmd = [ctest_bin, "--test-dir", str(build_dir), *premerge_gate._ctest_cfg_flags(build_dir), "-N"]
+    cmd = [ctest_bin, "--test-dir", str(build_dir), *gate_contract.ctest_cfg_flags(build_dir), "-N"]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(f"ctest -N failed (rc={proc.returncode}): {proc.stderr.strip()}")
@@ -265,7 +285,7 @@ def collect_ctest_metadata(build_dir: Path | None, ctest_bin: str = "ctest") -> 
         ctest_bin,
         "--test-dir",
         str(build_dir),
-        *premerge_gate._ctest_cfg_flags(build_dir),
+        *gate_contract.ctest_cfg_flags(build_dir),
         "--show-only=json-v1",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -385,16 +405,63 @@ def parse_rename_map(raw_items: list[str]) -> dict[str, list[str]]:
     return mapping
 
 
+def _is_test_tu(path_s: str) -> bool:
+    return path_s.startswith(("native/tests/", "tests/"))
+
+
 def compare_snapshots(
     before: dict,
     after: dict,
     rename_map: dict[str, list[str]],
     allow_reg_delta: bool = False,
     strict_symbols: bool = False,
+    *,
+    allow_test_consolidation: bool = False,
+    allow_prod_consolidation: bool = False,
+    matrix_receipt: Path | None = None,
+    purge_receipt: Path | None = None,
+    deleted_tus: set[str] | None = None,
+    deleted_kernels: set[str] | None = None,
+    protected_tests: set[str] | None = None,
 ) -> tuple[bool, list[str]]:
     lines: list[str] = []
     ok = True
     checked = 0
+    norm_deleted_tus = {norm_posix_path(p) for p in (deleted_tus or set())}
+    norm_deleted_kernels = set(deleted_kernels or set())
+    norm_protected_tests = set(protected_tests or set())
+
+    if allow_test_consolidation:
+        if matrix_receipt is None:
+            ok = False
+            lines.append("[FAIL] test_consolidation: --allow-test-consolidation requires --matrix-receipt")
+        else:
+            m_ok, m_errs = gate_contract.validate_matrix_receipt(matrix_receipt)
+            if not m_ok:
+                ok = False
+                lines.extend(["[FAIL] test_consolidation: invalid matrix receipt", *(f"  {e}" for e in m_errs)])
+            else:
+                lines.append(f"[PASS] test_consolidation: matrix receipt verified ({matrix_receipt.name})")
+        if purge_receipt is None:
+            ok = False
+            lines.append("[FAIL] test_consolidation: --allow-test-consolidation requires --purge-receipt")
+        else:
+            p_ok, p_errs = gate_contract.validate_purge_receipt(purge_receipt)
+            if not p_ok:
+                ok = False
+                lines.extend(["[FAIL] test_consolidation: invalid purge receipt", *(f"  {e}" for e in p_errs)])
+            else:
+                lines.append(f"[PASS] test_consolidation: purge receipt verified ({purge_receipt.name})")
+
+    if allow_prod_consolidation and norm_deleted_kernels:
+        if matrix_receipt is None:
+            ok = False
+            lines.append("[FAIL] prod_consolidation: --deleted-kernel requires --matrix-receipt")
+        else:
+            m_ok, m_errs = gate_contract.validate_matrix_receipt(matrix_receipt)
+            if not m_ok:
+                ok = False
+                lines.extend(["[FAIL] prod_consolidation: invalid matrix receipt", *(f"  {e}" for e in m_errs)])
 
     b_flags, a_flags = before.get("compile_flags") or {}, after.get("compile_flags") or {}
     if b_flags:
@@ -405,12 +472,27 @@ def compare_snapshots(
         else:
             errs: list[str] = []
             for old_p, old_fl in sorted(b_flags.items()):
+                if allow_test_consolidation and _is_test_tu(old_p) and old_p not in a_flags and old_p not in rename_map:
+                    continue
+                if allow_prod_consolidation and old_p in norm_deleted_tus:
+                    continue
                 for new_p in rename_map.get(old_p, [old_p]):
                     if new_p not in a_flags:
                         errs.append(f"  missing TU: {old_p} -> {new_p}")
                     elif a_flags[new_p] != old_fl:
+                        missing_fl = sorted(set(old_fl) - set(a_flags[new_p]))
+                        added_fl = sorted(set(a_flags[new_p]) - set(old_fl))
+                        if allow_prod_consolidation and old_p in rename_map and not missing_fl:
+                            continue
                         tag = f"{old_p} -> {new_p}" if new_p != old_p else old_p
-                        errs.append(f"  flag drift in {tag}: missing={sorted(set(old_fl) - set(a_flags[new_p]))} added={sorted(set(a_flags[new_p]) - set(old_fl))}")
+                        errs.append(f"  flag drift in {tag}: missing={missing_fl} added={added_fl}")
+            if allow_test_consolidation:
+                for p, old_fl in sorted(b_flags.items()):
+                    if _is_test_tu(p) and p in a_flags:
+                        req_fp = CONSERVED_TEST_FP_FLAGS & set(old_fl)
+                        dropped_fp = sorted(req_fp - set(a_flags[p]))
+                        if dropped_fp:
+                            errs.append(f"  dropped FP flags on surviving test TU {p}: {dropped_fp}")
             ok &= not errs
             lines.extend([f"[FAIL] compile_flags: {len(errs)} violation(s) across {len(b_flags)} TU(s)", *errs[:30]] if errs else [f"[PASS] compile_flags: {len(b_flags)} TU(s) conserved"])
     else:
@@ -426,6 +508,9 @@ def compare_snapshots(
             errs = []
             for k, bm in sorted(b_kern.items()):
                 if (am := a_kern.get(k)) is None:
+                    k_short = k.split("::", 1)[-1]
+                    if allow_prod_consolidation and (k in norm_deleted_kernels or k_short in norm_deleted_kernels):
+                        continue
                     errs.append(f"  missing kernel: {k}")
                     continue
                 bad = [f"{m} {bm[m]}->{am[m]}" for m in ("stl", "ldl", "local") if am[m] > bm[m]]
@@ -444,6 +529,16 @@ def compare_snapshots(
         if a_tests is None:
             ok = False
             lines.append(f"[FAIL] ctest_tests: present in before ({len(b_tests)}) but missing in after")
+        elif allow_test_consolidation:
+            missing_prot = sorted((norm_protected_tests & set(b_tests)) - set(a_tests))
+            if not a_tests:
+                ok = False
+                lines.append("[FAIL] ctest_tests: after snapshot has 0 tests under --allow-test-consolidation")
+            elif missing_prot:
+                ok = False
+                lines.append(f"[FAIL] ctest_tests: protected test(s) dropped: {missing_prot}")
+            else:
+                lines.append(f"[PASS] ctest_tests: consolidated {len(b_tests)}->{len(a_tests)} test(s) (receipt-verified)")
         elif missing_t := sorted(set(b_tests) - set(a_tests)):
             ok = False
             lines.append(f"[FAIL] ctest_tests: {len(missing_t)} dropped test(s): {missing_t[:20]}")
@@ -460,6 +555,26 @@ def compare_snapshots(
         if a_lbls is None:
             ok = False
             lines.append(f"[FAIL] ctest_labels: present in before ({len(b_lbls)}) but missing in after")
+        elif allow_test_consolidation:
+            errs = []
+            before_classes = {str(lbl) for lbls in b_lbls.values() for lbl in lbls if str(lbl) in CONSERVED_CTEST_LABELS}
+            after_classes = {str(lbl) for lbls in a_lbls.values() for lbl in lbls if str(lbl) in CONSERVED_CTEST_LABELS}
+            emptied = sorted(before_classes - after_classes)
+            if emptied:
+                errs.append(f"  conserved CTest label class(es) emptied: {emptied}")
+            for tname in sorted(norm_protected_tests):
+                if tname in b_lbls:
+                    req = {str(l) for l in b_lbls[tname] if str(l) in CONSERVED_CTEST_LABELS}
+                    got = {str(l) for l in a_lbls.get(tname, [])}
+                    dropped = sorted(req - got)
+                    if dropped:
+                        errs.append(f"  protected test '{tname}' dropped labels: {dropped}")
+            ok &= not errs
+            lines.extend(
+                [f"[FAIL] ctest_labels: {len(errs)} violation(s) under --allow-test-consolidation", *errs[:30]]
+                if errs
+                else [f"[PASS] ctest_labels: all conserved label classes preserved ({','.join(sorted(before_classes))})"]
+            )
         else:
             errs = []
             for tname, old_labs in sorted(b_lbls.items()):
@@ -488,6 +603,8 @@ def compare_snapshots(
         else:
             errs = []
             for tname, old_info in sorted(b_meta.items()):
+                if allow_test_consolidation and tname not in a_meta and tname not in norm_protected_tests:
+                    continue
                 new_info = a_meta.get(tname) or {}
                 old_locks = set(old_info.get("resource_lock") or [])
                 new_locks = set(new_info.get("resource_lock") or [])
@@ -518,6 +635,25 @@ def compare_snapshots(
         elif int(b_m.get("files_scanned", 0)) > 0 and int(a_m.get("files_scanned", 0)) == 0:
             ok = False
             lines.append(f"[FAIL] source_markers: before scanned {int(b_m['files_scanned'])} file(s) but after scanned 0")
+        elif allow_prod_consolidation:
+            errs = []
+            if int(b_m.get("register_model", 0)) != int(a_m.get("register_model", 0)):
+                errs.append(
+                    f"  register_model: before={int(b_m.get('register_model', 0))} after={int(a_m.get('register_model', 0))}"
+                )
+            b_tags = set(b_m.get("perf_note_tags") or [])
+            a_tags = set(a_m.get("perf_note_tags") or [])
+            dropped_tags = sorted(b_tags - a_tags)
+            if dropped_tags:
+                errs.append(f"  dropped unique perf_note tag(s): {dropped_tags}")
+            ok &= not errs
+            if errs:
+                lines.extend([f"[FAIL] source_markers: {len(errs)} prod-consolidation violation(s)", *errs])
+            else:
+                lines.append(
+                    f"[PASS] source_markers: unique perf_note_tags conserved ({len(b_tags)}->{len(a_tags)}), "
+                    f"register_model={b_m.get('register_model', 0)}"
+                )
         else:
             errs = [f"  {k}: before={int(b_m.get(k, 0))} after={int(a_m.get(k, 0))} (delta={int(a_m.get(k, 0)) - int(b_m.get(k, 0)):+d})" for k in CONSERVED_MARKERS if int(b_m.get(k, 0)) != int(a_m.get(k, 0))]
             ok &= not errs
@@ -583,6 +719,13 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--rename-map", action="append", default=[], help="TU rename/split mapping: old=new or old=new1,new2 (repeatable)")
     cp.add_argument("--allow-reg-delta", action="store_true", help="Allow CUDA kernel register count changes (still blocks spill regressions)")
     cp.add_argument("--strict-symbols", action="store_true", help="Fail if any defined tela:: T symbol disappears")
+    cp.add_argument("--allow-test-consolidation", action="store_true", help="Approve N:1 test collapse (requires --matrix-receipt and --purge-receipt)")
+    cp.add_argument("--allow-prod-consolidation", action="store_true", help="Approve production consolidation (--deleted-tu, N:1 --rename-map, unique perf_note_tags)")
+    cp.add_argument("--matrix-receipt", default=None, help="Passing receipt JSON from matrix ledger verification")
+    cp.add_argument("--purge-receipt", default=None, help="Passing receipt JSON from mutation purge verification")
+    cp.add_argument("--deleted-tu", action="append", default=[], help="Explicitly deleted production TU path (with --allow-prod-consolidation)")
+    cp.add_argument("--deleted-kernel", action="append", default=[], help="Explicitly deleted CUDA kernel name (with --allow-prod-consolidation + --matrix-receipt)")
+    cp.add_argument("--protected-test", action="append", default=[], help="Protected CTest name that must not be dropped under --allow-test-consolidation")
 
     args = ap.parse_args(argv)
     if args.cmd == "snapshot":
@@ -624,7 +767,20 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"check_refactor_parity: {exc}", file=sys.stderr)
         return 2
-    ok, report = compare_snapshots(before, after, rename_map, args.allow_reg_delta, args.strict_symbols)
+    ok, report = compare_snapshots(
+        before,
+        after,
+        rename_map,
+        args.allow_reg_delta,
+        args.strict_symbols,
+        allow_test_consolidation=args.allow_test_consolidation,
+        allow_prod_consolidation=args.allow_prod_consolidation,
+        matrix_receipt=Path(args.matrix_receipt) if args.matrix_receipt else None,
+        purge_receipt=Path(args.purge_receipt) if args.purge_receipt else None,
+        deleted_tus=set(args.deleted_tu),
+        deleted_kernels=set(args.deleted_kernel),
+        protected_tests=set(args.protected_test),
+    )
     print("\n".join(report))
     return 0 if ok else 1
 

@@ -291,8 +291,8 @@ void test_options_and_canvas_guards() {
   const auto defs = model::option_defs();
   const auto it = std::find_if(defs.begin(), defs.end(),
                                [](const engine::OptionDef& d) { return d.key == "prefix-noise-aug"; });
-  require(it != defs.end() && it->kind == engine::OptionKind::number && it->http == engine::HttpPolicy::allow,
-          "prefix-noise-aug registered in H3 option_defs as number + HttpPolicy::allow");
+  require(it != defs.end() && it->kind == engine::OptionKind::number && it->http == engine::HttpMode::allow,
+          "prefix-noise-aug registered in H3 option_defs as number + HttpMode::allow");
 
   const auto parse_h3 = [](std::initializer_list<std::string_view> pairs) {
     std::vector<std::string_view> v(pairs);

@@ -41,9 +41,11 @@ LAYER_BOUNDARY_DIRS = (
     "native/src/nn/",
     "native/src/plan/",
     "native/src/models/common/",
+    "native/src/serve/",
 )
 RAW_SM_DISPATCH_ALLOWED_FILES = {
     "native/src/gpu/profile.cpp",
+    "native/src/gpu/profile_host.cpp",
     "native/src/kernels/linear/blas.cpp",
 }
 RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("native/src/core/",)
@@ -51,7 +53,7 @@ MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "native/src/lora/keys.cpp": 1,
     "native/src/models/common/horizon_basis.cu": 1,
     "native/src/models/common/plato_key.cpp": 1,
-    "native/src/models/common/quantize.cpp": 2,
+    "native/src/models/common/quant_meta.cpp": 2,
 }
 OPT_DATA_MEMCPY_LEGACY_ALLOWLIST: dict[str, int] = {
     "native/src/models/h3/audio_vae.cpp": 2,
@@ -254,18 +256,21 @@ BAD_TRIM_GATE_RE = re.compile(r"direct_align_bytes\s*\(\s*\)\s*==\s*0[^\n]*trim_
 ADVISE_DONTNEED_RE = re.compile(r"(?:\.|->)advise_dontneed\s*\(")
 WIN32_NARROW_IO_RE = re.compile(r"(?:(?:\bstd::|(?<!\w)::)\s*fopen\s*\(|\b(?:std::filesystem|fs)::rename\s*\()")
 LAYER_INCLUDE_LEAK_BY_LAYER = {
-    "core": re.compile(r'#\s*include\s*["<](?:text/|gpu/|kernels/|lora/|nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h)'),
+    "core": re.compile(r'#\s*include\s*["<](?:text/|gpu/|kernels/|lora/|nn/|plan/|models/|engine/|serve/|tela/engine\.h|h3/engine\.h)'),
     "text": re.compile(
-        r'#\s*include\s*["<](?:gpu/|kernels/|lora/|nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h'
+        r'#\s*include\s*["<](?:gpu/|kernels/|lora/|nn/|plan/|models/|engine/|serve/|tela/engine\.h|h3/engine\.h'
         r'|cuda_runtime|cuda_bf16|cublas|curand|nvtx3'
         r'|core/(?:arena|capacity|check|cuda_raii|duty|fetch|heap|log|perf|pinned_uploader|ring|safetensors|spill_file)\.h)'
     ),
-    "gpu": re.compile(r'#\s*include\s*["<](?:lora/|nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h)'),
-    "kernels": re.compile(r'#\s*include\s*["<](?:lora/|nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h)'),
-    "lora": re.compile(r'#\s*include\s*["<](?:nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h)'),
-    "nn": re.compile(r'#\s*include\s*["<](?:models/|engine/|tela/engine\.h|h3/engine\.h)'),
-    "plan": re.compile(r'#\s*include\s*["<](?:models/|engine/|tela/engine\.h|h3/engine\.h)'),
-    "common": re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|tela/engine\.h|h3/engine\.h)'),
+    "gpu": re.compile(r'#\s*include\s*["<](?:lora/|nn/|plan/|models/|engine/|serve/|tela/engine\.h|h3/engine\.h)'),
+    "kernels": re.compile(r'#\s*include\s*["<](?:lora/|nn/|plan/|models/|engine/|serve/|tela/engine\.h|h3/engine\.h)'),
+    "lora": re.compile(r'#\s*include\s*["<](?:nn/|plan/|models/|engine/|serve/|tela/engine\.h|h3/engine\.h)'),
+    "nn": re.compile(r'#\s*include\s*["<](?:models/|engine/|serve/|tela/engine\.h|h3/engine\.h)'),
+    "plan": re.compile(r'#\s*include\s*["<](?:models/|engine/|serve/|tela/engine\.h|h3/engine\.h)'),
+    "common": re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|serve/|tela/engine\.h|h3/engine\.h)'),
+    "serve": re.compile(
+        r'#\s*include\s*["<](?:kernels/|lora/|nn/|apps/|models/(?!common/)|cuda_runtime|cuda_bf16|cuda_fp16|cuda\.h|cublas|curand|nvtx3)'
+    ),
 }
 MODEL_PRED_LEAK_RE = re.compile(
     r"\b(?:is|has)_(?:h3|qwen\w*|pih3|dit|vae|minimax|wan\w*|flux\w*|magi\w*|hunyuan\w*|ltx\w*|ideogram\w*|relayvsr\w*|seedvr\w*|moss\w*|z_image\w*)\s*(?:\(|=)",
@@ -1408,6 +1413,8 @@ def layer_of(rel: str) -> str | None:
         return "plan"
     if rel.startswith("native/src/models/common/"):
         return "common"
+    if rel.startswith("native/src/serve/"):
+        return "serve"
     return None
 
 

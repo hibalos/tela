@@ -263,7 +263,7 @@ void check_config_load_and_mrope() {
   }
 }
 
-void check_crush_case(const tela::text::Tokenizer& tok, const Config& cfg, const std::string& name, const nlohmann::json& ref,
+void check_crush_case(const seppia::text::Tokenizer& tok, const Config& cfg, const std::string& name, const nlohmann::json& ref,
                       const std::string& prompt) {
   const auto sheet_hw = ref.at("sheet_hw").get<std::vector<int>>();
   const auto guide_hw = ref.at("guide_hw").get<std::vector<int>>();
@@ -356,7 +356,7 @@ void check_crush_case(const tela::text::Tokenizer& tok, const Config& cfg, const
 }
 
 struct RefTokenBuilder {
-  const tela::text::Tokenizer& tok;
+  const seppia::text::Tokenizer& tok;
   const Config& cfg;
   std::int32_t vis_start, vis_end;
   struct SpanRef { int start, count, gh, gw; };
@@ -365,7 +365,7 @@ struct RefTokenBuilder {
   std::vector<SpanRef> spans;
 
   void push_text(std::string_view s) {
-    const auto enc = tok.encode(s);
+    const auto enc = tok.encode(s, true);
     ids.insert(ids.end(), enc.begin(), enc.end());
     tags.insert(tags.end(), enc.size(), 1);
   }
@@ -410,9 +410,9 @@ int main() {
     check_config_load_and_mrope();
 
     const Config cfg = Config::qwen3vl_32b();
-    const tela::text::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), pf::added_tokens());
-    const std::int32_t vis_start = tok.special_id("<|vision_start|>");
-    const std::int32_t vis_end = tok.special_id("<|vision_end|>");
+    const seppia::text::Tokenizer tok = load_tokenizer_dir(check::repo("native/assets/qwen2-tokenizer"), pf::added_tokens());
+    const std::int32_t vis_start = require_token_id(tok, "<|vision_start|>");
+    const std::int32_t vis_end = require_token_id(tok, "<|vision_end|>");
     check::require(vis_start == 151652 && vis_end == 151653, "vision special_id roundtrip mismatch");
 
     {
@@ -424,7 +424,7 @@ int main() {
       const Tokens got = pf::format_clip(tok, rc, cfg, 0, 0.f);
       std::vector<std::int32_t> want_ids;
       auto push = [&](std::string_view s) {
-        const auto ids = tok.encode(s);
+        const auto ids = tok.encode(s, true);
         want_ids.insert(want_ids.end(), ids.begin(), ids.end());
       };
       for (const std::string& seg : rc.prefix_segments) push(seg);
@@ -442,7 +442,7 @@ int main() {
       std::printf("text_encoder_tokens: prefix_segments 1D MRoPE ok\n");
     }
     const Tokens no_audio = pf::format_clip(tok, Clip{.prompt = R"(a \(test\) prompt)"}, cfg, 10, 5.0f);
-    const std::vector<std::int32_t> want_no_audio = tok.encode("a (test) prompt");
+    const std::vector<std::int32_t> want_no_audio = tok.encode("a (test) prompt", true);
     check::require(no_audio.ids == want_no_audio, "has_soundtrack=false or escaped parens mismatch");
     check::require(no_audio.grids.empty() && no_audio.vision.empty(), "empty guide should have no vision spans");
     check::require(no_audio.next == 5.0f + float(no_audio.ids.size()), "empty guide next position mismatch");

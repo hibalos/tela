@@ -1,10 +1,12 @@
 #include "common/bf16_support.h"
 #include "core/cast.cuh"
 #include "core/safetensors.h"
+#include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "lora/lora.h"
 #include "common/lora_oracle.h"
 #include "models/common/horizon_basis.h"
+#include "models/common/quantize.h"
 #include "models/h3/adaln_prune.h"
 #include "models/h3/dit.h"
 #include "models/h3/lora_policy.h"
@@ -242,7 +244,7 @@ void test_prefixes_and_custom_keymap(const fs::path& dir, int& cases) {
   struct GqaCtx { int q_dim; int kv_dim; };
   const GqaCtx gqa{32, 16};
   const std::vector<lora::Linear> custom_lins{{"transformer.layers.0.qkv_proj", 64, 16}};
-  const lora::KeyPolicy custom_pol{
+  const lora::KeyOps custom_pol{
       .ctx = &gqa,
       .alias = [](const void* ctx, std::string_view key) -> std::optional<lora::Alias> {
         const auto* c = static_cast<const GqaCtx*>(ctx);
@@ -921,6 +923,245 @@ void test_concurrent_open_tsan(const fs::path& dir) {
   require(ok.load() == 40, "concurrent lora::open failed");
 }
 
+void test_sigma_and_block_gating(const fs::path& dir, int& cases) {
+  {
+    require(lora::infer_block_index(lora::Linear{.key = "diffusion_model.blocks.12.attn.qkv_proj"}) == 12,
+            "infer_block_index parses blocks.<N>.");
+    require(lora::infer_block_index(lora::Linear{.key = "layers.7.attention.qkv"}) == 7,
+            "infer_block_index parses layers.<N>.");
+    require(lora::infer_block_index(lora::Linear{.key = "transformer_blocks.3.attn.to_q"}) == 3,
+            "infer_block_index parses transformer_blocks.<N>.");
+    require(lora::infer_block_index(lora::Linear{.key = "double_blocks.4.img_attn.qkv"}) == 4,
+            "infer_block_index parses double_blocks.<N>.");
+    require(lora::infer_block_index(lora::Linear{.key = "single_blocks.19.linear1"}) == 19,
+            "infer_block_index parses single_blocks.<N>.");
+    require(lora::infer_block_index(lora::Linear{.key = "joint_blocks.2.x_block.attn"}) == 2,
+            "infer_block_index parses joint_blocks.<N>.");
+    require(lora::infer_block_index(lora::Linear{.key = "diffusion_model.token_refiner.blocks.0.attn.qkv"}) == -1,
+            "infer_block_index ignores non-leading token_refiner.blocks.<N>.");
+    require(lora::infer_block_index(lora::Linear{.key = "diffusion_model.blocks.0.adaln_proj.linear",
+                                                 .branch = lora::BranchKind::shadow_fold}) == -1,
+            "infer_block_index returns -1 for shadow_fold linears");
+    require(lora::infer_block_index(lora::Linear{.key = "blocks.5.attn.qkv_proj", .step_invariant = true}) == -1,
+            "infer_block_index returns -1 for step_invariant linears");
+    require(lora::infer_block_index(lora::Linear{.key = "custom.proj", .block = 9}) == 9,
+            "infer_block_index honors explicit Linear::block");
+    lora::BlockMask mask;
+    require(lora::format_blocks(mask).empty() && mask.highest() == -1, "inactive BlockMask formats empty");
+    for (int i = 0; i <= 35; ++i) mask.set(i);
+    mask.set(40);
+    require(lora::format_blocks(mask) == "0..35,40" && mask.highest() == 40, "format_blocks emits compact ranges");
+    ++cases;
+  }
+
+  Rng rng(909);
+  constexpr int R = 4, M = 16, K = 16;
+  const std::vector<lora::Linear> linears{
+      {"diffusion_model.blocks.0.attn.out_proj", M, K, 0, lora::BranchKind::kernel, false, 0, false, -1},
+      {"diffusion_model.blocks.5.attn.out_proj", M, K, 0, lora::BranchKind::kernel, false, 0, false, -1},
+      {"diffusion_model.blocks.41.attn.out_proj", M, K, 0, lora::BranchKind::kernel, false, 0, false, -1},
+      {"diffusion_model.blocks.0.adaln_proj.linear", M, K, 0, lora::BranchKind::shadow_fold, false, 0, false, -1},
+      {"diffusion_model.token_refiner.blocks.0.attn.out_proj", M, K, 0, lora::BranchKind::kernel, false, 0, true, -1},
+  };
+  auto write_blocks_lora = [&](const char* fname, bool include_adaln, bool include_refiner) {
+    StBuilder st;
+    for (int block_idx : {0, 5, 41}) {
+      const std::string stem = "blocks." + std::to_string(block_idx) + ".attn.out_proj";
+      st.add_bf16(stem + ".lora_A.weight", {R, K}, lora_oracle::rand_f32(rng, std::size_t(R) * K, 0.2f));
+      st.add_bf16(stem + ".lora_B.weight", {M, R}, lora_oracle::rand_f32(rng, std::size_t(M) * R, 0.2f));
+    }
+    if (include_adaln) {
+      st.add_bf16("blocks.0.adaln_proj.linear.lora_A.weight", {R, K},
+                  lora_oracle::rand_f32(rng, std::size_t(R) * K, 0.2f));
+      st.add_bf16("blocks.0.adaln_proj.linear.lora_B.weight", {M, R},
+                  lora_oracle::rand_f32(rng, std::size_t(M) * R, 0.2f));
+    }
+    if (include_refiner) {
+      st.add_bf16("token_refiner.blocks.0.attn.out_proj.lora_A.weight", {R, K},
+                  lora_oracle::rand_f32(rng, std::size_t(R) * K, 0.2f));
+      st.add_bf16("token_refiner.blocks.0.attn.out_proj.lora_B.weight", {M, R},
+                  lora_oracle::rand_f32(rng, std::size_t(M) * R, 0.2f));
+    }
+    const fs::path path = dir / fname;
+    st.write(path);
+    return path;
+  };
+
+  const fs::path block_lora_path = write_blocks_lora("gating_blocks.safetensors", false, false);
+  const fs::path refiner_lora_path = write_blocks_lora("gating_refiner.safetensors", false, true);
+  const fs::path adaln_lora_path = write_blocks_lora("gating_adaln.safetensors", true, false);
+
+  {
+    lora::File file{.path = block_lora_path, .strength = 0.8f, .apply = lora::Apply::fold, .sigma = {0.75f, 1.f}};
+    require(fails_with([&] { (void)lora::open(std::array{file}, linears); }, ":branch"),
+            "lora::open rejects sigma-gated :fold");
+    ++cases;
+  }
+  {
+    lora::File file{.path = adaln_lora_path, .strength = 0.8f, .apply = lora::Apply::branch, .sigma = {0.75f, 1.f}};
+    require(fails_with([&] { (void)lora::open(std::array{file}, linears); }, "shadow-folded"),
+            "lora::open rejects sigma-gated :branch on shadow_fold linear");
+    ++cases;
+  }
+  {
+    lora::File file{.path = refiner_lora_path, .strength = 0.8f, .apply = lora::Apply::branch, .sigma = {0.75f, 1.f}};
+    require(fails_with([&] { (void)lora::open(std::array{file}, linears); }, "step-invariant"),
+            "lora::open rejects sigma-gated :branch on step_invariant kernel linear");
+    lora::BlockMask block_mask;
+    block_mask.set(0);
+    block_mask.set(5);
+    file.blocks = block_mask;
+    const lora::Stack filtered = lora::open(std::array{file}, linears);
+    require(lora::has_entries(filtered, lora::Apply::branch, linears[0].key) &&
+                !lora::has_entries(filtered, lora::Apply::branch, linears[4].key),
+            ":blocks= filters out step_invariant refiner so sigma-gated :branch succeeds");
+    ++cases;
+  }
+  {
+    const model::H3Linears h3_linears = model::linears_for(true, 1, 1);
+    constexpr int adaln_rows = 6 * model::modalities * model::hidden;
+    StBuilder st;
+    st.add_zeros("blocks.0.attn.out_proj.lora_A.weight", Dtype::bf16, {4, model::heads * model::head_dim});
+    st.add_zeros("blocks.0.attn.out_proj.lora_B.weight", Dtype::bf16, {model::hidden, 4});
+    st.add_zeros("blocks.0.adaln_proj.linear.lora_A.weight", Dtype::bf16, {4, model::curve_dim});
+    st.add_zeros("blocks.0.adaln_proj.linear.lora_B.weight", Dtype::bf16, {adaln_rows, 4});
+    const fs::path h3_adaln_path = dir / "h3_block_adaln_sigma.safetensors";
+    st.write(h3_adaln_path);
+
+    lora::File ungated_blocks{
+        .path = h3_adaln_path, .strength = 0.8f, .apply = lora::Apply::branch, .sigma = {0.76f, 1.f}};
+    require(fails_with([&] { (void)lora::open(std::array{ungated_blocks}, h3_linears.all, model::lora_policy()); },
+                       ":blocks=0..49"),
+            "H3 block_adalns rejects sigma-gated :branch without :blocks= with actionable hint");
+    lora::BlockMask h3_blocks;
+    for (int idx = 0; idx < 50; ++idx) h3_blocks.set(idx);
+    lora::File gated_blocks = ungated_blocks;
+    gated_blocks.blocks = h3_blocks;
+    const lora::Stack h3_stack = lora::open(std::array{gated_blocks}, h3_linears.all, model::lora_policy());
+    require(lora::has_entries(h3_stack, lora::Apply::branch, "blocks.0.attn.out_proj") &&
+                !lora::has_entries(h3_stack, lora::Apply::branch, "blocks.0.adaln_proj.linear"),
+            "H3 :blocks=0..49 filters out shadow-folded block_adalns cleanly");
+    ++cases;
+  }
+  {
+    lora::BlockMask block_mask;
+    block_mask.set(0);
+    block_mask.set(5);
+    block_mask.set(99);
+    lora::File file{.path = refiner_lora_path, .strength = 0.8f, .apply = lora::Apply::fold, .blocks = block_mask};
+    const lora::Stack stack = lora::open(std::array{file}, linears);
+    require(lora::has_entries(stack, lora::Apply::fold, linears[0].key), "block 0 matched");
+    require(lora::has_entries(stack, lora::Apply::fold, linears[1].key), "block 5 matched");
+    require(!lora::has_entries(stack, lora::Apply::fold, linears[2].key), "block 41 filtered out");
+    require(!lora::has_entries(stack, lora::Apply::fold, linears[4].key), "token_refiner filtered out by :blocks=");
+    ++cases;
+  }
+  {
+    lora::BlockMask block_mask;
+    block_mask.set(20);
+    lora::File file{.path = block_lora_path, .strength = 1.f, .apply = lora::Apply::branch, .blocks = block_mask};
+    require(fails_with([&] { (void)lora::open(std::array{file}, linears); }, "after :blocks=20"),
+            "lora::open throws when :blocks= filters out every adapter");
+    ++cases;
+  }
+  {
+    lora::File file_hi{.path = block_lora_path, .strength = 0.8f, .apply = lora::Apply::branch, .sigma = {0.76f, 1.f}};
+    lora::File file_lo{.path = block_lora_path, .strength = 0.3f, .apply = lora::Apply::branch, .sigma = {0.f, 0.75f}};
+    const lora::Stack stack = lora::open(std::array{file_hi, file_lo}, linears);
+    const lora::HostFactors host_factors = lora::read_host(stack, lora::Apply::branch, linears[0].key);
+    require(host_factors.items.size() == 2, "distinct sigma ranges stay separate instead of packing into one item");
+    require(lora::hash(host_factors.items[0]) != lora::hash(host_factors.items[1]),
+            "lora::hash incorporates sigma bounds");
+    require(lora::has_sigma_gate(host_factors.items), "has_sigma_gate detects gated factors");
+    const std::uint64_t h_hi = lora::sigma_regime_hash(host_factors.items, 0.8f);
+    const std::uint64_t h_gap = lora::sigma_regime_hash(host_factors.items, 0.755f);
+    const std::uint64_t h_lo = lora::sigma_regime_hash(host_factors.items, 0.5f);
+    require(h_hi != h_gap && h_lo != h_gap && h_hi != h_lo, "sigma_regime_hash distinguishes all regimes");
+    ++cases;
+  }
+  {
+    lora::File neg_zero{.path = block_lora_path, .strength = 0.7f, .apply = lora::Apply::branch, .sigma = {-0.0f, 1.f}};
+    const lora::Stack stack = lora::open(std::array{neg_zero}, linears);
+    const lora::HostFactors host_factors = lora::read_host(stack, lora::Apply::branch, linears[0].key);
+    require(host_factors.items.size() == 1 && host_factors.items[0].sigma.lo == 0.f &&
+                !std::signbit(host_factors.items[0].sigma.lo) && !lora::has_sigma_gate(host_factors.items),
+            "lora::open normalizes -0.0f sigma bounds to +0.0f");
+    ++cases;
+  }
+  {
+    const fs::path ckpt_stub = dir / "cache_ckpt.safetensors";
+    const fs::path scales_stub = dir / "cache_scales.safetensors";
+    StBuilder ckpt_builder;
+    ckpt_builder.add_zeros("blocks.0.attn.out_proj.weight", Dtype::bf16, {4, 4});
+    ckpt_builder.write(ckpt_stub);
+    ckpt_builder.write(scales_stub);
+
+    lora::BlockMask mask_a;
+    mask_a.set(0);
+    mask_a.set(5);
+    lora::BlockMask mask_b;
+    mask_b.set(0);
+
+    lora::Stack stack_ungated, stack_mask_a, stack_mask_b;
+    stack_ungated.files = {{block_lora_path, 0.8f, lora::Apply::fold}};
+    stack_mask_a.files = {{block_lora_path, 0.8f, lora::Apply::fold, {}, mask_a}};
+    stack_mask_b.files = {{block_lora_path, 0.8f, lora::Apply::fold, {}, mask_b}};
+
+    const std::string key_ungated = quant::build_cache_key(ckpt_stub, stack_ungated, scales_stub, {});
+    const std::string key_mask_a = quant::build_cache_key(ckpt_stub, stack_mask_a, scales_stub, {});
+    const std::string key_mask_b = quant::build_cache_key(ckpt_stub, stack_mask_b, scales_stub, {});
+    const linear::int4::CacheKeyInputs legacy_inputs{
+        .checkpoint = ckpt_stub,
+        .fold_loras = {{block_lora_path.filename().string(), 0.8f, fs::file_size(block_lora_path), block_lora_path, {}}},
+        .act_scales = scales_stub,
+        .adapter_overlay = {},
+    };
+    const std::string key_legacy = linear::int4::compute_cache_key(legacy_inputs);
+    require(key_ungated == key_legacy, "ungated CacheLoraEntry keeps backward-compatible cache key");
+    require(key_mask_a != key_ungated && key_mask_a != key_mask_b,
+            "W4A4/NVFP4 CacheLoraEntry :blocks= produces distinct cache keys");
+    ++cases;
+  }
+  {
+    const std::vector<lora::Linear> id4_linears{
+        {"llm_cond_proj", M, K, M, lora::BranchKind::kernel, true, 0, true, -1},
+        {"layers.0.adaln_modulation", M, K, M, lora::BranchKind::kernel, true, 0, false, -1},
+        {"layers.0.attention.qkv", M, K, M, lora::BranchKind::kernel, false, 0, false, -1},
+        {"layers.1.attention.qkv", M, K, M, lora::BranchKind::kernel, false, 0, false, -1},
+    };
+    const auto id4_a = lora_oracle::rand_f32(rng, std::size_t(R) * K, 0.2f);
+    const auto id4_b = lora_oracle::rand_f32(rng, std::size_t(M) * R, 0.2f);
+    StBuilder st;
+    st.add_bf16("llm_cond_proj.lora_A.weight", {R, K}, id4_a);
+    st.add_bf16("llm_cond_proj.lora_B.weight", {M, R}, id4_b);
+    st.add_bf16("layers.0.adaln_modulation.lora_A.weight", {R, K}, id4_a);
+    st.add_bf16("layers.0.adaln_modulation.lora_B.weight", {M, R}, id4_b);
+    st.add_bf16("layers.0.attention.qkv.lora_A.weight", {R, K}, id4_a);
+    st.add_bf16("layers.0.attention.qkv.lora_B.weight", {M, R}, id4_b);
+    st.add_bf16("layers.1.attention.qkv.lora_A.weight", {R, K}, id4_a);
+    st.add_bf16("layers.1.attention.qkv.lora_B.weight", {M, R}, id4_b);
+    const fs::path id4_path = dir / "id4_gating.safetensors";
+    st.write(id4_path);
+
+    lora::File ungated_blocks{
+        .path = id4_path, .strength = 0.8f, .apply = lora::Apply::branch, .sigma = {0.5f, 1.f}};
+    require(fails_with([&] { (void)lora::open(std::array{ungated_blocks}, id4_linears); }, "step-invariant"),
+            "Ideogram 4.6 step-invariant llm_cond_proj fails fast with :sigma= unless excluded by :blocks=");
+
+    lora::BlockMask blk0;
+    blk0.set(0);
+    lora::File gated_blk0{
+        .path = id4_path, .strength = 0.8f, .apply = lora::Apply::branch, .sigma = {0.5f, 1.f}, .blocks = blk0};
+    const lora::Stack stack = lora::open(std::array{gated_blk0}, id4_linears);
+    require(!lora::has_entries(stack, lora::Apply::branch, "llm_cond_proj") &&
+                lora::has_entries(stack, lora::Apply::branch, "layers.0.adaln_modulation") &&
+                lora::has_entries(stack, lora::Apply::branch, "layers.0.attention.qkv") &&
+                !lora::has_entries(stack, lora::Apply::branch, "layers.1.attention.qkv"),
+            "Ideogram 4.6 :blocks=0 + :sigma= selects layer 0 attention & adaln_modulation and drops llm_cond_proj/layer 1");
+    ++cases;
+  }
+}
+
 }
 
 int main() {
@@ -935,7 +1176,8 @@ int main() {
     test_dtypes_and_alpha_encodings(scratch.dir, cases);
     test_warn_skip_and_fail_fast(scratch.dir, cases);
     test_skip_in_cols_fullwidth_adaln(scratch.dir, cases);
+    test_sigma_and_block_gating(scratch.dir, cases);
     test_concurrent_open_tsan(scratch.dir);
-    require(cases == 60, "expected 60 CPU matrix cases, ran " + std::to_string(cases));
+    require(cases == 71, "expected 71 CPU matrix cases, ran " + std::to_string(cases));
   });
 }

@@ -7,7 +7,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/ring.h"
-#include "core/safetensors.h"
+#include "core/safetensors_cuda.h"
 #include "kernels/conv/conv.h"
 #include "models/common/graph.h"
 #include "models/h3/kernels/tae.cuh"

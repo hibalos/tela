@@ -4,7 +4,7 @@
 #include "core/os.h"
 #include "models/h3/options.h"
 #include "models/h3/tae.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 #include "common/synth_safetensors.h"
 #include "tela/engine.h"
 
@@ -228,18 +228,18 @@ int main() {
       require(cli::requested_preview_mode({"preview=C:\\models\\taeh3.safetensors:fps=12"}) == TELA_PREVIEW_ON,
               "requested_preview_mode returns ON for explicit path");
 
-      // Option defs & HTTP / serve security: preview is HttpPolicy::deny, preview-tae is deleted.
+      // Option defs & HTTP / serve security: preview is HttpMode::deny, preview-tae is deleted.
       const auto h3_defs = model::option_defs();
       require(std::none_of(h3_defs.begin(), h3_defs.end(),
                            [](const engine::OptionDef& d) { return std::string_view(d.key) == "preview-tae"; }),
               "preview-tae must be deleted from model::option_defs");
       const engine::OptionDef* pdef = engine::find_option("preview");
-      require(pdef != nullptr && pdef->http == engine::HttpPolicy::deny, "preview must be HttpPolicy::deny");
+      require(pdef != nullptr && pdef->http == engine::HttpMode::deny, "preview must be HttpMode::deny");
 
       for (const char* http_val : {"auto", "vae", "/etc/passwd", "C:\\models\\taeh3.safetensors"}) {
         cli::RenderSpec spec;
         const std::string err = check::error_of([&] {
-          cli::apply_spec_field(spec, "preview", http_val, cli::SpecPolicy::http_upload);
+          cli::apply_spec_field(spec, "preview", http_val, cli::SpecMode::http_upload);
         });
         require(!err.empty(), std::string("HTTP request must reject preview=") + http_val);
       }

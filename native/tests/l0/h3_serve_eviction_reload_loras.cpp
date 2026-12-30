@@ -5,11 +5,14 @@
 #include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/os.h"
+#include "core/perf.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "lora/lora.h"
 #include "models/common/graph.h"
+#include "models/h3/cache.h"
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_graph.h"
@@ -319,6 +322,56 @@ int main() {
     const model::Result r1 = model::render(m, req, attn, stream);
     require(m.graph_cache != nullptr && !m.graph_cache->entries.empty(),
             "Request #1 with cuda_graph=on must populate graph_cache");
+
+    {
+      const perf::RunScope perf_scope;
+      const os::ScopedRamBudget tight_ram(std::size_t(1) << 30);
+      const std::size_t mapped_before = m.heap.mapped();
+      int evict_calls = 0;
+      const std::function<void()> on_prompt_miss = [&] {
+        ++evict_calls;
+        models::h3::evict_model_for_reload(m, reload_spec, stream, "encode_evict");
+      };
+      engine::Prompt cached_prompt;
+      cached_prompt.states.assign(std::size_t(8) * model::text_dim, __nv_bfloat16{});
+      cached_prompt.tags.assign(8, 1);
+
+      tela_inputs cached_in{};
+      cached_in.prompt = "cached tight ram render";
+      cached_in.width = 64;
+      cached_in.height = 64;
+      cached_in.frames = 1;
+      engine::PackSettings cached_pack{};
+      cached_pack.is_image_model = true;
+      const engine::Geometry cached_geom = engine::geometry(cached_in, cached_pack);
+
+      engine::Encoders cached_enc{
+          .try_prompt_cache = [&](const tela_inputs&, const engine::Geometry&) -> std::optional<engine::Prompt> {
+            return cached_prompt;
+          },
+          .prepare = [&](const tela_inputs&, const engine::Geometry&, bool np, bool, bool, bool, bool) {
+            models::h3::invoke_on_prompt_miss(np, &on_prompt_miss);
+          },
+          .prompt = [&](const tela_inputs&, const engine::Geometry&) { return cached_prompt; },
+      };
+      engine::Cache prompt_cache("tight_ram_cached", cached_enc);
+      (void)prompt_cache.refresh(cached_in, cached_geom, false);
+      (void)models::h3::resolve_window_prompt(
+          true, [&] { return std::optional<engine::Prompt>(cached_prompt); }, &on_prompt_miss,
+          [&] { return cached_prompt; });
+
+      require(evict_calls == 0, "cached-prompt render on tight host RAM must not trigger encode_evict");
+      require(m.heap.mapped() == mapped_before && mapped_before > 0 && m.graph_cache != nullptr,
+              "cached-prompt render on tight host RAM preserves resident DiT and graph_cache");
+      const model::Result r_cached = model::render(m, req, attn, stream);
+      require(max_abs_diff(r1.video, r_cached.video) == 0.0 && max_abs_diff(r1.audio, r_cached.audio) == 0.0,
+              "cached-prompt render matches Request #1 bit-exact");
+      const perf::Snapshot perf_snap = perf::state().snapshot();
+      require(perf_snap.heap_parks == 0, "cached-prompt render on tight host RAM must record 0 heap_parks");
+      const bool has_dit_reload = std::ranges::any_of(
+          perf_snap.fields, [](const auto& kv) { return kv.first == "dit_reload_ms"; });
+      require(!has_dit_reload, "cached-prompt render on tight host RAM must have dit_reload_ms == 0 (unset)");
+    }
 
     models::h3::evict_model_for_reload(m, reload_spec, stream, "tight_ram_evict");
     require(m.graph_cache == nullptr, "graph_cache must be empty after eviction");

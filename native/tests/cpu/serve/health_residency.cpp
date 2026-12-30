@@ -1,11 +1,11 @@
+#include "common/serve_fixture.h"
 #include "common/test_support.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
-#include "serve.h"
+#include "serve/http.h"
 
-#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <atomic>
@@ -21,14 +21,27 @@ namespace {
 namespace cli = tela::cli;
 namespace engine = tela::engine;
 namespace os = tela::os;
+namespace serve = tela::serve;
 using check::require;
 
+serve::ResidencyInfo to_info(const engine::ResidencyStatus& rs) noexcept {
+  return serve::ResidencyInfo{
+      .has_aux_stages = rs.has_aux_stages,
+      .preload_requested = rs.preload_requested,
+      .aux_resident = rs.aux_resident,
+      .aux_tier = rs.aux_tier,
+      .host_resident_bytes = rs.host_resident_bytes,
+      .spill_bytes = rs.spill_bytes,
+      .aux_evictions = rs.aux_evictions,
+      .heap_parks = rs.heap_parks,
+      .degraded_reason = rs.degraded_reason,
+  };
+}
+
 nlohmann::json get_health(int port) {
-  httplib::Client client("127.0.0.1", port);
-  client.set_read_timeout(10, 0);
-  auto res = client.Get("/health");
-  require(res && res->status == 200, "GET /health returned 200");
-  return nlohmann::json::parse(res->body);
+  const auto res = tela::serve_test::get(port, "/health", {}, 10000);
+  require(res.status == 200, "GET /health returned 200");
+  return nlohmann::json::parse(res.body);
 }
 
 void test_health_lifecycle_and_families() {
@@ -38,21 +51,22 @@ void test_health_lifecycle_and_families() {
   engine::ResidencyStatus live{};
   live.preload_requested = true;
 
-  cli::RenderBackend backend;
-  backend.initially_ready = false;
+  serve::RenderBackend backend;
   backend.preload_codecs = true;
-  backend.work_dir = tmp.dir / "work";
   backend.models_dir = tmp.dir / "models";
-  backend.vram_mb = []() -> std::pair<std::uint64_t, std::uint64_t> { return {12000, 16384}; };
-  backend.residency_status = [&]() -> engine::ResidencyStatus {
+  backend.vram_info = []() -> serve::VramInfo { return {12000, 16384}; };
+  backend.residency = [&]() -> serve::ResidencyInfo {
     std::lock_guard<std::mutex> lk(st_mu);
-    return live;
+    return to_info(live);
   };
-  backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [](const cli::RenderSpec&, const serve::RenderContext&) -> cli::RenderResult {
     throw std::runtime_error("render failure");
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+  serve::ServerOptions opts;
+  opts.work_dir = tmp.dir / "work";
+  opts.initially_ready = false;
+  serve::Server server(std::move(backend), std::move(opts));
   server.start();
 
   {
@@ -92,7 +106,8 @@ void test_health_lifecycle_and_families() {
 
   tela::perf::state().record_text_eviction();
   tela::perf::state().reset();
-  require(tela::perf::state().snapshot().text_evictions == 0, "perf::state().reset() clears global per-render counter");
+  require(tela::perf::state().snapshot().text_evictions == 0,
+          "perf::state().reset() clears global per-render counter");
   {
     std::lock_guard<std::mutex> lk(st_mu);
     live.aux_resident = false;
@@ -149,14 +164,16 @@ void test_health_lifecycle_and_families() {
 
 void test_health_null_residency_fallback() {
   const check::ScratchDir tmp("health_residency_null_cb");
-  cli::RenderBackend backend;
+  serve::RenderBackend backend;
   backend.preload_codecs = true;
-  backend.work_dir = tmp.dir / "work";
   backend.models_dir = tmp.dir / "models";
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+  serve::ServerOptions opts;
+  opts.work_dir = tmp.dir / "work";
+  serve::Server server(std::move(backend), std::move(opts));
   server.start();
   const auto h = get_health(server.port());
-  require(h.at("preload_codecs").get<bool>(), "null residency_status callback falls back to backend.preload_codecs");
+  require(h.at("preload_codecs").get<bool>(),
+          "null residency_status callback falls back to backend.preload_codecs");
   require(h.contains("residency"), "residency object present even on null callback");
   server.stop();
 }
@@ -172,15 +189,16 @@ void test_concurrent_health_and_status_updates_tsan() {
       .host_resident_bytes = std::size_t(12) << 30,
   };
 
-  cli::RenderBackend backend;
+  serve::RenderBackend backend;
   backend.preload_codecs = true;
-  backend.work_dir = tmp.dir / "work";
   backend.models_dir = tmp.dir / "models";
-  backend.residency_status = [&]() -> engine::ResidencyStatus {
+  backend.residency = [&]() -> serve::ResidencyInfo {
     std::lock_guard<std::mutex> lk(st_mu);
-    return live;
+    return to_info(live);
   };
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+  serve::ServerOptions opts;
+  opts.work_dir = tmp.dir / "work";
+  serve::Server server(std::move(backend), std::move(opts));
   server.start();
 
   std::atomic<bool> stop{false};
@@ -188,12 +206,11 @@ void test_concurrent_health_and_status_updates_tsan() {
   std::vector<std::thread> readers;
   for (int t = 0; t < 4; ++t) {
     readers.emplace_back([&] {
-      httplib::Client client("127.0.0.1", server.port());
-      client.set_read_timeout(5, 0);
+      tela::serve_test::KeepAliveClient client(server.port(), 5000);
       for (int i = 0; i < 25; ++i) {
-        auto res = client.Get("/health");
-        if (res && res->status == 200) {
-          const auto doc = nlohmann::json::parse(res->body);
+        const auto res = client.send_request("GET", "/health");
+        if (res.status == 200) {
+          const auto doc = nlohmann::json::parse(res.body);
           if (doc.contains("residency")) ok_reads.fetch_add(1, std::memory_order_relaxed);
         }
       }
@@ -213,10 +230,11 @@ void test_concurrent_health_and_status_updates_tsan() {
   writer.join();
   server.stop();
   require(ok_reads.load() == 100, "all 100 concurrent /health reads succeeded with valid residency JSON");
-  require(engine::residency_status(nullptr).aux_tier == os::HostTier::none, "null engine returns empty status");
+  require(engine::residency_status(nullptr).aux_tier == os::HostTier::none,
+          "null engine returns empty status");
 }
 
-}
+}  // namespace
 
 int main() {
   return check::run("health_residency", [] {

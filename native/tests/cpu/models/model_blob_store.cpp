@@ -6,6 +6,7 @@
 #include "models/h3/cache.h"
 #include "models/h3/config.h"
 #include "models/h3/options.h"
+#include "tela/version.h"
 
 #include <algorithm>
 #include <array>

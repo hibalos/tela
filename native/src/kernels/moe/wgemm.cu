@@ -79,7 +79,7 @@ __global__ void __launch_bounds__(k_nt, 2) bf16_grouped_kernel(const Bf16Args g)
   const int tile_idx = blk / ntiles_n;
   if (tile_idx >= *g.work.tiles_n) return;
 
-  const TileDesc tile = g.work.tiles[tile_idx];
+  const TileSpec tile = g.work.tiles[tile_idx];
   const int r_idx = static_cast<int>(blockIdx.y);
   const int n0 = (blk % ntiles_n) * k_tn;
   const int n_ks = (g.k_cols + k_bf16_bk - 1) / k_bf16_bk;
@@ -191,7 +191,7 @@ quantize_grouped_tile_kernel(const __nv_bfloat16* __restrict__ x, const float* _
   const int tile_idx = static_cast<int>(blockIdx.x);
   if (tile_idx >= *work.tiles_n) return;
 
-  const TileDesc tile = work.tiles[tile_idx];
+  const TileSpec tile = work.tiles[tile_idx];
   const int r_idx = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -265,7 +265,7 @@ signmag_grouped_kernel(const SignMagArgs g) {
   const int tile_idx = blk / ntiles_n;
   if (tile_idx >= *g.work.tiles_n) return;
 
-  const TileDesc tile = g.work.tiles[tile_idx];
+  const TileSpec tile = g.work.tiles[tile_idx];
   const int n0 = (blk % ntiles_n) * k_tn;
   const int n_ks = g.padded_k / k_sm_bk;
   const int code_row_bytes = g.padded_k >> 1;

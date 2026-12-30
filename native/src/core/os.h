@@ -179,6 +179,8 @@ enum class HostTier : std::uint8_t {
   host_pageable,
   disk,
 };
+inline constexpr std::size_t k_host_tier_count = static_cast<std::size_t>(HostTier::disk) + 1;
+static_assert(k_host_tier_count == 4 && static_cast<std::size_t>(HostTier::none) == 0);
 
 struct HostBudget {
   std::size_t total_bytes = 0;
@@ -374,6 +376,39 @@ void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 
 std::FILE* open_file_write(const std::filesystem::path& path) noexcept;
 void sync_file(std::FILE* fp, const std::filesystem::path& path);
+std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::string_view log_tag = "nvfp4") noexcept;
+
+class FileReader {
+ public:
+  FileReader() noexcept = default;
+  explicit FileReader(const std::filesystem::path& path);
+  ~FileReader() noexcept;
+  FileReader(const FileReader&) = delete;
+  FileReader& operator=(const FileReader&) = delete;
+  FileReader(FileReader&& other) noexcept;
+  FileReader& operator=(FileReader&& other) noexcept;
+
+  std::size_t read_some(std::span<std::byte> dst);
+  std::size_t size_bytes() const noexcept { return size_bytes_; }
+  bool is_open() const noexcept {
+#ifdef _WIN32
+    return handle_ != nullptr;
+#else
+    return fd_ >= 0;
+#endif
+  }
+  explicit operator bool() const noexcept { return is_open(); }
+  void close() noexcept;
+
+ private:
+  std::filesystem::path path_;
+#ifdef _WIN32
+  void* handle_ = nullptr;
+#else
+  int fd_ = -1;
+#endif
+  std::size_t size_bytes_ = 0;
+};
 
 class DirectWriter {
  public:

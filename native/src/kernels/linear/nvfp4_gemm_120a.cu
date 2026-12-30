@@ -144,13 +144,13 @@ struct GemmA8Args {
   int M, N, K, s_x_stride, s_w_stride, rank, grp_n;
 };
 
-bool make_tma_desc_2d(kernels::tma::Desc& desc, const void* ptr, int rows, int row_bytes, int box_cols, int box_rows,
+bool make_tma_desc_2d(kernels::tma::TensorMap& desc, const void* ptr, int rows, int row_bytes, int box_cols, int box_rows,
                       CUtensorMapSwizzle swizzle) noexcept {
   return rows > 0 && tela::kernels::tma::make_desc_2d(desc, ptr, static_cast<std::uint64_t>(rows), row_bytes, box_cols,
                                                       box_rows, swizzle);
 }
 
-bool make_tma_desc_2d_sw64(kernels::tma::Desc& desc, const void* ptr, int rows, int k_bytes, int box_rows) noexcept {
+bool make_tma_desc_2d_sw64(kernels::tma::TensorMap& desc, const void* ptr, int rows, int k_bytes, int box_rows) noexcept {
   return make_tma_desc_2d(desc, ptr, rows, k_bytes, k_bk_bytes, box_rows, CU_TENSOR_MAP_SWIZZLE_64B);
 }
 
@@ -271,8 +271,8 @@ __device__ __forceinline__ void scale_a8_acc(float (&acc)[4][8][4], float w_s2) 
 
 template <bool k_dual>
 __device__ __forceinline__ void issue_fp4_tma_stage(SmemTmaWsMain& main, std::uint64_t* mbar,
-                                                    const kernels::tma::Desc* tma_a, const kernels::tma::Desc* tma_b0,
-                                                    const kernels::tma::Desc* tma_b1,
+                                                    const kernels::tma::TensorMap* tma_a, const kernels::tma::TensorMap* tma_b0,
+                                                    const kernels::tma::TensorMap* tma_b1,
                                                     const GemmArgs& a, int kt, int st, int bm, int bn, int n_half,
                                                     std::uint32_t sa_bytes, std::uint32_t sb_bytes,
                                                     std::uint32_t stage_tx_bytes, std::uint64_t pol_b) {
@@ -1003,8 +1003,8 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(TELA_GRID_CONS
 
 template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
 __global__ void __launch_bounds__(k_ws_threads, 1)
-    nvfp4_gemm_tma_ws_kernel(TELA_GRID_CONSTANT kernels::tma::Desc tma_a, TELA_GRID_CONSTANT kernels::tma::Desc tma_b0,
-                             TELA_GRID_CONSTANT kernels::tma::Desc tma_b1, TELA_GRID_CONSTANT GemmArgs a) {
+    nvfp4_gemm_tma_ws_kernel(TELA_GRID_CONSTANT kernels::tma::TensorMap tma_a, TELA_GRID_CONSTANT kernels::tma::TensorMap tma_b0,
+                             TELA_GRID_CONSTANT kernels::tma::TensorMap tma_b1, TELA_GRID_CONSTANT GemmArgs a) {
   constexpr bool k_dual = (Epilogue == EpilogueKind::dual_swiglu);
   extern __shared__ std::uint8_t smem_raw[];
   SmemTmaWsUnion& sm = *reinterpret_cast<SmemTmaWsUnion*>(smem_raw);
@@ -1151,8 +1151,8 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4a8_gemm_kernel(TELA_GRID_CO
 
 template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
 __global__ void __launch_bounds__(k_ws_threads, 1)
-    nvfp4a8_gemm_ws_kernel(TELA_GRID_CONSTANT kernels::tma::Desc tma_a, TELA_GRID_CONSTANT kernels::tma::Desc tma_b0,
-                           TELA_GRID_CONSTANT kernels::tma::Desc tma_b1, TELA_GRID_CONSTANT GemmA8Args a) {
+    nvfp4a8_gemm_ws_kernel(TELA_GRID_CONSTANT kernels::tma::TensorMap tma_a, TELA_GRID_CONSTANT kernels::tma::TensorMap tma_b0,
+                           TELA_GRID_CONSTANT kernels::tma::TensorMap tma_b1, TELA_GRID_CONSTANT GemmA8Args a) {
   constexpr bool k_dual = (Epilogue == EpilogueKind::dual_swiglu);
   extern __shared__ std::uint8_t smem_raw[];
   SmemA8WsUnion& sm = *reinterpret_cast<SmemA8WsUnion*>(smem_raw);
@@ -1429,7 +1429,7 @@ void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, 
     const bool smem_ok = kernels::device_smem_per_block_optin() >= int(k_smem_a8_ws_bytes);
     if (smem_ok) {
       const int k_bytes = w.cols >> 1;
-      kernels::tma::Desc tma_a{}, tma_b0{}, tma_b1{};
+      kernels::tma::TensorMap tma_a{}, tma_b0{}, tma_b1{};
       bool tma_ok = make_tma_desc_2d_sw64(tma_a, x.codes, x.rows, w.cols, k_a8_bm);
       if constexpr (k_dual) {
         const int n_half = w.rows >> 1;
@@ -1473,7 +1473,7 @@ void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, 
     if ((w.cols % k_bk) == 0) {
       if (kernels::device_smem_per_block_optin() >= int(k_smem_tma_ws_bytes)) {
         const int k_bytes = w.cols >> 1;
-        kernels::tma::Desc tma_a{}, tma_b0{}, tma_b1{};
+        kernels::tma::TensorMap tma_a{}, tma_b0{}, tma_b1{};
         bool tma_ok = make_tma_desc_2d_sw64(tma_a, x.codes, x.rows, k_bytes, k_bm);
         if constexpr (k_dual) {
           const int n_half = w.rows >> 1;

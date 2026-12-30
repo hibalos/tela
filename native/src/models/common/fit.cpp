@@ -195,6 +195,26 @@ std::vector<std::uint8_t> fit_sheet(const std::uint8_t* rgb, int width, int heig
   return out;
 }
 
+std::vector<std::uint8_t> fit_pad_white(const std::uint8_t* rgb, int width, int height, int w, int h) {  // dead-wiring-ok: Wave M0 shared primitive
+  if (!rgb) throw std::invalid_argument("vae fit: null rgb buffer");
+  check_dims(width, height, w, h, "pad_white");
+  const double scale = std::min(double(w) / double(width), double(h) / double(height));
+  const int resized_w = std::clamp(static_cast<int>(std::lround(double(width) * scale)), 1, w);
+  const int resized_h = std::clamp(static_cast<int>(std::lround(double(height) * scale)), 1, h);
+  if (resized_w == w && resized_h == h) return fit_sheet(rgb, width, height, w, h);
+  const std::vector<std::uint8_t> resized = fit_sheet(rgb, width, height, resized_w, resized_h);
+  std::vector<std::uint8_t> out(std::size_t(h) * std::size_t(w) * k_rgb_channels, std::uint8_t{255});
+  const int pad_x = (w - resized_w) / 2;
+  const int pad_y = (h - resized_h) / 2;
+  const std::size_t src_stride = std::size_t(resized_w) * k_rgb_channels;
+  const std::size_t dst_stride = std::size_t(w) * k_rgb_channels;
+  for (int row = 0; row < resized_h; ++row) {
+    std::copy_n(resized.data() + std::size_t(row) * src_stride, src_stride,
+                out.data() + std::size_t(pad_y + row) * dst_stride + std::size_t(pad_x) * k_rgb_channels);
+  }
+  return out;
+}
+
 std::vector<std::uint8_t> fit_frames(const std::uint8_t* frames, int count, int width, int height, int w, int h) {
   if (count <= 0) throw std::invalid_argument("vae fit: frame count must be positive");
   check_dims(width, height, w, h, "frames");

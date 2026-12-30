@@ -6,7 +6,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/safetensors.h"
+#include "core/safetensors_cuda.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/hessian_gptq.h"
 #include "kernels/linear/linear.h"

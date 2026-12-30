@@ -2,10 +2,6 @@
 
 #include "core/os.h"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +20,9 @@
 namespace tela {
 
 enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i32, i64, f64, f8_e4m3 };
+inline constexpr std::size_t k_dtype_count = static_cast<std::size_t>(Dtype::f8_e4m3) + 1;
+static_assert(k_dtype_count == 9 && static_cast<std::size_t>(Dtype::f32) == 0);
+
 const char* dtype_name(Dtype dtype);
 inline bool is_float_dtype(Dtype dtype) noexcept {
   return dtype == Dtype::bf16 || dtype == Dtype::f16 || dtype == Dtype::f32;
@@ -89,8 +88,8 @@ inline const TensorView& expect_float(const Safetensors& file, std::string_view 
 }
 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count);
-void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count);
-void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count);
+void read_bf16_bits_into(const Safetensors& file, std::string_view name, std::uint16_t* dst, std::size_t count);
+void read_f16_bits_into(const Safetensors& file, std::string_view name, std::uint16_t* dst, std::size_t count);
 double read_scalar_f64(const Safetensors& file, std::string_view name);
 
 template <class T>
@@ -104,14 +103,22 @@ std::vector<T> read_as(const Safetensors& file, std::string_view name) {
 }
 
 template <class T>
+struct DtypeOf {
+  static constexpr bool k_supported = false;
+};
+
+template <>
+struct DtypeOf<float> {
+  static constexpr bool k_supported = true;
+  static constexpr Dtype k_dtype = Dtype::f32;
+};
+
+template <class T>
 void queue_or_convert(const Safetensors& file, std::string_view name, std::span<const std::int64_t> shape, T* dst,
                       std::vector<HostCopy>& batch) {
-  static_assert(std::is_same_v<T, float> || std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>,
-                "queue_or_convert: unsupported float type");
-  constexpr Dtype target =
-      std::is_same_v<T, float> ? Dtype::f32 : (std::is_same_v<T, __half> ? Dtype::f16 : Dtype::bf16);
+  static_assert(DtypeOf<T>::k_supported, "queue_or_convert: unsupported float type");
   const TensorView& v = expect_float(file, name, shape);
-  if (v.dtype == target) {
+  if (v.dtype == DtypeOf<T>::k_dtype) {
     batch.push_back({dst, file.slice(v)});
   } else {
     std::size_t count = 1;
@@ -145,7 +152,7 @@ class SafetensorsStreamWriter {
   SafetensorsStreamWriter& operator=(const SafetensorsStreamWriter&) = delete;
 
   void write_host(const void* data, std::size_t bytes);
-  void write_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t stream);
+  std::vector<std::byte>& staging_buffer() noexcept { return dev_stage_; }
   void finish();
 
  private:
@@ -158,4 +165,4 @@ class SafetensorsStreamWriter {
   bool finished_ = false;
 };
 
-}
+}  // namespace tela

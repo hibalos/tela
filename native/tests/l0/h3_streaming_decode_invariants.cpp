@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -351,6 +352,47 @@ void test_canvas_composite_sink_and_spill_parity(const fs::path& scratch_dir) {
   }
 }
 
+void test_auto_decode_budget_live_vram(const fs::path& vae_path) {
+  auto dec = vae::Decoder::load(vae_path, vae::DecodePrecision::int8);
+  require(dec != nullptr, "synthetic vae::Decoder loaded for live VRAM auto budget test");
+  dec->set_vram_budget(0);
+
+  constexpr int k_t = 22, k_h = 82, k_w = 46;
+  const std::size_t full_bytes =
+      vae::Decoder::scratch_bytes_for_limit(k_t, k_h, k_w, vae::DecodePrecision::int8, std::numeric_limits<std::size_t>::max());
+  const std::size_t min_bytes = vae::Decoder::scratch_bytes_for_limit(k_t, k_h, k_w, vae::DecodePrecision::int8, 0);
+  require(full_bytes > min_bytes && min_bytes > 0, "auto decode budget test requires distinct full and minimal plans");
+
+  const std::size_t target_usable = min_bytes + (full_bytes - min_bytes) / 2;
+  const std::size_t live_initial = vram::usable_bytes(-1, 0, 0);
+  Arena balloon;
+  if (live_initial >= full_bytes && live_initial > target_usable) {
+    balloon.resize(live_initial - target_usable);
+  }
+
+  const std::size_t live_tight = vram::usable_bytes(-1, 0, 0);
+  const std::size_t expected_tight =
+      vae::Decoder::scratch_bytes_for_limit(k_t, k_h, k_w, vae::DecodePrecision::int8, live_tight);
+  const std::size_t got_static = vae::Decoder::scratch_bytes(k_t, k_h, k_w, vae::DecodePrecision::int8, 0, 0);
+  const std::size_t got_inst = dec->scratch_bytes(k_t, k_h, k_w, 0);
+  require(got_static < full_bytes, "vram_budget=0 auto decode scratch must shrink below live GPU free VRAM");
+  require(got_static == expected_tight && got_inst == expected_tight,
+          "static and instance scratch_bytes(vram_budget=0, owned_bytes=0) must match live usable_bytes");
+
+  if (balloon.capacity() > 0) {
+    const std::size_t owned = balloon.capacity();
+    const std::size_t live_with_owned = vram::usable_bytes(-1, owned, 0);
+    const std::size_t expected_owned =
+        vae::Decoder::scratch_bytes_for_limit(k_t, k_h, k_w, vae::DecodePrecision::int8, live_with_owned);
+    const std::size_t got_static_owned =
+        vae::Decoder::scratch_bytes(k_t, k_h, k_w, vae::DecodePrecision::int8, 0, owned);
+    const std::size_t got_inst_owned = dec->scratch_bytes(k_t, k_h, k_w, owned);
+    require(got_static_owned == expected_owned && got_inst_owned == expected_owned && got_inst_owned > got_inst,
+            "owned_bytes=arena.capacity() must credit reusable arena VRAM under vram_budget=0");
+  }
+  balloon.release();
+}
+
 }  // namespace
 
 int main() {
@@ -359,6 +401,7 @@ int main() {
     test_canvas_composite_sink_and_spill_parity(scratch.dir);
     const fs::path vae_path = scratch.dir / "synth_video_vae_i8.safetensors";
     write_synthetic_int8_video_vae(vae_path);
+    test_auto_decode_budget_live_vram(vae_path);
     gpu::Stream stream = gpu::Stream::create(false);
     test_streaming_rgb_audio_parity_and_cancel_unwind(vae_path, scratch.dir, stream);
   });

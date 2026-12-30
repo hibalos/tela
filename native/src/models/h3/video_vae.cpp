@@ -14,8 +14,8 @@
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
-#include "core/safetensors.h"
-#include "core/spill_file.h"
+#include "core/safetensors_cuda.h"
+#include "core/spill_file_cuda.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
@@ -1149,23 +1149,34 @@ std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
   return static_weights_bytes() + LayerTable::ram_bytes(layer_slot_bytes(precision), k_dec_layers);
 }
 
+std::size_t resolve_decode_budget(std::size_t vram_budget,
+                                  std::optional<std::size_t> live_usable_bytes) noexcept {
+  if (live_usable_bytes) return *live_usable_bytes;
+  return vram_budget == 0 ? std::numeric_limits<std::size_t>::max() : vram::budget_from_raw(vram_budget);
+}
+
 std::size_t Decoder::host_bytes(const std::filesystem::path& checkpoint, DecodePrecision precision) {
   if (!checkpoint.empty() && FastDecoder::is_fast_checkpoint(checkpoint))
     return FastDecoder::host_bytes(checkpoint);
   return Decoder::host_bytes(precision);
 }
 
-std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
-  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(precision), precision,
-                              usable_decode_budget(vram_budget), false)
+std::size_t Decoder::scratch_bytes_for_limit(int t, int h, int w, DecodePrecision precision, std::size_t limit_bytes) {
+  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(precision), precision, limit_bytes,
+                              false)
       .bytes;
 }
 
+std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget,
+                                   std::size_t owned_bytes) {
+  return scratch_bytes_for_limit(t, h, w, precision, usable_decode_budget(vram_budget, owned_bytes));
+}
+
 std::size_t Decoder::scratch_bytes(const std::filesystem::path& checkpoint, int t, int h, int w,
-                                   DecodePrecision precision, std::size_t vram_budget) {
+                                   DecodePrecision precision, std::size_t vram_budget, std::size_t owned_bytes) {
   if (!checkpoint.empty() && FastDecoder::is_fast_checkpoint(checkpoint))
-    return FastDecoder::scratch_bytes(checkpoint, t, h, w, vram_budget);
-  return Decoder::scratch_bytes(t, h, w, precision, vram_budget);
+    return FastDecoder::scratch_bytes(checkpoint, t, h, w, vram_budget, owned_bytes);
+  return Decoder::scratch_bytes(t, h, w, precision, vram_budget, owned_bytes);
 }
 
 std::size_t Decoder::host_bytes() const noexcept {
@@ -1182,9 +1193,9 @@ std::string Decoder::arch_label() const {
   return std::string("ViT3DDecoder ") + p;
 }
 
-std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
-  if (impl_->fast) return impl_->fast->scratch_bytes(t, h, w);
-  return Decoder::scratch_bytes(t, h, w, impl_->precision, impl_->vram_budget_bytes);
+std::size_t Decoder::scratch_bytes(int t, int h, int w, std::size_t owned_bytes) const {
+  if (impl_->fast) return impl_->fast->scratch_bytes(t, h, w, owned_bytes);
+  return Decoder::scratch_bytes(t, h, w, impl_->precision, impl_->vram_budget_bytes, owned_bytes);
 }
 
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_bytes,

@@ -42,8 +42,9 @@ COLD_ALLOWLIST = (
     "unpack_weight_scales", "fold_smooth", "build_rope", "embed::rope_kernel",
     "fill_gaussian_", "DeviceRadixSort", "stream_read_f4",
     "stream_copy_f4", "fill_pattern_u32", "fill_bf16_small", "fill_f16_small",
-    "fill_f32_const", "fill_identity_i32", "fill_small", "test_",
+    "fill_f32_const", "fill_identity_i32", "fill_small",
 )
+COLD_TEST_NAME_RE = re.compile(r"(?:^|[/\\:\s(<,])test_")
 
 
 def find_tool(name: str, explicit: str | None = None) -> str:
@@ -427,6 +428,9 @@ def is_cold_allowlisted(low: str) -> bool:
     only mixed-case entry, and case-sensitive matching left the two vendored CUB radix-sort
     instantiations in `seedvr2/kernels/color_fix.cu` reported as hot on `sm_120`.
     """
+    low = low.lower()
+    if COLD_TEST_NAME_RE.search(low):
+        return True
     for tok in COLD_ALLOWLIST:
         tok = tok.lower()
         if tok in low:
@@ -527,6 +531,13 @@ def main(argv: list[str] | None = None) -> int:
             "regs": regs, "smem": smem, "stack": stack, "local": local, "stl": stl, "ldl": ldl,
             "hot": not allow, "allowlisted": allow, "sass_unknown": rel in uninspected_files,
         })
+
+    if (args.filter or args.arch) and not records:
+        print(
+            f"check_spills: --filter={args.filter!r} / --arch={args.arch!r} matched 0 kernel-arch entries; failing closed",
+            file=sys.stderr,
+        )
+        return 2
 
     records.sort(key=lambda r: (-(r["stack"] + r["local"]), -(r["stl"] + r["ldl"]), r["arch"], r["name"]))
     spilling = [r for r in records if has_spill(r)]

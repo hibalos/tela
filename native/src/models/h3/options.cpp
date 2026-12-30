@@ -336,16 +336,24 @@ void apply_window_blend(Options& options, std::string_view key, std::string_view
 }
 
 void apply_ref_lora(Options& options, std::string_view key, std::string_view value) {
-  if (value == "none" || value == "off") {
+  const std::string low = ascii_lower(trim(value));
+  if (low == "none" || low == "off") {
     options.codec_opsd.lora.clear();
     return;
   }
   const std::size_t base_start = parse::path_modifier_start(value);
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
-  if (tail[0].empty() || tail.size() != 3 || ascii_lower(tail[2]) != "ref")
-    fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
+  if (tail[0].empty()) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
+  const bool two_part = (tail.size() == 2 && ascii_lower(trim(tail[1])) == "ref");
+  const bool three_part = (tail.size() == 3 && ascii_lower(trim(tail[2])) == "ref");
+  if (!two_part && !three_part) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
   options.codec_opsd.lora = parse::path_from_utf8(value.substr(0, base_start + tail[0].size()));
-  options.codec_opsd.lora_strength = !tail[1].empty() ? number<float>(key, value, tail[1]) : 1.f;
+  if (two_part) {
+    options.codec_opsd.lora_strength = 1.f;
+  } else {
+    const std::string_view strength_token = trim(tail[1]);
+    options.codec_opsd.lora_strength = !strength_token.empty() ? number<float>(key, value, strength_token) : 1.f;
+  }
 }
 
 void apply_refmod(Options& options, std::string_view value, ParseState& state) {
@@ -660,7 +668,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
 
 std::span<const engine::OptionDef> option_defs() noexcept {
   using K = engine::OptionKind;
-  using H = engine::HttpPolicy;
+  using H = engine::HttpMode;
   using R = engine::OptionRole;
   static constexpr engine::OptionDef k_defs[] = {
       {"video-vae", K::model_asset, H::deny, R::none, "vae"},

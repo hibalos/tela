@@ -10,6 +10,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/math.h"
+#include "core/parse.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 
@@ -29,6 +30,27 @@
 #include <vector>
 
 namespace tela::model {
+
+int probe_adaln_curve_dim(const Safetensors& file, const std::filesystem::path& path, std::string_view name) {
+  const TensorView& view = file.at(name);
+  if (!is_float_dtype(view.dtype)) {
+    throw std::runtime_error(parse::utf8_from_path(path) + ": " + std::string(name) + " has non-float dtype " +
+                             dtype_name(view.dtype));
+  }
+  if (view.shape.size() != 2 || view.shape[0] != curve_rows || view.shape[1] < 1 || view.shape[1] > hidden) {
+    throw std::runtime_error(parse::utf8_from_path(path) + ": " + std::string(name) + " has shape " +
+                             format_shape(view.shape) + ", expected [" + std::to_string(curve_rows) +
+                             ", rank] with 1 <= rank <= " + std::to_string(hidden));
+  }
+  return static_cast<int>(view.shape[1]);
+}
+
+int probe_checkpoint_curve_dim(const Safetensors& ckpt, const std::filesystem::path& path) {
+  const std::string table_name = std::string(detect_h3_root(ckpt)) + "adaln_t_table";
+  if (ckpt.has(table_name)) return probe_adaln_curve_dim(ckpt, path, table_name);
+  return curve_dim;
+}
+
 namespace detail {
 namespace {
 
@@ -257,9 +279,13 @@ Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file,
       .overlay_root = overlay_owner ? detect_overlay_root(*overlay_owner) : std::string_view(""),
   };
   check_counts(l);
-  if (!has_tensor(l, "adaln_t_table")) {
+  if (has_tensor(l, "adaln_t_table")) {
+    const ResolvedTensor res = resolve_tensor(l, "adaln_t_table", false);
+    l.curve_dim = probe_adaln_curve_dim(*res.file, *res.path, res.name);
+  } else {
     l.unpruned_adaln = build_unpruned_adaln(l.file, l.root, l.path);
     if (l.unpruned_adaln) {
+      l.curve_dim = curve_dim;
       reject_adaln_loras(l.stack, l.path);
       if (l.overlay) {
         auto check_overlay_adaln = [&](std::string_view prefix) {
@@ -421,14 +447,14 @@ Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin,
   return {Bf16Source::dev_stage, {}, dev_out.codes, bytes};
 }
 
-std::size_t block_header_bytes() {
+std::size_t block_header_bytes(int adaln_rank) {
   std::size_t off = 0;
   auto add = [&](std::size_t b) { off = round_up(off, std::size_t(256)) + b; };
   add(std::size_t(hidden) * sizeof(__nv_bfloat16));
   add(std::size_t(hidden) * sizeof(__nv_bfloat16));
   add(std::size_t(head_dim) * sizeof(__nv_bfloat16));
   add(std::size_t(head_dim) * sizeof(__nv_bfloat16));
-  add(std::size_t(k_adaln_rows) * curve_dim * sizeof(__nv_bfloat16));
+  add(std::size_t(k_adaln_rows) * static_cast<std::size_t>(adaln_rank) * sizeof(__nv_bfloat16));
   add(std::size_t(k_adaln_rows) * sizeof(float));
   return off;
 }
@@ -449,7 +475,7 @@ void load_adaln_linear(const Load& l, std::string_view rel_prefix, int rows,
     return;
   }
   const std::string key = "diffusion_model." + std::string(rel_prefix);
-  const lora::Linear lin{key, rows, curve_dim, 0, lora::BranchKind::shadow_fold, true};
+  const lora::Linear lin{key, rows, l.curve_dim, 0, lora::BranchKind::shadow_fold, true};
   dst_w = load_bf16_weight(l, lin);
   dst_b = upload_adaln_bias(l, std::string(rel_prefix) + ".bias", rows, key);
 }
@@ -701,6 +727,7 @@ void load_output_head(const detail::Load& l, std::string_view prefix, int out_di
 
 void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weights& w) {
   using bf16 = __nv_bfloat16;
+  w.curve_dim = l.curve_dim;
   w.adaln_unpruned = bool(l.unpruned_adaln);
   if (l.unpruned_adaln) {
     const std::size_t bytes = l.unpruned_adaln->table.size() * sizeof(float);
@@ -708,7 +735,7 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
     detail::upload(l, to, l.unpruned_adaln->table.data(), bytes);
     w.curve_table = static_cast<const float*>(to);
   } else {
-    w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
+    w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, l.curve_dim});
   }
   w.inv_freq = detail::upload<float>(l, "rope.inv_freq", {rope_freqs});
   w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
@@ -765,7 +792,7 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
   const std::size_t owned = model.heap.mapped() + model.arena.capacity() + model.branch_heap.mapped();
   plan.effective_budget_bytes = vram::usable_bytes(model.heap.device(), owned, w4a4.vram_budget);
 
-  std::size_t total_blocks_est = std::size_t(block_count) * detail::block_header_bytes();
+  std::size_t total_blocks_est = std::size_t(block_count) * detail::block_header_bytes(l.curve_dim);
   std::size_t refiner_cond_bytes = 0;
   const Format target = model.profile.precision.weights;
 
@@ -950,7 +977,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
 
   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
-  const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
+  const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1, l.curve_dim);
   const ResidencyPlan plan =
       plan_dit_residency(model, l, h3_lin, stack, w4a4, self_contained_w4a4 || self_contained_nvfp4);
 

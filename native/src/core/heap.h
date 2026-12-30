@@ -86,7 +86,7 @@ class Heap {
   std::size_t host_shadow_bytes() const noexcept;
   PinnedUploader* stream_uploader() const noexcept { return uploader_.get(); }
   void reserve_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail);
-  void pin_host_tail(std::size_t from_bytes);
+  void pin_host_tail(std::size_t from_bytes, std::size_t slice_bytes = cuda::k_pin_slice_bytes);
   void unpin_host() noexcept;
   void align_granularity();
   void reset();
@@ -141,7 +141,7 @@ class Heap {
                    bool is_nothrow = true);
   void clear_allocations() noexcept;
   void unpin_shadow() noexcept;
-  void apply_pin_tail(std::size_t from_bytes, std::size_t end);
+  void apply_pin_tail(std::size_t from_bytes, std::size_t end, std::size_t slice_bytes = cuda::k_pin_slice_bytes);
   void enter_fallback();
   void maybe_settle_wddm_regrow(std::size_t need_bytes) noexcept;
   VmmChunk map_chunk_with_settle(std::uintptr_t address, std::size_t size);

@@ -1,16 +1,19 @@
 #include "core/os.h"
 
+#include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -967,6 +970,156 @@ bool is_executable(const fs::path& path) noexcept {
 #else
   return ::access(path.c_str(), X_OK) == 0;
 #endif
+}
+
+namespace {
+
+bool parse_u64_token(std::string_view sv, std::uint64_t& out) noexcept {
+  if (sv.empty()) return false;
+  const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+  return ec == std::errc{} && end == sv.data() + sv.size();
+}
+
+std::optional<std::uint64_t> parse_tmp_pid_token(std::string_view filename) noexcept {
+  constexpr std::string_view k_marker = ".tmp.";
+  const std::size_t pos = filename.rfind(k_marker);
+  if (pos == std::string_view::npos) return std::nullopt;
+  const std::string_view rest = filename.substr(pos + k_marker.size());
+  const std::size_t dot = rest.find('.');
+  std::uint64_t pid = 0, seq = 0;
+  if (dot != std::string_view::npos && !parse_u64_token(rest.substr(dot + 1), seq)) return std::nullopt;
+  if (!parse_u64_token(dot == std::string_view::npos ? rest : rest.substr(0, dot), pid) || pid == 0)
+    return std::nullopt;
+  return pid;
+}
+
+}  // namespace
+
+std::size_t sweep_stale_temps(const fs::path& cache_dir, std::string_view log_tag) noexcept {
+  try {
+    std::error_code ec;
+    if (cache_dir.empty() || !fs::is_directory(cache_dir, ec) || ec) return 0;
+    std::size_t removed = 0;
+    for (const auto& entry : fs::directory_iterator(cache_dir, ec)) {
+      if (ec) break;
+      std::error_code file_ec;
+      if (!entry.is_regular_file(file_ec) || file_ec) continue;
+      const auto pid_opt = parse_tmp_pid_token(parse::utf8_from_path(entry.path().filename()));
+      if (!pid_opt || is_process_alive(*pid_opt)) continue;
+      if (fs::remove(entry.path(), file_ec) && !file_ec) ++removed;
+    }
+    if (removed > 0)
+      log(log_tag, std::format("swept {} stale orphan .tmp file(s) from {}", removed, parse::utf8_from_path(cache_dir)));
+    return removed;
+  } catch (...) {
+    return 0;
+  }
+}
+
+FileReader::FileReader(const fs::path& path) : path_(path) {
+#ifdef _WIN32
+  HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error(parse::utf8_from_path(path) + ": cannot open (win32 error " +
+                             std::to_string(::GetLastError()) + ")");
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!::GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+      ::GetFileType(h) != FILE_TYPE_DISK) {
+    ::CloseHandle(h);
+    throw std::runtime_error(parse::utf8_from_path(path) + ": not a regular file");
+  }
+  LARGE_INTEGER li{};
+  if (!::GetFileSizeEx(h, &li) || li.QuadPart < 0) {
+    const DWORD err = ::GetLastError();
+    ::CloseHandle(h);
+    throw std::runtime_error(parse::utf8_from_path(path) + ": cannot stat (win32 error " + std::to_string(err) + ")");
+  }
+  handle_ = h;
+  size_bytes_ = static_cast<std::size_t>(li.QuadPart);
+#else
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    throw std::runtime_error(parse::utf8_from_path(path) + ": cannot open: " + std::strerror(errno));
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    const int err = errno;
+    ::close(fd);
+    throw std::runtime_error(parse::utf8_from_path(path) + ": cannot stat: " + std::strerror(err));
+  }
+  if (!S_ISREG(st.st_mode)) {
+    ::close(fd);
+    throw std::runtime_error(parse::utf8_from_path(path) + ": not a regular file");
+  }
+  fd_ = fd;
+  size_bytes_ = static_cast<std::size_t>(st.st_size);
+#endif
+}
+
+FileReader::~FileReader() noexcept { close(); }
+
+FileReader::FileReader(FileReader&& other) noexcept
+    : path_(std::move(other.path_)),
+#ifdef _WIN32
+      handle_(std::exchange(other.handle_, nullptr)),
+#else
+      fd_(std::exchange(other.fd_, -1)),
+#endif
+      size_bytes_(std::exchange(other.size_bytes_, 0)) {
+}
+
+FileReader& FileReader::operator=(FileReader&& other) noexcept {
+  if (this != &other) {
+    close();
+    path_ = std::move(other.path_);
+#ifdef _WIN32
+    handle_ = std::exchange(other.handle_, nullptr);
+#else
+    fd_ = std::exchange(other.fd_, -1);
+#endif
+    size_bytes_ = std::exchange(other.size_bytes_, 0);
+  }
+  return *this;
+}
+
+std::size_t FileReader::read_some(std::span<std::byte> dst) {
+  if (dst.empty()) return 0;
+  if (!is_open()) throw std::runtime_error("FileReader::read_some: file is closed");
+#ifdef _WIN32
+  const DWORD req = static_cast<DWORD>(std::min<std::size_t>(dst.size(), std::size_t(64) << 20));
+  DWORD got = 0;
+  if (!::ReadFile(static_cast<HANDLE>(handle_), dst.data(), req, &got, nullptr)) {
+    throw std::runtime_error(parse::utf8_from_path(path_) + ": ReadFile failed (win32 error " +
+                             std::to_string(::GetLastError()) + ")");
+  }
+  return static_cast<std::size_t>(got);
+#else
+  for (;;) {
+    const std::size_t req = std::min<std::size_t>(dst.size(), std::size_t(1) << 30);
+    const ssize_t n = ::read(fd_, dst.data(), req);
+    if (n >= 0) return static_cast<std::size_t>(n);
+    if (errno == EINTR) continue;
+    throw std::runtime_error(parse::utf8_from_path(path_) + ": read failed: " + std::strerror(errno));
+  }
+#endif
+}
+
+void FileReader::close() noexcept {
+#ifdef _WIN32
+  if (handle_) {
+    ::CloseHandle(static_cast<HANDLE>(handle_));
+    handle_ = nullptr;
+  }
+#else
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+#endif
+  size_bytes_ = 0;
+  path_.clear();
 }
 
 }

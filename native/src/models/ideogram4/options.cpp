@@ -53,18 +53,18 @@ bool is_tokenizer_dir(const fs::path& dir) noexcept {
 }
 
 std::span<const engine::OptionDef> option_defs() noexcept {
-  using engine::HttpPolicy;
+  using engine::HttpMode;
   using engine::OptionDef;
   using engine::OptionKind;
   using engine::OptionRole;
   static constexpr OptionDef k_defs[] = {
-      {.key = "vae", .kind = OptionKind::model_asset, .http = HttpPolicy::deny, .model_subdir = "vae"},
-      {.key = "snapback", .kind = OptionKind::flag, .http = HttpPolicy::allow},
-      {.key = "canvas", .kind = OptionKind::media_input, .http = HttpPolicy::upload_only, .role = OptionRole::edit_canvas},
-      {.key = "mask", .kind = OptionKind::media_input, .http = HttpPolicy::upload_only, .role = OptionRole::edit_mask},
-      {.key = "denoise", .kind = OptionKind::number, .http = HttpPolicy::allow},
-      {.key = "diff-diffusion", .kind = OptionKind::text, .http = HttpPolicy::allow},
-      {.key = "facefix", .kind = OptionKind::flag, .http = HttpPolicy::allow},
+      {.key = "vae", .kind = OptionKind::model_asset, .http = HttpMode::deny, .model_subdir = "vae"},
+      {.key = "snapback", .kind = OptionKind::flag, .http = HttpMode::allow},
+      {.key = "canvas", .kind = OptionKind::media_input, .http = HttpMode::upload_only, .role = OptionRole::edit_canvas},
+      {.key = "mask", .kind = OptionKind::media_input, .http = HttpMode::upload_only, .role = OptionRole::edit_mask},
+      {.key = "denoise", .kind = OptionKind::number, .http = HttpMode::allow},
+      {.key = "diff-diffusion", .kind = OptionKind::text, .http = HttpMode::allow},
+      {.key = "facefix", .kind = OptionKind::flag, .http = HttpMode::allow},
   };
   return k_defs;
 }
@@ -184,6 +184,7 @@ std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
 Options parse(const engine::Options& base) {
   Options opts{};
   if (base.steps > 0) opts.steps = base.steps;
+  opts.has_step_preview = base.preview == engine::PreviewMode::on;
   if (base.overrides.weights) opts.dit_quant = *base.overrides.weights;
   if (base.has_explicit_text_quant && !base.text_quant.empty()) {
     opts.text_precision = parse_text_precision(base.text_quant);
@@ -469,7 +470,13 @@ std::vector<__nv_bfloat16> build_sinusoidal_embeddings(std::span<const float> t_
 CanvasState prepare_canvas(const Options& opts, int req_w, int req_h) {
   CanvasState c;
   if (opts.canvas.empty()) return c;
-  const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(opts.canvas, 1);
+  engine::ClipScale canvas_scale{};
+  if (req_w > 0 && req_h > 0) {
+    canvas_scale = {engine::ClipScaleMode::cover, req_w, req_h, 0.0, "lanczos"};
+  } else if (opts.has_explicit_megapixels && std::isfinite(opts.megapixels) && opts.megapixels > 0.0) {
+    canvas_scale = {engine::ClipScaleMode::max_megapixels, 0, 0, opts.megapixels, "lanczos"};
+  }
+  const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(opts.canvas, 1, 24.0, canvas_scale);
   if (cm.count < 1 || cm.width <= 0 || cm.height <= 0) {
     throw parse::ValidationError("ideogram4: --canvas image is empty or invalid", "canvas");
   }
@@ -581,6 +588,32 @@ std::vector<float> norm_patchify_2x2(std::span<const float> z_chw, int grid_h, i
     }
   }
   return out;
+}
+
+void denoised_latent_2x2(std::span<const float> z, std::span<const float> v, float remaining, int grid_h, int grid_w,
+                         int ae_ch, std::vector<float>& out_chw) {
+  const int token_dim = k_patch_size * k_patch_size * ae_ch;
+  const int lh = grid_h * k_patch_size;
+  const int lw = grid_w * k_patch_size;
+  const std::size_t elems = static_cast<std::size_t>(grid_h) * grid_w * token_dim;
+  TELA_CHECK(grid_h > 0 && grid_w > 0 && ae_ch > 0 && token_dim == static_cast<int>(k_latent_shift.size()) &&
+                 z.size() == elems && v.size() == elems,
+             "ideogram4::denoised_latent_2x2: invalid latent shape");
+  out_chw.resize(elems);
+  for (int row = 0; row < grid_h; ++row) {
+    for (int col = 0; col < grid_w; ++col) {
+      const std::size_t token = (static_cast<std::size_t>(row) * grid_w + col) * token_dim;
+      for (int sub = 0; sub < k_patch_size * k_patch_size; ++sub) {
+        const int y = row * k_patch_size + (sub >> 1);
+        const int x = col * k_patch_size + (sub & 1);
+        for (int c = 0; c < ae_ch; ++c) {
+          const std::size_t feat = static_cast<std::size_t>(sub) * ae_ch + c;
+          const float x1 = z[token + feat] + remaining * v[token + feat];
+          out_chw[(static_cast<std::size_t>(c) * lh + y) * lw + x] = x1 * k_latent_scale[feat] + k_latent_shift[feat];
+        }
+      }
+    }
+  }
 }
 
 std::vector<float> patchify_mask_2x2(std::span<const float> mask_ae, int grid_h, int grid_w, int ae_ch) {

@@ -64,9 +64,9 @@ void test_convrot_ssot() {
                   });
     const Safetensors st(p);
     quant::verify_convrot_256(st, "layer", 2560);
-    require(quant::read_int8_convrot_groupsize(st, "layer", 2560) == 256, "groupsize=256 must return 256");
+    require(quant::require_convrot_groupsize(st, "layer", 2560) == 256, "groupsize=256 must return 256");
     require(!error_of([&] { quant::verify_convrot_256(st, "layer", 300); }).empty(), "cols % 256 != 0 must fail");
-    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "layer", 2688); }).empty(),
+    require(!error_of([&] { (void)quant::require_convrot_groupsize(st, "layer", 2688); }).empty(),
             "groupsize=256 on cols=2688 must fail");
   }
 
@@ -87,17 +87,17 @@ void test_convrot_ssot() {
                    R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":9223372036854775872})"),
         });
     const Safetensors st(p);
-    require(quant::read_int8_convrot_groupsize(st, "gs64", 2688) == 64, "groupsize=64 on 2688");
-    require(quant::read_int8_convrot_groupsize(st, "gs16", 2688) == 16, "groupsize=16 on 2688");
-    require(quant::read_int8_convrot_groupsize(st, "no_rot", 2688) == 0, "convrot=false returns 0");
-    require(quant::read_int8_convrot_groupsize(st, "omit_rot", 2688) == 0, "omitted convrot returns 0");
-    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "bad_gs128", 256); }).empty(),
+    require(quant::require_convrot_groupsize(st, "gs64", 2688) == 64, "groupsize=64 on 2688");
+    require(quant::require_convrot_groupsize(st, "gs16", 2688) == 16, "groupsize=16 on 2688");
+    require(quant::require_convrot_groupsize(st, "no_rot", 2688) == 0, "convrot=false returns 0");
+    require(quant::require_convrot_groupsize(st, "omit_rot", 2688) == 0, "omitted convrot returns 0");
+    require(!error_of([&] { (void)quant::require_convrot_groupsize(st, "bad_gs128", 256); }).empty(),
             "non-power-of-4 groupsize=128 must fail");
-    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "neg_gs", 2688); }).empty(),
+    require(!error_of([&] { (void)quant::require_convrot_groupsize(st, "neg_gs", 2688); }).empty(),
             "negative groupsize must fail");
-    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "u64max_gs", 2688); }).empty(),
+    require(!error_of([&] { (void)quant::require_convrot_groupsize(st, "u64max_gs", 2688); }).empty(),
             "UINT64_MAX groupsize must fail");
-    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "u64hi_gs", 2688); }).empty(),
+    require(!error_of([&] { (void)quant::require_convrot_groupsize(st, "u64hi_gs", 2688); }).empty(),
             "2^63+64 groupsize must fail");
     require(!error_of([&] { quant::verify_convrot_256(st, "gs64", 256); }).empty(),
             "verify_convrot_256 must reject groupsize=64");
@@ -346,21 +346,21 @@ void test_convrot_ssot() {
     require(quant::has_comfy_quant(st, "blocks.2.attn.qkv_proj"), "metadata reverse matches diffusion_model. key");
     require(!quant::has_comfy_quant(st, "blocks.99.attn.qkv_proj"), "metadata missing key");
 
-    require(quant::read_int8_convrot_groupsize(st, "model.diffusion_model.blocks.0.attn.qkv_proj", 2560) == 256,
+    require(quant::require_convrot_groupsize(st, "model.diffusion_model.blocks.0.attn.qkv_proj", 2560) == 256,
             "metadata fallback groupsize=256");
-    require(quant::read_int8_convrot_groupsize(st, "diffusion_model.blocks.0.attn.qkv_proj", 2560) == 256,
+    require(quant::require_convrot_groupsize(st, "diffusion_model.blocks.0.attn.qkv_proj", 2560) == 256,
             "diffusion_model. prefix fallback groupsize=256");
-    require(quant::read_int8_convrot_groupsize(st, "blocks.1.attn.qkv_proj", 2688) == 64,
+    require(quant::require_convrot_groupsize(st, "blocks.1.attn.qkv_proj", 2688) == 64,
             "reverse prefix lookup groupsize=64");
     quant::verify_convrot_256(st, "model.diffusion_model.blocks.0.attn.qkv_proj", 2560);
 
-    const auto nv_spec = quant::read_comfy_quant_spec(st, "blocks.2.attn.qkv_proj");
+    const auto nv_spec = quant::parse_comfy_quant(st, "blocks.2.attn.qkv_proj");
     require(nv_spec.has_value() && nv_spec->format == "nvfp4" && !nv_spec->convrot.has_value(),
-            "read_comfy_quant_spec exposes nvfp4 format from metadata");
+            "parse_comfy_quant exposes nvfp4 format from metadata");
 
-    require(quant::read_int8_convrot_groupsize(st, "override_me", 2560) == 256,
+    require(quant::require_convrot_groupsize(st, "override_me", 2560) == 256,
             ".comfy_quant tensor takes precedence over _quantization_metadata");
-    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "blocks.99.attn.qkv_proj", 2560); }).empty(),
+    require(!error_of([&] { (void)quant::require_convrot_groupsize(st, "blocks.99.attn.qkv_proj", 2560); }).empty(),
             "missing tensor and metadata fails");
     require(error_of([&] { quant::verify_convrot_256(st, "blocks.3.bad_w4a8", 256); }).find("asym_w4a8_int8") !=
                 std::string::npos,
@@ -384,8 +384,8 @@ void test_convrot_ssot() {
     const Safetensors st(p);
     require(!error_of([&] { (void)quant::has_comfy_quant(st, "blocks.0.attn.qkv_proj"); }).empty(),
             std::string("malformed _quantization_metadata must fail closed in has_comfy_quant: ") + bad_case.first);
-    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "blocks.0.attn.qkv_proj", 256); }).empty(),
-            std::string("malformed _quantization_metadata must fail closed in read_int8_convrot_groupsize: ") +
+    require(!error_of([&] { (void)quant::require_convrot_groupsize(st, "blocks.0.attn.qkv_proj", 256); }).empty(),
+            std::string("malformed _quantization_metadata must fail closed in require_convrot_groupsize: ") +
                 bad_case.first);
   }
 }

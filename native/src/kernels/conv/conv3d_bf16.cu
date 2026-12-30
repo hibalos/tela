@@ -167,7 +167,9 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
     if (dt >= p.kt) return nullptr;
     const int src_t = to * p.stride_t - eff_pad_t + dt;
     if (src_t >= 0 && src_t < eff_frames_in) return p.x + std::size_t(src_t) * in_frame;
-    if (src_t >= eff_frames_in) return nullptr;
+    if (src_t >= eff_frames_in) {
+      return p.replicate_last_frame ? (p.x + std::size_t(eff_frames_in - 1) * in_frame) : nullptr;
+    }
     if (src_t + p.c_len >= 0) return p.cache + std::size_t(src_t + p.c_len) * in_frame;
     if (p.replicate_first_frame) return p.x;
     return nullptr;

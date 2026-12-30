@@ -97,6 +97,75 @@ void check_project(int n, int outputs, std::uint64_t seed, bool do_lock = true) 
   error.require_floor("project_adaln n=" + std::to_string(n) + " outputs=" + std::to_string(outputs), floor_margin);
 }
 
+void check_project_generic_case(int n, int outputs, int curve_dim, int curve_pad, int w_pad, std::uint64_t seed) {
+  Random random{seed};
+  const std::vector<float> curve = float_values(random, std::size_t(n) * curve_dim, 1.f);
+  const std::vector<float> bias = float_values(random, outputs, 1.f);
+  const std::vector<bf16> w = bf16_values(random, std::size_t(outputs) * curve_dim, 1.f, false);
+
+  std::vector<float> padded_curve(std::size_t(curve_pad) + curve.size(), 0.f);
+  std::copy(curve.begin(), curve.end(), padded_curve.begin() + curve_pad);
+  std::vector<bf16> padded_w(std::size_t(w_pad) + w.size(), __float2bfloat16_rn(0.f));
+  std::copy(w.begin(), w.end(), padded_w.begin() + w_pad);
+
+  const DeviceBuf<float> d_curve(padded_curve), d_bias(bias);
+  const DeviceBuf<bf16> d_w(padded_w);
+  DeviceBuf<float> d_out(std::size_t(n) * outputs);
+  norm::project_adaln(d_curve.ptr + curve_pad, n, d_w.ptr + w_pad, d_bias.ptr, outputs, d_out.ptr, nullptr, curve_dim);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const std::vector<float> got = d_out.download();
+
+  Error error;
+  for (int r = 0; r < n; ++r) {
+    for (int o = 0; o < outputs; ++o) {
+      double want = bias[o];
+      for (int k = 0; k < curve_dim; ++k) {
+        want += double(curve[std::size_t(r) * curve_dim + k]) *
+                double(__bfloat162float(w[std::size_t(o) * curve_dim + k]));
+      }
+      error.add(got[std::size_t(r) * outputs + o], want, double(float(want)));
+    }
+  }
+  error.require_floor("project_adaln_gen r=" + std::to_string(curve_dim) + " n=" + std::to_string(n) +
+                          " pad=" + std::to_string(curve_pad) + "/" + std::to_string(w_pad),
+                      floor_margin);
+}
+
+void check_project_generic_and_guards(bool fast) {
+  const int outputs = fast ? 1000 : 12288;
+  const int n = fast ? 3 : 4;
+  for (int rank : {1, 7, 12}) {
+    check_project_generic_case(n, outputs, rank, 0, 0, 5000u + std::uint64_t(rank));
+  }
+  check_project_generic_case(n, outputs, 8, 1, 0, 5101u);
+  check_project_generic_case(n, outputs, 8, 0, 1, 5102u);
+  check_project_generic_case(n, outputs, 8, 1, 1, 5103u);
+
+  const DeviceBuf<float> d_curve(std::vector<float>(16, 1.f)), d_bias(std::vector<float>(16, 0.f));
+  const DeviceBuf<bf16> d_w(std::vector<bf16>(128, __float2bfloat16_rn(1.f)));
+  DeviceBuf<float> d_out(16);
+  norm::project_adaln(d_curve.ptr, 0, d_w.ptr, d_bias.ptr, 16, d_out.ptr, nullptr, 12);
+  norm::project_adaln(d_curve.ptr, 2, d_w.ptr, d_bias.ptr, 0, d_out.ptr, nullptr, 12);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  require(!check::error_of([&] { norm::project_adaln(d_curve.ptr, 1, d_w.ptr, d_bias.ptr, 16, d_out.ptr, nullptr, 0); }).empty(),
+          "project_adaln curve_dim=0 must throw");
+  require(!check::error_of([&] { norm::project_adaln(d_curve.ptr, 1, d_w.ptr, d_bias.ptr, 16, d_out.ptr, nullptr, -3); }).empty(),
+          "project_adaln negative curve_dim must throw");
+  require(!check::error_of([&] { norm::project_adaln(d_curve.ptr, -1, d_w.ptr, d_bias.ptr, 16, d_out.ptr, nullptr, 8); }).empty(),
+          "project_adaln negative n must throw");
+  require(!check::error_of([&] { norm::project_adaln(d_curve.ptr, 1, d_w.ptr, d_bias.ptr, -1, d_out.ptr, nullptr, 8); }).empty(),
+          "project_adaln negative outputs must throw");
+  require(!check::error_of([&] { norm::project_adaln(nullptr, 1, d_w.ptr, d_bias.ptr, 16, d_out.ptr, nullptr, 8); }).empty(),
+          "project_adaln null curve must throw");
+  require(!check::error_of([&] { norm::project_adaln(d_curve.ptr, 1, nullptr, d_bias.ptr, 16, d_out.ptr, nullptr, 8); }).empty(),
+          "project_adaln null w must throw");
+  require(!check::error_of([&] { norm::project_adaln(d_curve.ptr, 1, d_w.ptr, nullptr, 16, d_out.ptr, nullptr, 8); }).empty(),
+          "project_adaln null bias must throw");
+  require(!check::error_of([&] { norm::project_adaln(d_curve.ptr, 1, d_w.ptr, d_bias.ptr, 16, nullptr, nullptr, 8); }).empty(),
+          "project_adaln null out must throw");
+}
+
 std::vector<norm::Range> make_ranges(Random& random, int rows, int mods) {
   std::vector<int> cuts{0};
   for (int i = 1; i < mods; ++i) cuts.push_back(1 + int(random.next() % std::uint64_t(rows - 4)));
@@ -240,6 +309,8 @@ int main(int argc, char** argv) {
       for (int w : {1024, 2048, 3584, 5120})
         check_rows({.rows = 137, .mods = 3, .stride = 6 * w, .is_plain = false, .seed = 700u + std::uint64_t(w), .width = w, .do_lock = false});
     }
+
+    check_project_generic_and_guards(fast);
 
     {
       Random rnd{999};

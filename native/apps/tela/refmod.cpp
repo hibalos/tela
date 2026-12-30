@@ -32,7 +32,7 @@ double parse_size_mp(std::string_view flag, std::string_view val) {
 }
 
 engine::RefModSource parse_source(const std::string& spec) {
-  const ParsedRef ref = parse_ref_spec(spec);
+  const ParsedRef ref = parse_ref_entry(spec);
   if (ref.window_mask != 0)
     throw std::runtime_error("refmod: --ref does not accept a :w<spec> window-scope suffix in '" + spec + "'");
   if (ref.prompt_only)

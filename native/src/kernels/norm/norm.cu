@@ -89,8 +89,8 @@ __device__ __forceinline__ Floats8 load_param8(const WeightT* p, int vec_idx, fl
   }
 }
 
-__global__ void project_kernel(const float* __restrict__ curve, int n, const uint4* __restrict__ w,
-                               const float* __restrict__ bias, int outputs, float* __restrict__ out) {
+__global__ void project_kernel_rank8(const float* __restrict__ curve, int n, const uint4* __restrict__ w,
+                                     const float* __restrict__ bias, int outputs, float* __restrict__ out) {
   const int column = blockIdx.x * blockDim.x + threadIdx.x;
   if (column >= outputs) return;
   const Floats8 weights = unpack(w[column]);
@@ -100,6 +100,22 @@ __global__ void project_kernel(const float* __restrict__ curve, int n, const uin
     double sum = b;
     for (int k = 0; k < vector_width; ++k) sum = fma(double(c.v[k]), double(weights.v[k]), sum);
     out[std::size_t(row) * outputs + column] = __double2float_rn(sum);
+  }
+}
+
+__global__ void __launch_bounds__(block_threads)
+project_kernel_generic(const float* __restrict__ curve, int n, const __nv_bfloat16* __restrict__ w,
+                       const float* __restrict__ bias, int outputs, int curve_dim, float* __restrict__ out) {
+  const int column = blockIdx.x * blockDim.x + threadIdx.x;
+  if (column >= outputs) return;
+  const std::size_t width = static_cast<std::size_t>(curve_dim);
+  const __nv_bfloat16* w_row = w + static_cast<std::size_t>(column) * width;
+  const double b = bias[column];
+  for (int row = 0; row < n; ++row) {
+    const float* c_row = curve + static_cast<std::size_t>(row) * width;
+    double sum = b;
+    for (int k = 0; k < curve_dim; ++k) sum = fma(double(c_row[k]), double(__bfloat162float(w_row[k])), sum);
+    out[static_cast<std::size_t>(row) * static_cast<std::size_t>(outputs) + column] = __double2float_rn(sum);
   }
 }
 
@@ -716,11 +732,20 @@ void launch_modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float 
 }
 
 void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const float* bias, int outputs, float* out,
-                   cudaStream_t stream) {
-  require_vectors(curve, "curve", vector_width);
-  require_vectors(w, "w", vector_width);
-  project_kernel<<<blocks_for(outputs, block_threads), block_threads, 0, stream>>>(
-      curve, n, reinterpret_cast<const uint4*>(w), bias, outputs, out);
+                   cudaStream_t stream, int curve_dim) {
+  if (curve_dim <= 0) throw std::invalid_argument("norm::project_adaln: curve_dim must be positive");
+  if (n < 0 || outputs < 0) throw std::invalid_argument("norm::project_adaln: n and outputs must be non-negative");
+  if (!curve || !w || !bias || !out) throw std::invalid_argument("norm::project_adaln: null pointer");
+  if (n == 0 || outputs == 0) return;
+  const bool aligned16 =
+      (reinterpret_cast<std::uintptr_t>(curve) & 15u) == 0 && (reinterpret_cast<std::uintptr_t>(w) & 15u) == 0;
+  if (curve_dim == vector_width && aligned16) {
+    project_kernel_rank8<<<blocks_for(outputs, block_threads), block_threads, 0, stream>>>(
+        curve, n, reinterpret_cast<const uint4*>(w), bias, outputs, out);
+  } else {
+    project_kernel_generic<<<blocks_for(outputs, block_threads), block_threads, 0, stream>>>(
+        curve, n, w, bias, outputs, curve_dim, out);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

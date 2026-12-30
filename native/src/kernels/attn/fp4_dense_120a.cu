@@ -190,12 +190,15 @@ __global__ void __launch_bounds__(head_dim)
   for (int t = 0; t < tiles; ++t) {
     const std::size_t idx = (std::size_t(h) * tiles + t) * head_dim + d;
     vmost = fmaxf(vmost, ops.v_peak[idx]);
-    if constexpr (PvMode == Fp4PvMode::fp4) vsum += v_sum_tiles[idx];
+    if constexpr (PvMode == Fp4PvMode::fp4) {
+      if (v_sum_tiles) vsum += v_sum_tiles[idx];
+    }
   }
   ops.k_mean[h * head_dim + d] = (is_centred || sampled_rows == 0) ? 0.f : ksum / float(sampled_rows);
   if constexpr (PvMode == Fp4PvMode::fp4) {
-    ops.v_mean[h * head_dim + d] = rows > 0 ? vsum / float(rows) : 0.f;
-    ops.v_scale[h * head_dim + d] = vmost > 0.f ? fmaxf((vmost * 2.0f) / k_s2_denom, 1e-12f) : 1.f;
+    ops.v_mean[h * head_dim + d] = (v_sum_tiles && rows > 0) ? vsum / float(rows) : 0.f;
+    const float v_scale_num = v_sum_tiles ? (vmost * 2.0f) : vmost;
+    ops.v_scale[h * head_dim + d] = vmost > 0.f ? fmaxf(v_scale_num / k_s2_denom, 1e-12f) : 1.f;
   } else {
     ops.v_scale[h * head_dim + d] = vmost > 0.f ? vmost / k_fp8_v_max : 1.f;
   }
@@ -352,6 +355,7 @@ struct Fp4Params {
   int rows, kv_rows, tiles, heads, out_heads;
   __nv_bfloat16* out;
   float pv_tau;
+  bool center_v;
   std::uint32_t* tile_counter;
   int q_blocks;
   int total_tiles;
@@ -754,7 +758,8 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
       store_dense_output<true, true>(
           o, l, row0_ep, gid, t4, h_ep, p.rows, p.src.queries, p.out_heads, p.order, p.out,
-          [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h_ep * head_dim + d); }, p.ops.v_mean);
+          [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h_ep * head_dim + d); },
+          p.center_v ? p.ops.v_mean : nullptr);
       if (next_tile < p.total_tiles) __syncthreads();
     } else {
       std::uint32_t o16[16][2];
@@ -877,13 +882,13 @@ Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode) {
 }
 
 void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                            Fp4PvMode pv_mode, cudaStream_t stream) {
+                            Fp4PvMode pv_mode, cudaStream_t stream, bool center_v) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 requires Blackwell (sm_120 / sm_121)");
   const int tiles = div_up(rows, tile);
   const int k_stride = tiles > k_sample_target ? std::max(1, tiles / k_sample_target) : 1;
   const dim3 grid(heads, tiles);
   const bool pdl = tela::kernels::device_supports_pdl();
-  float* v_sum_tiles = pv_mode == Fp4PvMode::fp4 ? static_cast<float*>(ops.v) : nullptr;
+  float* v_sum_tiles = (pv_mode == Fp4PvMode::fp4 && center_v) ? static_cast<float*>(ops.v) : nullptr;
   CUDA_CHECK(tela::kernels::pdl_launch(sum_kv_fp4_kernel, grid, dim3(k_prep_threads), 0, stream, pdl, src, order, rows,
                                        tiles, k_stride, ops, v_sum_tiles));
   if (pv_mode == Fp4PvMode::fp4) {
@@ -987,12 +992,12 @@ void repack_dense_int8_to_fp4_120a(const DenseOperands& ops, int rows, int heads
 
 void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                         Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
-                        int kv_rows) {
+                        int kv_rows, bool center_v) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 requires Blackwell (sm_120 / sm_121)");
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
   const Fp4Params params{src, order, ops, rows, eff_kv, div_up(eff_kv, tile), heads, eff_out_heads, out, k_pv_tau,
-                         nullptr, 0, 0, {}};
+                         center_v, nullptr, 0, 0, {}};
   if (pv_mode == Fp4PvMode::fp4) dispatch_fp4<Fp4PvMode::fp4>(params, shape, stream);
   else dispatch_fp4<Fp4PvMode::fp8>(params, shape, stream);
 }

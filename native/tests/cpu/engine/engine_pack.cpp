@@ -1,6 +1,8 @@
 #include "common/bf16_support.h"
+#include "core/perf.h"
 #include "core/safetensors.h"
 #include "models/h3/pack.h"
+#include "models/h3/pipeline/internal.h"
 #include "models/h3/request.h"
 
 #include <algorithm>
@@ -12,6 +14,7 @@
 #include <iterator>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace tela;
@@ -1647,6 +1650,225 @@ int main() {
       cfg_blank.cfg_scale = 0.5f;
       check::require(!engine::pack(e, cfg_blank, auto_audio).has_cfg(),
                      "pack allows empty prompt_neg when cfg_scale < 1.0");
+    }
+
+    {
+      constexpr std::size_t k_gib = std::size_t(1) << 30;
+      const auto cost_for = [](int win_t, bool has_cache) -> std::size_t {
+        return std::size_t(win_t) * (std::size_t(512) << 20) + (has_cache ? (4u * k_gib) : 0u);
+      };
+
+      {
+        constexpr std::size_t k_budget = 30u * k_gib;
+        int full_calls = 0, bare_calls = 0;
+        const engine::WindowPlan wp = engine::plan_windows(
+            47, 250, 0, 0, 0,
+            [&](int win_t) -> engine::WindowFit {
+              ++full_calls;
+              const std::size_t b = cost_for(win_t, true);
+              return {b <= k_budget, b};
+            },
+            [&](int win_t) -> engine::WindowFit {
+              ++bare_calls;
+              const std::size_t b = cost_for(win_t, false);
+              return {b <= k_budget, b};
+            });
+        check::require(!wp.is_windowed() && !wp.auto_windowed && !wp.dropped_step_cache,
+                       "single-pass fitting with cache must keep cache and stay single-pass");
+        check::require(full_calls == 1 && bare_calls == 0,
+                       "single-pass fitting with cache must make exactly 1 fit call and 0 bare calls");
+      }
+
+      {
+        constexpr std::size_t k_budget = 25u * k_gib;
+        int full_calls = 0, bare_calls = 0;
+        const engine::WindowPlan wp = engine::plan_windows(
+            47, 250, 0, 0, 0,
+            [&](int win_t) -> engine::WindowFit {
+              ++full_calls;
+              const std::size_t b = cost_for(win_t, true);
+              return {b <= k_budget, b};
+            },
+            [&](int win_t) -> engine::WindowFit {
+              ++bare_calls;
+              const std::size_t b = cost_for(win_t, false);
+              return {b <= k_budget, b};
+            });
+        check::require(!wp.is_windowed() && !wp.auto_windowed && wp.dropped_step_cache,
+                       "single-pass fitting only bare must stay single-pass and set dropped_step_cache");
+        check::require(full_calls == 1 && bare_calls == 1,
+                       "single-pass bare drop must probe full once and bare once");
+      }
+
+      {
+        constexpr std::size_t k_budget = 19u * k_gib;
+        std::vector<int> full_probes, bare_probes;
+        const engine::WindowPlan wp_bare = engine::plan_windows(
+            47, 250, 0, 0, 0,
+            [&](int win_t) -> engine::WindowFit {
+              full_probes.push_back(win_t);
+              const std::size_t b = cost_for(win_t, true);
+              return {b <= k_budget, b};
+            },
+            [&](int win_t) -> engine::WindowFit {
+              bare_probes.push_back(win_t);
+              const std::size_t b = cost_for(win_t, false);
+              return {b <= k_budget, b};
+            });
+        const engine::WindowPlan wp_charged = engine::plan_windows(
+            47, 250, 0, 0, 0,
+            [&](int win_t) -> engine::WindowFit {
+              const std::size_t b = cost_for(win_t, true);
+              return {b <= k_budget, b};
+            });
+        check::require(wp_bare.is_windowed() && wp_bare.auto_windowed && !wp_bare.dropped_step_cache,
+                       "still-windowed plan must set auto_windowed and keep dropped_step_cache false");
+        check::require(wp_bare.window_t == 37 && wp_charged.window_t == 27 && wp_bare.window_t > wp_charged.window_t,
+                       "windowed candidate loop must use bare_fit_fn and select larger window_t than cache-charged");
+        check::require(full_probes.size() == 1 && full_probes[0] == 47 && !bare_probes.empty() && bare_probes[0] == 47,
+                       "fit_fn is probed only at total_video_t while candidate scan uses bare_fit_fn");
+      }
+
+      {
+        int full_calls = 0, bare_calls = 0;
+        const engine::WindowPlan wp_exp = engine::plan_windows(
+            47, 250, 0, 73, 22,
+            [&](int) -> engine::WindowFit {
+              ++full_calls;
+              return {false, 0};
+            },
+            [&](int) -> engine::WindowFit {
+              ++bare_calls;
+              return {true, 0};
+            });
+        check::require(wp_exp.is_windowed() && !wp_exp.auto_windowed && !wp_exp.dropped_step_cache &&
+                           wp_exp.window_t == 22 && full_calls == 0 && bare_calls == 0,
+                       "explicit --window-frames must bypass fit_fn and bare_fit_fn");
+      }
+
+      {
+        const model::StepCacheCheck clean{.steps = 20, .sampler = model::Sampler::euler};
+        check::require(model::liteca_disable_reason(clean) == nullptr, "clean 20-step euler check allows liteca");
+        auto check_reason = [&](model::StepCacheCheck c, std::string_view want, const char* what) {
+          const char* got = model::liteca_disable_reason(c);
+          check::require(got != nullptr && std::string_view(got) == want, what);
+        };
+        {
+          auto c = clean;
+          c.steps = 9;
+          check_reason(c, "too_few_steps", "steps < 10 disables liteca");
+        }
+        {
+          auto c = clean;
+          c.has_spectral = true;
+          check_reason(c, "spectral_trace", "spectral disables liteca");
+        }
+        {
+          auto c = clean;
+          c.has_keyframe_until = true;
+          check_reason(c, "keyframe_until", "keyframe_until disables liteca");
+        }
+        {
+          auto c = clean;
+          c.sampler = model::Sampler::res_2s;
+          check_reason(c, "multi_stage_sampler", "multi-stage sampler disables liteca");
+        }
+        {
+          auto c = clean;
+          c.sampler = model::Sampler::lcm;
+          check_reason(c, "stochastic_sampler", "stochastic lcm sampler disables liteca");
+          c.sampler = model::Sampler::euler_ancestral;
+          check_reason(c, "stochastic_sampler", "stochastic euler_ancestral sampler disables liteca");
+        }
+        {
+          auto c = clean;
+          c.has_slg = true;
+          check_reason(c, "slg", "slg disables liteca");
+        }
+        {
+          auto c = clean;
+          c.has_dwd = true;
+          check_reason(c, "dwd_or_early_stop", "dwd disables liteca");
+          c.has_dwd = false;
+          c.has_early_stop = true;
+          check_reason(c, "dwd_or_early_stop", "early stop disables liteca");
+        }
+        {
+          auto c = clean;
+          c.has_control = true;
+          check_reason(c, "controlnet", "controlnet disables liteca");
+        }
+        {
+          auto c = clean;
+          c.has_heterogeneous_mask = true;
+          check_reason(c, "heterogeneous_mask", "heterogeneous mask disables liteca");
+        }
+      }
+
+      {
+        perf::RunScope perf_scope;
+        model::Options opts;
+        opts.attention.variant = plan::Variant::spark;
+        opts.attention.topk = 0.25f;
+        opts.attention.step_cache = plan::StepCache::reuse;
+        opts.attention.reuse_blocks = 24;
+        opts.attention.reuse_adaptive = true;
+        opts.attention.ref_cache = plan::RefCache::on;
+        opts.attention.ref_cache_mask = 0x3ULL;
+        opts.latent_upscaler.same_size = true;
+        opts.latent_upscaler.mode = model::LatentUpscaleMode::split;
+
+        const model::StepCacheCheck clean_check{.steps = 20, .sampler = model::Sampler::euler};
+        constexpr std::size_t k_budget = 25u * k_gib;
+        auto probe_fn = [&](int win_t, const plan::Settings& a) -> engine::WindowFit {
+          const bool has_any_cache = a.step_cache != plan::StepCache::off || a.reuse_blocks > 0 ||
+                                     a.reuse_adaptive || a.ref_cache != plan::RefCache::off;
+          const std::size_t b = cost_for(win_t, has_any_cache);
+          return {b <= k_budget, b};
+        };
+
+        const models::h3::WindowPlanChoice upfront_choice = models::h3::plan_windows_for_attention(
+            47, 250, 0, 0, 0, clean_check, models::h3::stage2_attention(opts), probe_fn);
+        check::require(upfront_choice.dropped_cache && !upfront_choice.plan.is_windowed(),
+                       "pure plan_windows_for_attention detects bare single-pass fit");
+        check::require(perf::state().snapshot().note_count("step_cache_drop") == 0,
+                       "pure upfront window planning must remain silent");
+
+        models::h3::RenderState st;
+        st.eff_attn = models::h3::effective_attention(opts);
+        models::h3::WindowPlanChoice stage1_choice =
+            models::h3::plan_windows_for_attention(47, 250, 0, 0, 0, clean_check, st.eff_attn, probe_fn);
+        models::h3::commit_window_plan(st, std::move(stage1_choice));
+        check::require(st.eff_attn.step_cache == plan::StepCache::off && st.eff_attn.reuse_blocks == 0 &&
+                           !st.eff_attn.reuse_adaptive && st.eff_attn.ref_cache == plan::RefCache::off &&
+                           st.eff_attn.ref_cache_mask == 0 && st.eff_attn.variant == plan::Variant::spark &&
+                           st.eff_attn.topk == 0.25f,
+                       "commit_window_plan atomically clears all cache/reuse fields via windowed_attention");
+        check::require(perf::state().snapshot().note_count("step_cache_drop") == 1,
+                       "commit_window_plan emits step_cache_drop exactly once");
+
+        const plan::Settings stage2_attn = models::h3::stage2_attention(opts);
+        check::require(stage2_attn.step_cache == plan::StepCache::reuse && stage2_attn.reuse_blocks == 24 &&
+                           stage2_attn.reuse_adaptive && stage2_attn.ref_cache == plan::RefCache::on &&
+                           stage2_attn.warmup == 0.f,
+                       "stage2_attention derives from immutable effective_attention(opts) without stage-1 drop leak");
+
+        plan::Settings liteca_attn;
+        liteca_attn.step_cache = plan::StepCache::liteca;
+        const model::StepCacheCheck inelig_check{.steps = 6, .sampler = model::Sampler::euler};
+        int seen_liteca = 0, probe_count = 0;
+        const models::h3::WindowPlanChoice inelig_choice = models::h3::plan_windows_for_attention(
+            47, 250, 0, 0, 0, inelig_check, liteca_attn, [&](int win_t, const plan::Settings& a) -> engine::WindowFit {
+              ++probe_count;
+              if (a.step_cache == plan::StepCache::liteca) ++seen_liteca;
+              const std::size_t b = cost_for(win_t, a.step_cache != plan::StepCache::off);
+              return {b <= k_budget, b};
+            });
+        check::require(seen_liteca == 0 && probe_count == 1 && !inelig_choice.dropped_cache &&
+                           !inelig_choice.plan.is_windowed(),
+                       "ineligible liteca must not be charged to fit_fn or trigger dropped_cache");
+      }
+      std::printf("window step-cache planner: bare_fit_fn, 9 StepCacheCheck guards, atomic drop, stage2 isolation ok\n");
     }
   });
 }

@@ -105,7 +105,7 @@ class PremergeGateTests(unittest.TestCase):
             rel_exe = bdir / "Release" / "tela.exe"
             rel_exe.write_bytes(b"fake")
             seen: list[list[str]] = []
-            with mock.patch.object(pg.os, "name", "nt"), mock.patch.object(
+            with mock.patch.object(pg, "_is_windows", return_value=True), mock.patch.object(
                 pg, "_run", side_effect=lambda cmd, env=None: seen.append(cmd)
             ):
                 rc = pg.main(["--step", "release-gpu", "--build", str(bdir), "--manifest", "/tmp/m.json", "--dry-run"])
@@ -113,18 +113,68 @@ class PremergeGateTests(unittest.TestCase):
             parsed = rg.build_parser().parse_args(seen[0][2:])
             self.assertEqual(parsed.tela_bin, rel_exe)
 
-    def test_step_abi_invokes_check_abi(self) -> None:
+    def test_step_abi_requires_all_manifest_libs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bdir = Path(td)
-            lib_name = "tela.dll" if pg.os.name == "nt" else "libtela.so"
-            (bdir / lib_name).write_bytes(b"fake")
+            tela_lib = "tela.dll" if pg.os.name == "nt" else "libtela.so"
+            w4a4_lib = "tela_w4a4.dll" if pg.os.name == "nt" else "libtela_w4a4.so"
+            (bdir / tela_lib).write_bytes(b"fake")
             seen: list[list[str]] = []
             with mock.patch.object(pg, "_run", side_effect=lambda cmd, env=None: seen.append(cmd)):
+                with self.assertRaises(SystemExit) as ctx:
+                    pg.main(["--step", "abi", "--build", str(bdir)])
+                self.assertEqual(ctx.exception.code, 1)
+                self.assertEqual(seen, [])
+
+                (bdir / w4a4_lib).write_bytes(b"fake")
                 rc = pg.main(["--step", "abi", "--build", str(bdir)])
             self.assertEqual(rc, 0)
             self.assertEqual(len(seen), 1)
             self.assertIn("scripts/check_abi.py", seen[0])
             self.assertIn("scripts/abi_exports_tela.txt", seen[0])
+            self.assertIn("scripts/abi_exports_w4a4.txt", seen[0])
+
+    def test_ctest_l0_and_step_gpu_route_through_gate_contract_zero_skip_and_fail_closed_dead_kernels(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            calls: list[tuple] = []
+            with mock.patch.object(
+                pg.gate_contract,
+                "ctest_zero_skip",
+                side_effect=lambda bd, lbl, **kw: calls.append((bd, lbl, kw)),
+            ):
+                rc = pg.main(["--step", "ctest-l0", "--build", str(bdir), "--filter", "foo"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], "l0")
+            self.assertEqual(calls[0][2]["filt"], "foo")
+            self.assertEqual(calls[0][2]["jobs"], 1)
+            self.assertFalse(calls[0][2]["hide_gpu"])
+
+            # On Linux, step_gpu MUST fail closed if CMakeFiles object dirs for check_dead_kernels are missing.
+            with mock.patch.object(pg.sys, "platform", "linux"), mock.patch.object(pg, "_run"):
+                with self.assertRaises(SystemExit) as ctx:
+                    pg.step_gpu(bdir, None, None)
+                self.assertEqual(ctx.exception.code, 1)
+
+            # With CMakeFiles/tela-cli.dir present, step_gpu runs spills + dead_kernels + zero-skip l0 + sanitizers.
+            (bdir / "CMakeFiles" / "tela-cli.dir").mkdir(parents=True)
+            ran: list[list[str]] = []
+            l0_calls: list[tuple] = []
+            with mock.patch.object(pg.sys, "platform", "linux"), mock.patch.object(
+                pg, "_run", side_effect=lambda cmd, env=None: ran.append(cmd)
+            ), mock.patch.object(
+                pg.gate_contract,
+                "ctest_zero_skip",
+                side_effect=lambda bd, lbl, **kw: l0_calls.append((bd, lbl, kw)),
+            ):
+                pg.step_gpu(bdir, "bar", None)
+            self.assertTrue(any("check_spills.py" in " ".join(c) for c in ran))
+            self.assertTrue(any("check_dead_kernels.py" in " ".join(c) for c in ran))
+            self.assertTrue(any("check_cuda_sanitizers.py" in " ".join(c) for c in ran))
+            self.assertEqual(len(l0_calls), 1)
+            self.assertEqual(l0_calls[0][1], "l0")
+            self.assertEqual(l0_calls[0][2]["filt"], "bar")
 
 
 if __name__ == "__main__":

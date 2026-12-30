@@ -71,6 +71,7 @@ std::uint64_t hash_weights(const Model& model) {
   const Weights& w = model.weights;
   h.mix(w.branch_generation);
   h.mix(static_cast<std::uint64_t>(w.adaln_unpruned));
+  h.mix(static_cast<std::uint64_t>(w.curve_dim));
   h.mix(static_cast<std::uint64_t>(w.has_audio));
   h.mix_ptr(w.head_norm);
   h.mix_ptr(w.curve_table);
@@ -177,6 +178,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .step_curve_ptr = reinterpret_cast<std::uintptr_t>(b.step_curve),
       .step_ranges_ptr = reinterpret_cast<std::uintptr_t>(b.step_ranges),
       .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
+      .step_sigma_ptr = reinterpret_cast<std::uintptr_t>(b.step_sigma),
       .qkv_stats_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_stats),
       .qkv_v_peak_next_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_v_peak_next),
       .liteca_w_ptr = (liteca && liteca->cache) ? liteca->cache->w_ptr() : 0,
@@ -187,8 +189,8 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
 }
 
 void stage_step_tables(const Buffers& b, int step, cudaStream_t stream) {
-  CUDA_CHECK(cudaMemcpyAsync(b.step_curve, b.curve + std::size_t(step) * b.timesteps * curve_dim,
-                             std::size_t(b.timesteps) * curve_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(b.step_curve, b.curve + std::size_t(step) * b.timesteps * b.curve_dim,
+                             std::size_t(b.timesteps) * b.curve_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(b.step_ranges, b.ranges + std::size_t(step) * b.range_count,
                              std::size_t(b.range_count) * sizeof(norm::Range), cudaMemcpyDeviceToDevice, stream));
   if (b.row_mod && b.step_row_mod && b.row_mod_stride > 0) {
@@ -245,8 +247,9 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.ref_lora != nullptr && ref_end > ref_begin) return {false, k_off_ref_lora};
 
   const Buffers& b = model.buffers;
-  if (b.step_curve == nullptr || b.step_ranges == nullptr || b.timesteps <= 0 || b.range_count <= 0 ||
-      b.range_count > b.step_ranges_cap || (b.row_mod != nullptr && b.step_row_mod == nullptr)) {
+  if (b.step_curve == nullptr || b.step_ranges == nullptr || b.step_sigma == nullptr || b.timesteps <= 0 ||
+      b.range_count <= 0 || b.range_count > b.step_ranges_cap ||
+      (b.row_mod != nullptr && b.step_row_mod == nullptr)) {
     return {false, perf::k_off_no_staging};
   }
 

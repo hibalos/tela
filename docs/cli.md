@@ -511,34 +511,44 @@ tela render \
 
 > **On INT8, a `:branch` LoRA drops the fused `quant_norm` and `swiglu_quant` kernels** (`quant_norm=OFF(branch_lora)`, `swiglu_quant=OFF(branch_lora)`), while `:fold` keeps both `ON`. Activations are still quantized in the separate `linear::quantize()` pass; only `--quant dit=bf16` runs MLP activations unquantized. On INT4 (`g=256`, `r=32`), both stay `ON` with `:branch`.
 
+**Per-sigma & per-block LoRA gating:** `:sigma=<lo>..<hi>` gates a `:branch` LoRA on inclusive `[lo, hi]` denoising steps (`0 <= lo <= hi <= 1`; on Ideogram 4.6, `sigma = 1 - t`) inside a single CUDA Graph, and `:blocks=<spec>` filters transformer blocks only (excluding refiner, shadow-folded / top-level AdaLN, and head layers) on `:fold` or `:branch`:
+
+```bash
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --lora style.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41 \
+  --lora style.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41 \
+  --prompt "..." -o out.mp4
+```
+
 ---
 
 ## Persistent Server · `tela serve`
 
-`tela serve` keeps DiT weights, codecs (`--preload-codecs on` by default), and the Qwen3-VL `<Picture 1..N>` KV prefix cache warm across requests with `0 MiB` VRAM drift. All endpoints route through one serialized render handler.
+`tela serve` is an OpenAI-compatible pure-C++20 async HTTP/SSE server built on `seppia`'s sharded event-loop reactor (`epoll` / `kqueue` / `WSAPoll`), with zero-thread event-driven SSE streams, non-blocking `64 KiB` double-buffered media downloads, fencing-safe job/artifact pins, unconditional offline/SSRF blocking on HTTP requests, and graceful drain on `SIGINT`/`SIGTERM`. DiT weights, codecs (`--preload-codecs on` by default), and the Qwen3-VL `<Picture 1..N>` KV prefix cache stay warm across requests with `0 MiB` VRAM drift while GPU work serializes cleanly on the render worker.
 
 | Method & Path | Mode | Purpose |
 |---|---|---|
-| `GET /health` | sync | Server status (`status: "ok"`, `version`, GPU, VRAM, residency, render & video queue counts) |
-| `POST /free` | sync | Unload/park VRAM on demand while keeping the process alive |
-| `GET /livez` | sync | Liveness probe (`200` `{"status":"ok","alive":true}`) |
-| `GET /readyz` | sync | Readiness probe (`200` once loaded and not draining, else `503` + `Retry-After: 2`) |
-| `GET /metrics` | sync | Prometheus metrics: `tela_ready`, `tela_jobs_queued`, `tela_jobs_active`, `tela_requests_total`, `tela_renders_total`, `tela_vram_free_bytes` |
-| `GET /v1/models` | sync | List probed checkpoints across all active model roots (`diffusion_models/` and `upscale_models/`) for all families with `capabilities` and `upscaler` flags |
-| `GET /v1/models/{id}` | sync | Inspect a single installed checkpoint card |
-| `GET /v1/refmods` | sync | List available `refmods/*.safetensors` bundles (`object: "list"`, `data[].id`) |
-| `POST /v1/images/generations` | sync | Image generation (`prompt`, `size`, `model`, `n` `1..10`, `response_format` `b64_json`/`url`, `output_format` `png`/`jpeg`/`webp`, `output_compression` `0..100`, `seed`, `steps`, `cfg`, `options`; `quant` is denied over HTTP) |
-| `GET /v1/images/{id}/content` | sync | Stream a `response_format: "url"` image artifact (`image/png`, `image/jpeg`, or `image/webp`) |
-| `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` upload or data URI) reference-conditioned edit or masked inpaint (`n` `1..10`, `output_compression` `0..100`, structured refs, `mask`/`inpaint_mask` + `mask_invert`/`mask_grow`/`mask_feather` `0..256`) |
-| `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
+| `GET /health` | fast | Server status (`status: "ok"`, `version`, GPU, VRAM, residency, render & video queue counts) |
+| `POST /free` | async | Epoch-guarded drain and unload/park VRAM on demand while keeping the process alive |
+| `GET /livez` | fast | Liveness probe (`200` `{"status":"ok","alive":true}`) |
+| `GET /readyz` | fast | Readiness probe (`200` once loaded — or `unloaded`/`parked` under `--start-free` — and not draining, else `503` + `Retry-After: 2`) |
+| `GET /metrics` | fast | Prometheus metrics: `tela_ready`, `tela_draining`, `tela_jobs_queued`, `tela_jobs_active`, `tela_requests_total`, `tela_rejections_total`, `tela_cancellations_total`, `tela_renders_total`, `tela_job_duration_seconds` (histogram), `tela_queue_wait_seconds` (histogram), `tela_active_connections`, `tela_active_sse_streams`, `tela_vram_free_bytes`, `tela_vram_total_bytes`, `tela_work_dir_bytes` |
+| `GET /v1/models` | fast | List probed checkpoints across all active model roots (`diffusion_models/` and `upscale_models/`) for all families with `capabilities` and `upscaler` flags |
+| `GET /v1/models/{id}` | fast | Inspect a single installed checkpoint card |
+| `GET /v1/refmods` | fast | List available `refmods/*.safetensors` bundles (`object: "list"`, `data[].id`) |
+| `POST /v1/images/generations` | async | Image generation (`prompt`, `size`, `model`, `n` `1..10`, `response_format` `b64_json`/`url`, `output_format` `png`/`jpeg`/`webp`, `output_compression` `0..100`, `seed`, `steps`, `cfg`, `options`, `stream` with `partial_images` `0..64`; client disconnect cancels the active sync render; `quant` is denied over HTTP) |
+| `GET /v1/images/{id}/content` | async stream | Non-blocking `64 KiB` stream of a `response_format: "url"` image artifact (`image/png`, `image/jpeg`, or `image/webp`) with exact `Content-Length` |
+| `POST /v1/images/edits` | async | Multipart or JSON (`image`/`image[]`/`ref` upload or data URI) reference-conditioned edit or masked inpaint (`n` `1..10`, `output_compression` `0..100`, structured refs, `stream` with `partial_images` `0..64`, `mask`/`inpaint_mask` + `mask_invert`/`mask_grow`/`mask_feather` `0..256`) |
+| `GET /v1/videos` | fast | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
 | `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); accepts `input_reference`, structured `refs[]`, multi-shot `"shots": [...]`, `"preview": true\|false\|"auto"\|"on"\|"off"\|"linear"\|"vae"` (with optional `:fps=<N>`), and `mask`/`inpaint_mask` + modifiers |
-| `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional overrides); attaches source MP4 and sets `remixed_from_video_id` |
-| `GET /v1/videos/{id}` | sync | Poll job `status`, `progress` (`0..100`), `preview_available`, `prompt`, `elapsed_s`, and `error` (`openai-poll-after-ms: 1000` while active) |
-| `GET /v1/videos/{id}/preview` | sync | Latest live preview PNG while `in_progress` (`404` before first frame or after finish) |
-| `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
-| `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` (`400 video_failed` if failed, `409` while running) |
-| `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 |
-| `POST /render` *(deprecated)* | sync | Legacy shim disabled by default (`404`); pass `--allow-legacy-render` to re-enable (`Deprecation: true`) |
+| `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional overrides); pins the source MP4 before enqueue and sets `remixed_from_video_id` |
+| `GET /v1/videos/{id}` | fast | Poll job `status`, `progress` (`0..100`), `preview_available`, `prompt`, `elapsed_s`, and `error` (`openai-poll-after-ms: 1000` while active) |
+| `GET /v1/videos/{id}/preview` | fast | Latest live preview PNG while `in_progress` (`404` before first frame or after finish; `Cache-Control: no-store`) |
+| `GET /v1/videos/{id}/events` | async SSE | Zero-thread event-driven Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
+| `GET /v1/videos/{id}/content` | async stream | Non-blocking `64 KiB` stream of completed `video/mp4` with `Content-Length` (`400 video_failed` if failed, `409` + `x-should-retry: false` while running) |
+| `DELETE /v1/videos/{id}` | async | Cancel or remove a video job and unlink its artifact safely once any active `/content` stream finishes (`200` / `404` / `409`) |
+| `POST /render` *(deprecated)* | async | Legacy shim disabled by default (`404`); pass `--allow-legacy-render` to re-enable (`Deprecation: true`) |
 
 ```bash
 tela serve \
@@ -571,25 +581,34 @@ A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`co
 
 ### Server Flags
 
-Render flags (`--checkpoint`, `--quant`, `--crf`, `--pix-fmt`, `--video-codec`, `--video-preset`, etc.) are accepted after `tela serve` as defaults; the flags below are server-only.
+Render flags (`--checkpoint`, `--preset`, `--quant`, `--crf`, `--pix-fmt`, `--video-codec`, `--video-preset`, etc.) are accepted after `tela serve` as defaults; the server-specific flags below match the grouped sections of `tela serve --help`.
 
-| Flag | Default | Description |
-|---|---|---|
-| `--port <n>` | `8765` | Shorthand for `--listen 127.0.0.1:<n>`; accepts `1..65535`. |
-| `--listen <host:port>` | `127.0.0.1:8765` | Bind address (`:8765` opens `0.0.0.0`, IPv6 in brackets `[::1]:8765`). Overrides `TELA_LISTEN`. |
-| `--device <n>` | `0` | CUDA device index. |
-| `--cors-origin <origin>` | unset | Echoed as `Access-Control-Allow-Origin` on every response (CR/LF rejected). Overrides `TELA_CORS_ORIGIN`. |
-| `--work-dir <dir>` | OS temp `tela_serve_<pid>_<rand>` (deleted on exit) | Holds uploaded refs, masks, and outputs; an explicit dir survives shutdown. Overrides `TELA_WORK_DIR`. |
-| `--job-ttl-s <n>` | `3600` | Seconds finished video jobs stay pollable before reaping (`0` disables expiry). |
-| `--max-work-mb <n>` | `0` (unbounded) | Artifact budget for the work dir; evicts oldest finished jobs past the cap. |
-| `--max-body-mb <n>` | `256` | Largest accepted request body (including multipart uploads); must be positive. |
-| `--max-queue <n>` | `64` | Live video-job records; evicts finished jobs first, then replies `503` with `Retry-After: 5`. |
-| `--log-format <text\|json>` | `text` | Access-log format (`text` or one JSON object per request/job transition). |
-| `--allow-local-paths` | off | Allows clients to pass server-side filesystem paths in `refs` / `image` instead of uploads or data URIs. |
-| `--allow-legacy-render` | off | Re-enables the deprecated `POST /render` shim (`404` when off). |
-| `--start-free` | off | Starts the HTTP server immediately without loading weights; loads on first request. |
-| `--idle-unload-seconds <n>` | `0` (disabled) | Releases GPU memory after `<n>` idle seconds (`0..31536000`) and reloads transparently on the next request. |
-| `--api-key <key>`, `--api-key-file <path>` | unset (`TELA_API_KEY` fallback) | Gates every `/v1/*` route plus `/free` and `/render` (`/health`, `/livez`, `/readyz`, `/metrics` stay open). Accepts `Authorization: Bearer <key>` or `x-api-key: <key>` (constant-time compare, `401` on failure, mutually exclusive flags, CR/LF rejected). Binding non-loopback without a key logs a warning. |
+| Group | Flag | Default | Description |
+|---|---|---|---|
+| **Network & Auth** | `--listen <host:port>` | `127.0.0.1:8765` | Bind address (`:8765` opens `0.0.0.0`, IPv6 in brackets `[::1]:8765`). Overrides `TELA_LISTEN`. |
+| **Network & Auth** | `--port <1..65535>` | `8765` | Override listen port. |
+| **Network & Auth** | `--api-key <key>`, `--api-key-file <path>` | unset (`TELA_API_KEY` fallback) | Gates every `/v1/*` route plus `/free` and `/render` (`/health`, `/livez`, `/readyz`, `/metrics` stay open). Accepts `x-api-key` or `Authorization: Bearer <key>` (constant-time compare, `401` + `WWW-Authenticate: Bearer` on failure, mutually exclusive flags, CR/LF rejected). Binding non-loopback without a key logs a warning. |
+| **Network & Auth** | `--cors-origin <origin>` | unset | Echoed as `Access-Control-Allow-Origin` on every response (CR/LF rejected). Overrides `TELA_CORS_ORIGIN`. |
+| **Concurrency & Limits** | `--max-connections <N>` | `1024` | Maximum concurrent TCP connections accepted by the async reactor. |
+| **Concurrency & Limits** | `--reactor-shards <N>` | `0` (auto) | Event-loop reactor shard count (`0` auto-sizes from CPU count; uncapped). |
+| **Concurrency & Limits** | `--parse-threads <N>` | `0` (auto) | Async request parse/dispatch worker threads (`0` auto-sizes from CPU count; uncapped). |
+| **Concurrency & Limits** | `--io-threads <N>` | `0` (auto) | Non-blocking file-stream read and deferred-unlink I/O threads (`0` auto-sizes from CPU count; uncapped). |
+| **Concurrency & Limits** | `--drain-timeout-s <S>` | `30` | Graceful shutdown drain timeout in seconds on `SIGINT`/`SIGTERM`. |
+| **Concurrency & Limits** | `--max-body-mb <MB>` | `256` | Largest accepted media request body (including multipart and chunked uploads); control routes cap at `64 KiB`. |
+| **Concurrency & Limits** | `--max-queue <N>` | `64` | Live video-job records; evicts oldest finished jobs first, then replies `503` with `Retry-After: 5`. |
+| **Storage & Jobs** | `--work-dir <dir>` | OS temp `tela_serve_<pid>_<rand>` (deleted on exit) | Holds uploaded refs, masks, and outputs; an explicit dir survives shutdown. Overrides `TELA_WORK_DIR`. |
+| **Storage & Jobs** | `--job-ttl-s <S>` *(alias `--job-ttl`)* | `3600` | Seconds finished video jobs stay pollable before reaping (`0` disables expiry). |
+| **Storage & Jobs** | `--max-work-mb <MB>` | `0` (unlimited) | Disk quota for the work dir (tracks live artifacts + pinned open downloads); evicts oldest finished jobs/images past the cap. |
+| **Model & VRAM** | `--device <N>` | `0` | CUDA device index. |
+| **Model & VRAM** | `--models <dir>` | `$TELA_MODELS` | Primary models root directory. |
+| **Model & VRAM** | `--start-free` | off | Starts the HTTP server immediately without loading weights; loads on first render request. |
+| **Model & VRAM** | `--idle-unload-seconds <S>` | `0` (disabled) | Releases GPU memory after `<S>` idle seconds (`0..31536000`) and reloads transparently on the next request. |
+| **Model & VRAM** | `--preload-codecs [on\|off]`, `--no-preload-codecs` | `on` | Keep auxiliary codecs resident in host RAM across requests when host RAM permits. |
+| **Model & VRAM** | `--strict-fastpath [on\|off]` | off | Fail closed on degraded fast-path fallbacks. |
+| **Model & VRAM** | `--offline [on\|off]` | off | Disable startup weight downloads (HTTP request handlers are always unconditionally offline). |
+| **Logging & Compat** | `--log-format <text\|json>` | `text` | Structured access/server log format (`text` or JSON lines). |
+| **Logging & Compat** | `--allow-local-paths` | off | Allows clients to pass server-side filesystem paths in `refs` / `image` instead of uploads or data URIs. |
+| **Logging & Compat** | `--allow-legacy-render` | off | Re-enables the deprecated `POST /render` shim (`404` when off). |
 
 ---
 
@@ -728,7 +747,7 @@ python3 tools/calibrate_plato_key.py \
 | `--cuda-graph <auto\|on\|off>` | `auto` | Static-shape DiT CUDA Graph capture (bit-exact with eager). On H3, `auto` captures dense resident runs with `steps >= 2` and `>= 100 MiB` VRAM headroom, skipping only when `cc < 90 && tokens > 16,384 && steps < 8` |
 | `--strict-fastpath [on\|off]` | `off` (`$TELA_STRICT_FASTPATH`) | Fail fast instead of degrading if a fastpath kernel or graph cannot activate |
 | `--preload-codecs <on\|off>` | `off` on CLI (`$TELA_PRELOAD_CODECS`), `on` on `tela serve` | Keep text encoder and VAEs resident in host RAM when `plan_host_tier` confirms sufficient host RAM (automatically bypassed in `--one-shot` mode or degraded to disk if host RAM is tight) |
-| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; `none` clears; duplicate files deduplicated (last wins) with a warning |
+| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]][:sigma=<lo>..<hi>][:blocks=<spec>]`; `none` clears. `:sigma=<lo>..<hi>` (inclusive `[0, 1]`, Ideogram 4.6 `sigma = 1 - t`, `:branch` only) gates per denoising step; `:blocks=<spec>` (e.g. `0..41`, `0,5..12`) filters transformer blocks only on `:fold` or `:branch`; identical file+filters deduplicate (last wins) |
 | `--audio <mode\|path[:<start>-<end>]>` | `forced` (single guide/audio) else `generate` | `forced`, `generate`, `none`, or audio file; optional `:<start>-<end>` (`s`/`ms` units) locks `[start, end)` sample-exact while regenerating outside the window |
 | `--spark <on\|off>` | `on` (via `default.txt`), else `off` | Toggle Spark-H3 block-sparse attention (warmup steps run dense). Tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |
 | `--spark-min-rows <N>` | `12288` | Layouts with fewer than `N` total rows run dense (`0` removes this threshold; hardware still requires `17..65535` sparse tiles) |

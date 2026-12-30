@@ -151,7 +151,13 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
     return;
   }
   const int max_frames = eff.frames > 0 ? engine::round_up_frames(eff.frames) : 0;
-  cm = engine::inpaint::load_canvas(media_path, max_frames);
+  engine::ClipScale canvas_scale{};
+  if (eff.width > 0 && eff.height > 0) {
+    canvas_scale = {engine::ClipScaleMode::cover, eff.width, eff.height, 0.0, "lanczos"};
+  } else if (opts.has_explicit_megapixels && std::isfinite(pack.megapixels) && pack.megapixels > 0.0) {
+    canvas_scale = {engine::ClipScaleMode::max_megapixels, 0, 0, pack.megapixels, "lanczos"};
+  }
+  cm = engine::inpaint::load_canvas(media_path, max_frames, 24.0, canvas_scale);
   int full_frames = 1;
   if (eff.frames > 1) full_frames = engine::round_up_frames(eff.frames);
   else if (eff.frames == 0 && cm.count >= 5) full_frames = ((cm.count - 5) / 17) * 17 + 5;

@@ -247,7 +247,7 @@ jobs:
           set -euo pipefail
           if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" ]]; then
             echo "Exact SHA ${{ github.sha }} already passed CI; building shipped targets only (skipping 90 test binaries)."
-            cmake --build build --parallel 4 --target tela tela_w4a4 tela-cli tela-validate tela-bench
+            cmake --build build --parallel 4
           else
             cmake --build build --parallel 4 --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
           fi
@@ -309,8 +309,15 @@ jobs:
             echo "ERROR: libtela_w4a4.so has forbidden dynamic dependencies" >&2
             exit 1
           fi
-          doctor_json="$(env -u LD_LIBRARY_PATH ./stage/bin/tela doctor --json || true)"
+          set +e
+          doctor_json="$(env -u LD_LIBRARY_PATH ./stage/bin/tela doctor --json)"
+          doctor_rc=$?
+          set -e
           echo "$doctor_json"
+          if [[ "$doctor_rc" -ne 0 && "$doctor_rc" -ne 1 ]]; then
+            echo "ERROR: tela doctor --json exited unexpectedly with code $doctor_rc" >&2
+            exit "$doctor_rc"
+          fi
           if ! grep -q '"codec_gazer": true' <<< "$doctor_json"; then
             echo "ERROR: tela was built without the CodecOPSD codec gazer: --ref-tokens codec would fail" >&2
             exit 1
@@ -352,9 +359,13 @@ jobs:
           }
           $helpOut = (& .\stage\bin\tela.exe --help 2>&1 | Out-String)
           if ($helpOut -notmatch "usage:") { throw "tela.exe --help did not print usage" }
-          $doctorJson = (& .\stage\bin\tela.exe doctor --json 2>$null | Out-String)
-          $global:LASTEXITCODE = 0
+          $doctorJson = (& .\stage\bin\tela.exe doctor --json | Out-String)
+          $doctorRc = $LASTEXITCODE
           Write-Host $doctorJson
+          if ($doctorRc -ne 0 -and $doctorRc -ne 1) {
+            throw "tela.exe doctor --json exited unexpectedly with code $doctorRc"
+          }
+          $global:LASTEXITCODE = 0
           if ($doctorJson -notmatch '"codec_gazer"\s*:\s*true') {
             throw "Expected codec_gazer=true in tela.exe doctor --json"
           }

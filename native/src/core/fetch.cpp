@@ -1,11 +1,10 @@
 #include "core/fetch.h"
 
+#include "core/json.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/sha256.h"
-
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -265,7 +264,7 @@ ParsedUrl parse_url(std::string_view raw_url) {
 
 CivitaiAsset select_civitai_asset(std::string_view json_body, std::string_view version_id) {
   nlohmann::json doc;
-  try { doc = nlohmann::json::parse(json_body); }
+  try { doc = parse::json_checked(json_body); }
   catch (const std::exception& e) { throw std::runtime_error(std::string("fetch: invalid Civitai API JSON: ") + e.what()); }
   if (!doc.is_object()) throw std::runtime_error("fetch: unexpected Civitai API JSON (expected object)");
 

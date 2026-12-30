@@ -2,7 +2,7 @@
 #include "core/fetch.h"
 #include "core/parse.h"
 #include "engine/options.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <algorithm>
 #include <cstdio>

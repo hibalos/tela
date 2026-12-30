@@ -13,7 +13,7 @@ enum class Mode : std::uint8_t { off, online, fixed };
 
 inline constexpr float k_max_delta = 0.25f;
 
-struct TailPolicy {
+struct TailConfig {
   int min_full_steps = 1;
   double min_full_sigma = 0.0;
 };

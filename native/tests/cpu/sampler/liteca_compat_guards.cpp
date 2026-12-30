@@ -134,6 +134,17 @@ void test_effective_step_attention_guards() {
                    "diff_diffusion must disable liteca");
   }
   {
+    perf::state().reset();
+    const Request req = make_valid_request(25);
+    const plan::Settings eff = effective_step_attention(req, lc, true, true);
+    check::require(eff.step_cache == plan::StepCache::off && eff.ref_cache == plan::RefCache::off &&
+                       eff.reuse_blocks == 0 && !eff.reuse_adaptive,
+                   "sigma-gated LoRA must disable liteca, ref_cache, and block reuse");
+    const perf::Snapshot snap = perf::state().snapshot();
+    check::require(snap.note_count("liteca_disable") == 1 && snap.note_reason("liteca_disable") == "sigma_lora",
+                   "sigma-gated LoRA must emit liteca_disable=sigma_lora note");
+  }
+  {
     const plan::Settings clean = windowed_attention(lc);
     check::require(clean.step_cache == plan::StepCache::off, "windowed_attention must disable liteca");
   }

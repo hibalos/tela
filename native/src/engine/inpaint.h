@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/media.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -57,7 +59,8 @@ struct MaskGrid {
 bool is_image_path(const std::filesystem::path& path);
 MaskSpec parse_mask_spec(std::string_view key, std::string_view value);
 DiffDiffusion parse_diff_diffusion(std::string_view key, std::string_view value);
-CanvasMedia load_canvas(const std::filesystem::path& path, int max_frames = 0, double target_fps = 24.0);
+CanvasMedia load_canvas(const std::filesystem::path& path, int max_frames = 0, double target_fps = 24.0,
+                        const ClipScale& scale = {});
 std::vector<float> mask_from_rgb(const std::uint8_t* rgb, int src_frames, int src_h, int src_w,
                                  int dst_frames, int dst_h, int dst_w, const MaskSpec& spec);
 std::vector<float> load_mask(const MaskSpec& spec, int dst_frames, int dst_h, int dst_w, double target_fps = 24.0);

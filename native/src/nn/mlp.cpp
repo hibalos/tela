@@ -203,7 +203,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       linear::SwiGLUBranch sq_branches[linear::k_max_swiglu_branches]{};
       const int n_br = fc1.has_branch()
                            ? lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, sq_branches,
-                                               linear::k_max_swiglu_branches, c.stream)
+                                               linear::k_max_swiglu_branches, c.stream, c.sigma_dev)
                            : 0;
       __nv_bfloat16* sq_act_out = sq_emit_act ? act_buf.data : nullptr;
       if (sq_int8) {
@@ -231,7 +231,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       if (fc1.format == linear::Format::nvfp4 && fc1.has_branch()) {
         linear::SwiGLUBranch br[linear::k_max_swiglu_branches]{};
         const int n_br = lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, br,
-                                           linear::k_max_swiglu_branches, c.stream);
+                                           linear::k_max_swiglu_branches, c.stream, c.sigma_dev);
         linear::nvfp4::multiply_swiglu(fc1_in.coded, fc1.w, act_buf.data, c.stream, fc1.path, br, n_br);
       } else {
         linear::multiply_swiglu(fc1.format, fc1.path, fc1_in.coded, fc1.w, act_buf.data, c.stream);
@@ -251,10 +251,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
       const bool branch_act = need_sw_strip && !chunk_post_fc1 && fc1.has_branch() &&
                               lora::try_branch_swiglu(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_out.data,
-                                                      act_buf.data, fc1_br_ws.data, c.stream, fc1.out_features());
+                                                      act_buf.data, fc1_br_ws.data, c.stream, fc1.out_features(),
+                                                      c.sigma_dev);
       if (fc1.has_branch() && !branch_act)
         lora::branch(fc1.branch, linear::Input::plain, fc1_in.plain.data, n, in_cols, fc1_out.data, fc1_br_ws.data,
-                     c.stream, fc1.out_features());
+                     c.stream, fc1.out_features(), c.sigma_dev);
       if (chunk_post_fc1)
         detail::emit_post(hooks.post_fc1_pre_act, hooks.post_ctx, hooks.post_begin, hooks.post_end,
                           chunk_r0, n, fc1_out, nullptr, fc1_in.plain, linear::Input::plain, c.stream);

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -306,23 +307,47 @@ void test_synthetic_oracles() {
   require(pp.rel_l2 < 5e-3 && pp.rms_ratio >= 0.99 && pp.rms_ratio <= 1.01,
           "synthetic project FP64 parity failed: rel_l2=" + std::to_string(pp.rel_l2));
 
-  std::vector<float> c_tbl(1025 * 8), c_t(31);
-  for (std::size_t i = 0; i < c_tbl.size(); ++i) c_tbl[i] = std::sin(float(i) * 0.009f);
-  for (std::size_t i = 0; i < c_t.size(); ++i) c_t[i] = -0.1f + 1.2f * float(i) / float(c_t.size() - 1);
-  const DeviceBuf<float> d_ctbl(c_tbl), d_ct(c_t);
-  DeviceBuf<float> d_cout(c_t.size() * 8);
-  embed::sample_curve(d_ctbl.ptr, d_ct.ptr, int(c_t.size()), d_cout.ptr, nullptr);
-  const auto got_curve = download_f64(d_cout, unused);
-  std::vector<double> ref_curve(c_t.size() * 8);
-  for (std::size_t i = 0; i < ref_curve.size(); ++i) {
-    const double pos = std::clamp(double(c_t[i / 8]), 0.0, 1.0) * 1024.0;
-    const int lo = std::min(int(std::floor(pos)), 1023);
-    const double wt = pos - double(lo);
-    const double s = double(c_tbl[std::size_t(lo) * 8 + i % 8]), e = double(c_tbl[std::size_t(lo + 1) * 8 + i % 8]);
-    ref_curve[i] = s + wt * (e - s);
+  std::vector<float> c_t(34);
+  for (std::size_t i = 0; i < 31; ++i) c_t[i] = -0.1f + 1.2f * float(i) / 30.f;
+  c_t[31] = 0.f;
+  c_t[32] = 1.f;
+  c_t[33] = std::numeric_limits<float>::quiet_NaN();
+  const DeviceBuf<float> d_ct(c_t);
+  for (int rank : {1, 8, 12, 16, 24}) {
+    const std::size_t r = static_cast<std::size_t>(rank);
+    std::vector<float> c_tbl(std::size_t(1025) * r);
+    for (std::size_t i = 0; i < c_tbl.size(); ++i)
+      c_tbl[i] = std::sin(float(i) * 0.009f + float(rank) * 0.17f);
+    const DeviceBuf<float> d_ctbl(c_tbl);
+    DeviceBuf<float> d_cout(c_t.size() * r);
+    embed::sample_curve(d_ctbl.ptr, d_ct.ptr, int(c_t.size()), d_cout.ptr, nullptr, rank);
+    const auto got_curve = download_f64(d_cout, unused);
+    std::vector<double> ref_curve(c_t.size() * r);
+    for (std::size_t i = 0; i < ref_curve.size(); ++i) {
+      const float tv = c_t[i / r];
+      const double clamped = std::isnan(tv) ? 0.0 : std::clamp(double(tv), 0.0, 1.0);
+      const double pos = clamped * 1024.0;
+      const int lo = std::min(int(std::floor(pos)), 1023);
+      const double wt = pos - double(lo);
+      const double s = double(c_tbl[std::size_t(lo) * r + i % r]);
+      const double e = double(c_tbl[std::size_t(lo + 1) * r + i % r]);
+      ref_curve[i] = s + wt * (e - s);
+    }
+    for (double v : got_curve) require(std::isfinite(v), "sample_curve produced non-finite value");
+    const auto pc = test_gpu::compare_parity(got_curve.data(), ref_curve.data(), ref_curve.size());
+    require(pc.rel_l2 < 1e-6 && pc.max_abs < 1e-5,
+            "synthetic sample_curve FP64 parity failed for rank=" + std::to_string(rank));
   }
-  const auto pc = test_gpu::compare_parity(got_curve.data(), ref_curve.data(), ref_curve.size());
-  require(pc.rel_l2 < 1e-6 && pc.max_abs < 1e-5, "synthetic sample_curve FP64 parity failed");
+  {
+    const DeviceBuf<float> d_ctbl(std::vector<float>(1025 * 8, 0.f));
+    DeviceBuf<float> d_cout(34 * 8);
+    require(!check::error_of([&] { embed::sample_curve(d_ctbl.ptr, d_ct.ptr, 4, d_cout.ptr, nullptr, 0); }).empty(),
+            "sample_curve curve_dim=0 must throw");
+    require(!check::error_of([&] { embed::sample_curve(d_ctbl.ptr, d_ct.ptr, 4, d_cout.ptr, nullptr, -4); }).empty(),
+            "sample_curve negative curve_dim must throw");
+    require(!check::error_of([&] { embed::sample_curve(nullptr, d_ct.ptr, 4, d_cout.ptr, nullptr, 8); }).empty(),
+            "sample_curve null table must throw");
+  }
 
   constexpr int r_rows = 23;
   std::vector<double> r_pos(std::size_t(r_rows) * 3);

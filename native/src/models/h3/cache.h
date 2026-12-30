@@ -75,7 +75,7 @@ class Cache {
 inline constexpr std::uint32_t k_prompt_blob_version = 1;
 
 struct PromptKeyInputs {
-  std::string_view version = TELA_VERSION;
+  std::string_view version{};
   std::filesystem::path text_encoder;
   std::filesystem::path tokenizer_dir;
   std::filesystem::path plato_key;

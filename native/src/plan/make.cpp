@@ -133,13 +133,6 @@ bool ref_cache_is_full_step(const Settings& settings, int step, int steps) {
   return steps > 8 && step == steps / 2;
 }
 
-std::string format_step_mask(std::uint64_t mask, int limit) {
-  std::string out = "0";
-  for (int s = 1; s < limit; ++s)
-    if ((mask >> s) & 1ULL) out += "," + std::to_string(s);
-  return out;
-}
-
 int step_reuse_max_blocks(const Settings& settings, int blocks) {
   if (settings.reuse_blocks == 0 || blocks <= 0) return 0;
   if (settings.reuse_adaptive) return scaled_blocks(k_adaptive_max_ratio, blocks);
@@ -217,14 +210,7 @@ std::string ref_cache_steps_label(const Settings& settings, int steps) {
   if (settings.ref_cache == RefCache::off) return {};
   if (settings.ref_cache != RefCache::steps)
     return steps > 8 ? ("0," + std::to_string(steps / 2)) : std::string("0");
-  return format_step_mask(settings.ref_cache_mask, std::min(64, std::max(1, steps)));
-}
-
-std::string ref_cache_mode_label(const Settings& settings) {
-  if (settings.ref_cache == RefCache::off) return "off";
-  if (settings.ref_cache == RefCache::on) return "dna";
-  if (settings.ref_cache == RefCache::auto_) return "auto";
-  return "dna:" + format_step_mask(settings.ref_cache_mask, 64);
+  return detail::format_step_mask(settings.ref_cache_mask, std::min(64, std::max(1, steps)));
 }
 
 void record_ref_cache_perf(const Settings& settings, const plan::Layout& layout, int steps,
@@ -443,14 +429,6 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 void finish(const Settings&, const Position&, const attn::Plan&, Resources& resources, void*, __nv_bfloat16*,
             cudaStream_t stream) {
   if (resources.reblock_cache) resources.reblock_cache->wait_d2h(stream);
-}
-
-CudaGraph parse_cuda_graph(std::string_view key, std::string_view value) {
-  const std::string v = parse::ascii_lower(value);
-  if (v.empty() || v == "on" || v == "1" || v == "true") return CudaGraph::on;
-  if (v == "off" || v == "0" || v == "false") return CudaGraph::off;
-  if (v == "auto") return CudaGraph::auto_;
-  fail(key, value, "off, on, or auto");
 }
 
 bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks) {

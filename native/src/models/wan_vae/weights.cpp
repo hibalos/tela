@@ -5,6 +5,7 @@
 #include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/safetensors_cuda.h"
 #include "kernels/conv/conv3d_bf16.h"
 #include "kernels/linear/blas.h"
 

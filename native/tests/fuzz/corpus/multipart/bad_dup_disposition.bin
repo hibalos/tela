@@ -1,0 +1,8 @@
+multipart/form-data; boundary=dupdisp
+
+--dupdisp
+Content-Disposition: form-data; name="a"
+Content-Disposition: form-data; name="b"
+
+x
+--dupdisp--

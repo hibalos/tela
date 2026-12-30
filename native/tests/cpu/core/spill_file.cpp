@@ -2,7 +2,7 @@
 #include "core/heap.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"
-#include "core/spill_file.h"
+#include "core/spill_file_cuda.h"
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -464,9 +464,9 @@ void test_mid_write_failure_and_boundaries() {
           }).empty(),
           "write_host SIZE_MAX overflows checked_align_up");
   tela::PinnedUploader dummy_up("bounds", std::size_t(1) << 20, 1);
-  const tela::SpillRange zdev = session.write_device(payload.data(), 0, nullptr, dummy_up);
+  const tela::SpillRange zdev = tela::write_device(session, payload.data(), 0, nullptr, dummy_up);
   require(zdev.file == nullptr && zdev.bytes == 0, "write_device zero bytes returns empty range");
-  require(!check::error_of([&] { (void)session.write_device(nullptr, 4096, nullptr, dummy_up); }).empty(),
+  require(!check::error_of([&] { (void)tela::write_device(session, nullptr, 4096, nullptr, dummy_up); }).empty(),
           "write_device null ptr throws");
 
   const tela::SpillRange ok = session.write_host(payload.data(), payload.size());

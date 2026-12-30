@@ -88,8 +88,8 @@ int main() {
     {
       const engine::OptionDef* def = engine::find_option("save-request", &models::h3::family());
       check::require(def != nullptr && def->kind == engine::OptionKind::host_path &&
-                         def->http == engine::HttpPolicy::deny,
-                     "save-request must be registered as host_path with HttpPolicy::deny");
+                         def->http == engine::HttpMode::deny,
+                     "save-request must be registered as host_path with HttpMode::deny");
       const std::string_view p_ok[] = {"save-request=/tmp/golden_req.safetensors"};
       const model::Options parsed = model::parse(engine::parse(p_ok));
       check::require(parsed.save_request == fs::path("/tmp/golden_req.safetensors"),

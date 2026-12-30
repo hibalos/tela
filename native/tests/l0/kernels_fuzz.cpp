@@ -378,7 +378,7 @@ void run_cublaslt_sweep(const gpu::Facts& facts, cudaStream_t stream, Rng& rng) 
     linear::dense_gemm(g, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const double tol = s.y_f32 ? 0.02 : 0.03;
-    for (const std::pair<int, int> pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
+    for (const std::pair<int, int>& pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
       const float got_v = read_y_elem(s.y_f32, sz(pos.first, s.n) + sz(pos.second));
       double ref_v = (!s.y_f32 && s.with_bias) ? check::scalar_f64(bias_bf16_h[sz(pos.second)]) : 0.0;
       const std::size_t xo = sz(pos.first, s.k), wo = sz(pos.second, s.k);
@@ -427,7 +427,7 @@ void run_cublaslt_sweep(const gpu::Facts& facts, cudaStream_t stream, Rng& rng) 
                                              stream);
       require(ok, std::string(s.tag) + ": cuBLASLt FP8 returned false");
       CUDA_CHECK(cudaStreamSynchronize(stream));
-      for (const std::pair<int, int> pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
+      for (const std::pair<int, int>& pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
         const float got_v = read_y_elem(false, sz(pos.first, s.n) + sz(pos.second));
         double ref_v = 0.0;
         const std::size_t xo = sz(pos.first, s.k), wo = sz(pos.second, s.k);
@@ -467,7 +467,7 @@ void run_cublaslt_sweep(const gpu::Facts& facts, cudaStream_t stream, Rng& rng) 
                                              stream);
       require(ok, std::string(s.tag) + ": cuBLASLt INT8 returned false");
       CUDA_CHECK(cudaStreamSynchronize(stream));
-      for (const std::pair<int, int> pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
+      for (const std::pair<int, int>& pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
         std::int32_t got_v = 0;
         const std::size_t idx = sz(pos.first, s.n) + sz(pos.second);
         CUDA_CHECK(cudaMemcpy(&got_v, y_i32.ptr + idx, sizeof(std::int32_t), cudaMemcpyDeviceToHost));

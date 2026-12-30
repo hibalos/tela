@@ -1,6 +1,7 @@
 #include "models/common/quantize.h"
 #include "models/h3/dit_weights_internal.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 
 #include "core/capacity.h"
 #include "core/log.h"
@@ -286,7 +287,7 @@ LayerPayload inspect_w4a4_layer(const Safetensors& file, const std::filesystem::
 
 LayerPayload inspect_nvfp4_layer(const Safetensors& file, const std::filesystem::path& path, const std::string& pfx,
                                  const quant::LinearSpec& sp) {
-  if (const auto spec = quant::read_comfy_quant_spec(file, pfx);
+  if (const auto spec = quant::parse_comfy_quant(file, pfx);
       spec && spec->format.find("nvfp4") != std::string::npos) {
     throw std::runtime_error(path.string() + ": unsupported ComfyUI NVFP4 checkpoint (" + spec->source +
                              " uses CUTLASS 128x4 swizzled scales; export linear ModelOpt scales via "
@@ -695,8 +696,8 @@ struct CalibSession {
     linear::quantize_weight(linear::Format::int8, l.values,
                             is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt, dev_w,
                             l.stream);
-    writer.write_dev(dev_w.codes, std::size_t(sp.rows) * sp.cols, l.stream);
-    writer.write_dev(dev_w.scale, std::size_t(sp.rows) * sizeof(float), l.stream);
+    write_dev(writer, dev_w.codes, std::size_t(sp.rows) * sp.cols, l.stream);
+    write_dev(writer, dev_w.scale, std::size_t(sp.rows) * sizeof(float), l.stream);
     writer.write_host(k_convrot256_json.data(), k_convrot256_json.size());
     return dev_w;
   }
@@ -773,24 +774,24 @@ struct CalibSession {
       const int lr = sp.rank > 0 ? sp.rank : cfg.max_rank;
       linear::Weight out = linear::int4::place_weight(out_mem, sp.rows, sp.cols, lr, cfg.group_size);
       const auto raw = int4_cal->calibrate_layer(l.values, d_x_rms, sp.rows, sp.cols, layer_idx, out, l.stream);
-      writer.write_dev(raw.q_weight, std::size_t(sp.rows) * (sp.cols / 2), l.stream);
-      writer.write_dev(raw.w_scale_nk, std::size_t(sp.rows) * (sp.cols / cfg.group_size) * 2, l.stream);
-      writer.write_dev(raw.lora_up, std::size_t(sp.rows) * lr * 2, l.stream);
-      writer.write_dev(raw.lora_down_raw, std::size_t(lr) * sp.cols * 2, l.stream);
-      writer.write_dev(raw.smooth_scale, std::size_t(sp.cols) * 2, l.stream);
+      write_dev(writer, raw.q_weight, std::size_t(sp.rows) * (sp.cols / 2), l.stream);
+      write_dev(writer, raw.w_scale_nk, std::size_t(sp.rows) * (sp.cols / cfg.group_size) * 2, l.stream);
+      write_dev(writer, raw.lora_up, std::size_t(sp.rows) * lr * 2, l.stream);
+      write_dev(writer, raw.lora_down_raw, std::size_t(lr) * sp.cols * 2, l.stream);
+      write_dev(writer, raw.smooth_scale, std::size_t(sp.cols) * 2, l.stream);
       return out;
     }
     const linear::Weight nv_w = linear::nvfp4::place_weight(out_mem, sp.rows, sp.cols, cfg.hadamard, true, cfg.max_rank);
     linear::nvfp4::calibrate_weight(l.values, d_x_rms, nv_w, l.stream, cfg.max_rank > 0 ? stage.d_ld : nullptr);
     linear::nvfp4::unpack_weight_scales(nv_w.block_scale, static_cast<std::uint8_t*>(stage.d_ws), sp.rows, sp.cols,
                                         l.stream);
-    writer.write_dev(nv_w.codes, std::size_t(sp.rows) * (sp.cols / 2), l.stream);
-    writer.write_dev(stage.d_ws, std::size_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems), l.stream);
-    writer.write_dev(nv_w.scale, sizeof(float), l.stream);
-    writer.write_dev(nv_w.smooth_scale, std::size_t(sp.cols) * sizeof(bf16), l.stream);
+    write_dev(writer, nv_w.codes, std::size_t(sp.rows) * (sp.cols / 2), l.stream);
+    write_dev(writer, stage.d_ws, std::size_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems), l.stream);
+    write_dev(writer, nv_w.scale, sizeof(float), l.stream);
+    write_dev(writer, nv_w.smooth_scale, std::size_t(sp.cols) * sizeof(bf16), l.stream);
     if (cfg.max_rank > 0) {
-      writer.write_dev(nv_w.lora_up, std::size_t(sp.rows) * cfg.max_rank * sizeof(bf16), l.stream);
-      writer.write_dev(stage.d_ld, std::size_t(cfg.max_rank) * sp.cols * sizeof(bf16), l.stream);
+      write_dev(writer, nv_w.lora_up, std::size_t(sp.rows) * cfg.max_rank * sizeof(bf16), l.stream);
+      write_dev(writer, stage.d_ld, std::size_t(cfg.max_rank) * sp.cols * sizeof(bf16), l.stream);
     }
     return nv_w;
   }
@@ -947,7 +948,7 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, opts.adapter_overlay, overlay_owner);
   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
-  const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
+  const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1, l.curve_dim);
   detail::ExportPrefix prefix = detail::prepare_export_prefix(l, h3_lin, true);
   const auto basis_src = resolve_folded_basis(file, checkpoint, stack, pdd.steps, has_audio);
   basis::ExportData basis_export;
@@ -1395,7 +1396,7 @@ void write_export_prefix(Load& l, const ExportPrefix& prefix, void* d_ref_out, S
     const Bf16Materialized m = materialize_bf16_linear(l, lin, d_ref_out, nullptr, conv);
     if (m.kind == Bf16Source::raw_host) writer.write_host(m.raw.ptr(), m.raw.bytes);
     else if (m.kind == Bf16Source::host_buf) writer.write_host(conv.data(), m.bytes);
-    else writer.write_dev(m.dev_codes, m.bytes, l.stream);
+    else write_dev(writer, m.dev_codes, m.bytes, l.stream);
   }
   if (l.unpruned_adaln) {
     writer.write_host(l.unpruned_adaln->table.data(), l.unpruned_adaln->table.size() * sizeof(float));
@@ -1513,7 +1514,7 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
                    : quant::resolve_act_scales(opts.act_scales, checkpoint, h3_act_scales_spec(is_image_model),
                                                nullptr, model_roots);
   const CachePlan cache = resolve_cache_plan(cfg, checkpoint, l.stack, act_scales_path, opts);
-  quant::sweep_stale_temps(cache.path.parent_path(), cfg.tag);
+  os::sweep_stale_temps(cache.path.parent_path(), cfg.tag);
 
   if (auto hit = try_open_cache(cfg, cache, specs); hit) {
     return load_from_views(cfg, model, l, hit->file, cache.path, scratch, opts, specs, hit->views,

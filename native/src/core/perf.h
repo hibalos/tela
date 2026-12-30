@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -126,6 +127,7 @@ struct State {
   void record_heap_park(const char* reason);
   void set_field(std::string_view key, std::string value);
   void note(const char* tag, const char* reason);
+  void note_once(std::atomic<std::uint64_t>& seen_epoch, const char* tag, const char* reason);
   std::string cuda_graph_summary() const;
   std::string pdl_summary() const;
   std::string format_summary(const EmitArgs& a) const;
@@ -138,6 +140,7 @@ struct State {
   mutable std::mutex mu_;
   Snapshot data_{};
   std::optional<LastPerf> last_emitted_;
+  std::atomic<std::uint64_t> epoch_{1};
 };
 
 State& state();

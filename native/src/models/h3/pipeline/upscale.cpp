@@ -173,6 +173,16 @@ void init_refvsr_canvas(const std::uint8_t* rgb, int src_frames, int src_w, int 
                             f.stage2_height, f.out_width, f.out_height));
 }
 
+plan::Settings effective_attention(const model::Options& opts) noexcept {
+  plan::Settings s = opts.attention;
+  if (opts.codec_opsd.mode == engine::RefTokensMode::pcrg && s.reuse_blocks == 0 && !s.reuse_explicit &&
+      s.step_cache != plan::StepCache::liteca) {
+    s.step_cache = plan::StepCache::reuse, s.reuse_blocks = model::block_count, s.reuse_anchor = 0,
+    s.reuse_adaptive = false;
+  }
+  return s;
+}
+
 plan::Settings stage2_attention(const model::Options& opts, const plan::Settings& base) noexcept {
   plan::Settings out = base;
   if (opts.latent_upscaler.stage2_spark_warmup) {
@@ -187,6 +197,10 @@ plan::Settings stage2_attention(const model::Options& opts, const plan::Settings
     out.warmup = 0.f;
   }
   return out;
+}
+
+plan::Settings stage2_attention(const model::Options& opts) noexcept {
+  return stage2_attention(opts, effective_attention(opts));
 }
 
 bool carry_standalone_canvas_audio(bool skip_stage1_dit, bool has_canvas_audio, engine::AudioMode audio_mode,
@@ -476,12 +490,12 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   }
   const engine::Geometry g2 = engine::geometry(eff2, pack2, (drop_kf || s.keyframes.empty()) ? nullptr : &s.keyframes);
   const int steps2 = std::max(1, int(pack2.knots.size()) - 1);
-  const plan::Settings attn2 = stage2_attention(opts, s.eff_attn);
-  const engine::WindowPlan wplan2 = plan_h3_windows(opts, model, g2, s.refmod_blocks, attn2, steps2,
-                                                    eff2.cfg_scale, !opts.dwd_adapter.empty());
-  s.two_stage.stage2_windows = wplan2.is_windowed() ? int(wplan2.windows.size()) : 1;
+  const plan::Settings attn2 = stage2_attention(opts);
+  const WindowPlanChoice wchoice2 = plan_h3_windows(opts, model, g2, pack2, s.refmod_blocks, attn2, steps2,
+                                                    eff2.cfg_scale, !opts.dwd_adapter.empty(), false);
+  s.two_stage.stage2_windows = wchoice2.plan.is_windowed() ? int(wchoice2.plan.windows.size()) : 1;
   engine::check_render_compat(
-      g2, wplan2,
+      g2, wchoice2.plan,
       {.has_dwd_adapter = !opts.dwd_adapter.empty(),
        .cfg_scale = eff2.cfg_scale,
        .prompt_neg = eff2.prompt_neg ? std::string_view(eff2.prompt_neg) : std::string_view{},
@@ -620,7 +634,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
                     parse::name_of(model::sampler_names, *opts.latent_upscaler.stage2_sampler),
                     parse::name_of(model::sampler_names, stage1_sampler)));
   s.eff_pack = stage2_pack_settings(opts, s.two_stage, s.geometry, std::move(s.eff_pack), !audio_vae.empty());
-  s.eff_attn = stage2_attention(opts, s.eff_attn);
+  s.eff_attn = stage2_attention(opts);
 
   const bool stage2_mask_lock =
       s.canvas.active && !s.canvas.orig_mask.empty() && !opts.canvas.empty() && !av_latent::is_path(opts.canvas);
@@ -681,8 +695,8 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   }
 
   const int steps2 = std::max(1, int(s.eff_pack.knots.size()) - 1);
-  s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps2, s.eff.cfg_scale,
-                            !opts.dwd_adapter.empty());
+  commit_window_plan(s, plan_h3_windows(opts, model, s.geometry, s.eff_pack, s.refmod_blocks, s.eff_attn, steps2,
+                                        s.eff.cfg_scale, !opts.dwd_adapter.empty(), false));
   const std::size_t eff_budget = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   pack_request_from_encoded(opts, model, codecs, enc2, s.stage2_has_guide, s.stage2_is_pcrg,
                             s.stage2_gazes ? &*s.stage2_gazes : nullptr, s.stage2_gaze_ms, eff_budget, stream, s, out);

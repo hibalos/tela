@@ -72,6 +72,10 @@ CASES = (
     Case("printf-path-cstr-bad", "printf_path_cstr_bad", ("--strict",), 1, ("printf_path_c_str",)),
     Case("narrow-path-string-bad", "narrow_path_string_bad", ("--strict",), 1, ("narrow_path_string",)),
     Case("utf8-path-loader-ok", "utf8_path_loader_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
+    Case("java-slop-name-bad", "java_slop_name_bad", ("--strict",), 1, ("java_slop_name", "CacheManager", "ServeOptionPolicy")),
+    Case("java-slop-name-ok", "java_slop_name_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /")),
+    Case("serve-layer-bad", "serve_layer_bad", ("--strict",), 1, ("layer_violation", "serve includes")),
+    Case("serve-layer-ok", "serve_layer_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
     Case("per-file-hits-printed", "dirty", (), 0, ("--- 1_kernels", "src/kernels/bad.cu", "[marker]")),
 )
 
@@ -306,6 +310,105 @@ def make_repo(root: Path, layout: str) -> Path:
             encoding="utf-8",
         )
         return root
+    if layout == "java_slop_name_bad":
+        core = root / "native" / "src" / "core"
+        apps = root / "native" / "apps" / "tela"
+        core.mkdir(parents=True, exist_ok=True)
+        apps.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/bad.cpp apps/tela/app.cpp)\n",
+            encoding="utf-8",
+        )
+        (core / "bad.cpp").write_text(
+            "namespace tela {\n"
+            "struct CacheManager { int x; };\n"
+            "struct Manager { int x; };\n"
+            "class L2Controller { int x; };\n"
+            "enum class HttpPolicy { deny, allow };\n"
+            "struct WindowDesc { int q; };\n"
+            "struct QkvStatsBank { int n; };\n"
+            "struct DiskTx { int fd; };\n"
+            "struct aTx { int fd; };\n"
+            "class SpecEngine { int y; };\n"
+            "class XEngine { int y; };\n"
+            "using AdapterFactory = int;\n"
+            "struct ProgressTracker { int p; };\n"
+            "}  // namespace tela\n",
+            encoding="utf-8",
+        )
+        (apps / "app.cpp").write_text(
+            "namespace tela::cli {\n"
+            "struct ServeOptionPolicy { int mode; };\n"
+            "}  // namespace tela::cli\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "java_slop_name_ok":
+        core = root / "native" / "src" / "core"
+        apps = root / "native" / "apps" / "tela"
+        tests = root / "native" / "tests" / "cpu"
+        core.mkdir(parents=True, exist_ok=True)
+        apps.mkdir(parents=True, exist_ok=True)
+        tests.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/good.cpp apps/tela/app.cpp)\n",
+            encoding="utf-8",
+        )
+        (core / "good.cpp").write_text(
+            "namespace std { struct CustomManager { int x; }; }\n"
+            "namespace tela {\n"
+            "struct Engine { int x; };\n"
+            "enum class HttpMode { deny, allow };\n"
+            "struct TailConfig { int steps; };\n"
+            "struct WindowSpec { int q; };\n"
+            "struct KeyOps { int k; };\n"
+            "struct ProgressBands { int b; };\n"
+            "struct QkvStats { int n; };\n"
+            'const char* msg = "struct FakeManager { int x; };";\n'
+            "}  // namespace tela\n",
+            encoding="utf-8",
+        )
+        (apps / "app.cpp").write_text(
+            "namespace tela::cli {\n"
+            "enum class SpecMode { local_fs, http_upload };\n"
+            "struct ServeOptionConfig { int mode; };\n"
+            "}  // namespace tela::cli\n",
+            encoding="utf-8",
+        )
+        (tests / "t.cpp").write_text(
+            "struct TestFakeManager { int x; };\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "serve_layer_bad":
+        srv = root / "native" / "src" / "serve"
+        srv.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_serve_host STATIC src/serve/bad.cpp)\n",
+            encoding="utf-8",
+        )
+        (srv / "bad.cpp").write_text(
+            '#include "kernels/linear/types.h"\n'
+            '#include "models/h3/config.h"\n'
+            "#include <cuda_runtime.h>\n"
+            + CLEAN_CU,
+            encoding="utf-8",
+        )
+        return root
+    if layout == "serve_layer_ok":
+        srv = root / "native" / "src" / "serve"
+        srv.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_serve_host STATIC src/serve/ok.cpp)\n",
+            encoding="utf-8",
+        )
+        (srv / "ok.cpp").write_text(
+            '#include "core/os.h"\n'
+            '#include "models/common/fit.h"\n'
+            + CLEAN_CU,
+            encoding="utf-8",
+        )
+        return root
     raise AssertionError(f"unknown layout {layout}")
 
 
@@ -339,6 +442,7 @@ def main() -> int:
         for cid, layout, rule, expected_hits in (
             ("slop-filename-bad-count", "slop_filename_bad", "slop_filename", 5),
             ("shared-family-bad-count", "shared_family_bad", "shared_family_filename", 6),
+            ("java-slop-name-bad-count", "java_slop_name_bad", "java_slop_name", 13),
         ):
             checks += 1
             repo = make_repo(base / cid, layout)
@@ -370,11 +474,17 @@ def main() -> int:
         checks += 1
         repo = make_repo(base / "stale-missing-detail", "stale_allowlist_bad")
         orig_allow = ss.SLOP_FILENAME_ALLOWLIST
+        orig_host_allow = ss.HOST_SPLIT_FILENAME_ALLOWLIST
+        orig_cb_allow = ss.CALLBACK_BAG_ALLOWLIST
         try:
             ss.SLOP_FILENAME_ALLOWLIST = frozenset({"src/models/common/ghost_helpers.h"})
+            ss.HOST_SPLIT_FILENAME_ALLOWLIST = frozenset()
+            ss.CALLBACK_BAG_ALLOWLIST = frozenset()
             report = ss.scan_repo(repo, check_stale_allowlists=True)
         finally:
             ss.SLOP_FILENAME_ALLOWLIST = orig_allow
+            ss.HOST_SPLIT_FILENAME_ALLOWLIST = orig_host_allow
+            ss.CALLBACK_BAG_ALLOWLIST = orig_cb_allow
         has_missing = any(
             h["rule"] == "stale_allowlist" and "missing/deleted" in h["detail"]
             for files in report.get("slices", {}).values()
@@ -421,6 +531,265 @@ def main() -> int:
         if not ok:
             failures += 1
             print(f"  out={out[:400]}")
+
+        checks += 1
+        ren_repo = base / "dead-wiring-rename-repo"
+        ren_core = ren_repo / "native" / "src" / "core"
+        ren_core.mkdir(parents=True, exist_ok=True)
+        (ren_repo / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/old_tier.cpp src/core/main.cpp)\n",
+            encoding="utf-8",
+        )
+        (ren_core / "old_tier.h").write_text(
+            "#pragma once\nnamespace tela {\nstruct OldTier {\n"
+            "    int pre_dead(int x) const;\n"
+            "    int live_fn(int x) const;\n"
+            "    int scale_a = 1;\n"
+            "    int scale_b = 2;\n"
+            "    int scale_c = 3;\n"
+            "};\n}\n",
+            encoding="utf-8",
+        )
+        (ren_core / "old_tier.cpp").write_text(
+            '#include "core/old_tier.h"\nnamespace tela {\n'
+            "int OldTier::pre_dead(int x) const {\n"
+            "    int v = x + scale_a;\n"
+            "    v += scale_b;\n"
+            "    v += scale_c;\n"
+            "    return v;\n"
+            "}\n"
+            "int OldTier::live_fn(int x) const {\n"
+            "    int v = x * scale_a;\n"
+            "    v += scale_b;\n"
+            "    v += scale_c;\n"
+            "    return v;\n"
+            "}\n}\n",
+            encoding="utf-8",
+        )
+        (ren_core / "main.cpp").write_text(
+            '#include "core/old_tier.h"\nint main() { tela::OldTier t; return t.live_fn(1); }\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(ren_repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "config", "user.email", "t@t.invalid"], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "commit", "-q", "-m", "base"], check=True)
+        ren_base_sha = subprocess.check_output(
+            ["git", "-C", str(ren_repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        subprocess.run(["git", "-C", str(ren_repo), "mv", "native/src/core/old_tier.h", "native/src/core/new_tier.h"], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "mv", "native/src/core/old_tier.cpp", "native/src/core/new_tier.cpp"], check=True)
+        (ren_repo / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/new_tier.cpp src/core/main.cpp)\n",
+            encoding="utf-8",
+        )
+        (ren_core / "new_tier.h").write_text(
+            "#pragma once\nnamespace tela {\nstruct NewTier {\n"
+            "    int pre_dead(int x) const;\n"
+            "    int brand_new_dead(int x) const;\n"
+            "    int live_fn(int x) const;\n"
+            "    int scale_a = 1;\n"
+            "    int scale_b = 2;\n"
+            "    int scale_c = 3;\n"
+            "};\n}\n",
+            encoding="utf-8",
+        )
+        (ren_core / "new_tier.cpp").write_text(
+            '#include "core/new_tier.h"\nnamespace tela {\n'
+            "int NewTier::pre_dead(int x) const {\n"
+            "    int v = x + scale_a;\n"
+            "    v += scale_b;\n"
+            "    v += scale_c;\n"
+            "    return v;\n"
+            "}\n"
+            "int NewTier::brand_new_dead(int x) const { return x + 9; }\n"
+            "int NewTier::live_fn(int x) const {\n"
+            "    int v = x * scale_a;\n"
+            "    v += scale_b;\n"
+            "    v += scale_c;\n"
+            "    return v;\n"
+            "}\n}\n",
+            encoding="utf-8",
+        )
+        (ren_core / "main.cpp").write_text(
+            '#include "core/new_tier.h"\nint main() { tela::NewTier t; return t.live_fn(1); }\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(ren_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "commit", "-q", "-m", "rename"], check=True)
+        ren_json = base / "dw-rename.json"
+        rc_ren, out_ren = run_gate(ren_repo, ("--strict", "--check-dead-wiring", ren_base_sha, "--json", "{json}"), ren_json)
+        ren_rep = json.loads(ren_json.read_text(encoding="utf-8")) if ren_json.is_file() else {}
+        ren_names = {item["qualified_name"] for item in ren_rep.get("dead_wiring", [])}
+        ok_ren = rc_ren == 1 and ren_names == {"NewTier::brand_new_dead"}
+        print(f"{'PASS' if ok_ren else 'FAIL'} dead-wiring-renamed-class: rc={rc_ren} dead={sorted(ren_names)}")
+        if not ok_ren:
+            failures += 1
+            print(f"  out={out_ren[:400]}")
+
+        checks += 1
+        ex_repo = base / "dead-wiring-existing-owner-repo"
+        ex_core = ex_repo / "native" / "src" / "core"
+        ex_core.mkdir(parents=True, exist_ok=True)
+        (ex_repo / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/keep.cpp)\n",
+            encoding="utf-8",
+        )
+        (ex_core / "keep.cpp").write_text(
+            "namespace tela {\n"
+            "struct Removed { int reset() const { return 1; } };\n"
+            "struct Keep { int live() const { return 2; } };\n"
+            "int use_it() { Keep k; return k.live(); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(ex_repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "config", "user.email", "t@t.invalid"], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "commit", "-q", "-m", "base"], check=True)
+        ex_base_sha = subprocess.check_output(
+            ["git", "-C", str(ex_repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        (ex_core / "keep.cpp").write_text(
+            "namespace tela {\n"
+            "struct Keep {\n"
+            "    int live() const { return 2; }\n"
+            "    int reset() const { return 3; }\n"
+            "};\n"
+            "int use_it() { Keep k; return k.live(); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(ex_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "commit", "-q", "-m", "del-removed-add-keep-reset"], check=True)
+        ex_json = base / "dw-existing-owner.json"
+        rc_ex, out_ex = run_gate(ex_repo, ("--strict", "--check-dead-wiring", ex_base_sha, "--json", "{json}"), ex_json)
+        ex_rep = json.loads(ex_json.read_text(encoding="utf-8")) if ex_json.is_file() else {}
+        ex_names = {item["qualified_name"] for item in ex_rep.get("dead_wiring", [])}
+        ok_ex = rc_ex == 1 and ex_names == {"Keep::reset"}
+        print(f"{'PASS' if ok_ex else 'FAIL'} dead-wiring-existing-owner-not-exempt: rc={rc_ex} dead={sorted(ex_names)}")
+        if not ok_ex:
+            failures += 1
+            print(f"  out={out_ex[:400]}")
+
+        # Wave 4B anti-slop ratchets: cuda_ifdef_in_shared_header, CANONICAL_SERVE_FILENAME_DENYLIST,
+        # callback_bag_struct, host_split_filename (incl. ratcheted baseline allowlists).
+        checks += 1
+        w4_repo = base / "wave4b-ratchets"
+        (w4_repo / "native" / "src" / "engine").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "spec").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "serve").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "models" / "common").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "tests").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "engine" / "foo_host.cpp").write_text("namespace tela::engine {}\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "engine" / "baz_cuda.cpp").write_text("namespace tela::engine {}\n", encoding="utf-8")
+        (w4_repo / "native" / "tests" / "bar_core.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "serve" / "async_server.h").write_text("#pragma once\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "serve" / "stats_history.cpp").write_text("namespace tela::serve {}\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "engine" / "bag.h").write_text(
+            "#pragma once\n"
+            "#include <functional>\n"
+            "#include <optional>\n"
+            "#include <vector>\n"
+            "namespace tela::engine {\n"
+            "struct BadOps {\n"
+            "  std::function<void()> a;\n"
+            "  std::function<int(int)> b;\n"
+            "  std::function<bool()> c;\n"
+            "};\n"
+            "struct WrappedNestedOps {\n"
+            "  void noop() { int v = 1; (void)v; }\n"
+            " public:\n"
+            "  std::function<std::optional<int>(int)> first;\n"
+            "  std::function<std::vector<int>(int,\n"
+            "                                 int)> second;\n"
+            "  std::function<void()> third{};\n"
+            "};\n"
+            "struct TwoCallbacksAndMethodsOk {\n"
+            "  std::function<void()> a;\n"
+            "  std::function<void()> b;\n"
+            "  std::function<int()> make_fn() const;\n"
+            "  std::function<int()> make_inline() const { return {}; }\n"
+            "  using CallbackAlias = std::function<void()>;\n"
+            "};\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "spec" / "bad_ifdef.h").write_text(
+            "#pragma once\n"
+            "#ifdef TELA_HAS_CUDA\n"
+            "int x();\n"
+            "#elif defined(TELA_HAS_CUDA)\n"
+            "int x2();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "spec" / "bad_ifndef.hpp").write_text(
+            "#pragma once\n"
+            "#ifndef TELA_HAS_CUDA\n"
+            "int z();\n"
+            "#endif\n"
+            "#if defined( TELA_HAS_CUDA )\n"
+            "int z2();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "models" / "common" / "bad_seppia_ifdef.h").write_text(
+            "#pragma once\n"
+            "#if defined(SEPPIA_HAS_CUDA)\n"
+            "int y();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "serve" / "ok_clean.h").write_text("#pragma once\nint ok();\n", encoding="utf-8")
+        w4_rep = ss.scan_repo(w4_repo, include_tests=True, check_stale_allowlists=False)
+        w4_rc = w4_rep.get("rule_counts", {})
+        w4_ok = (
+            w4_rc.get("host_split_filename", 0) == 3
+            and w4_rc.get("canonical_filename", 0) == 2
+            and w4_rc.get("callback_bag_struct", 0) == 2
+            and w4_rc.get("cuda_ifdef_in_shared_header", 0) == 5
+        )
+        print(f"{'PASS' if w4_ok else 'FAIL'} wave4b-anti-slop-ratchets: rules={w4_rc}")
+        if not w4_ok:
+            failures += 1
+
+        # Verify stale_allowlist catches retired HOST_SPLIT_FILENAME_ALLOWLIST and CALLBACK_BAG_ALLOWLIST entries
+        # and merges hits into existing dirty file entries without double-counting dirty_files.
+        checks += 1
+        stale_repo = base / "wave4b-stale"
+        (stale_repo / "native" / "src" / "core").mkdir(parents=True, exist_ok=True)
+        (stale_repo / "native" / "src" / "serve").mkdir(parents=True, exist_ok=True)
+        (stale_repo / "native" / "src" / "core" / "clean.h").write_text("#pragma once\n", encoding="utf-8")
+        (stale_repo / "native" / "src" / "serve" / "protocol.h").write_text(
+            "#pragma once\n"
+            "#ifdef TELA_HAS_CUDA\n"
+            "struct FileReadOps {};\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        stale_rep = ss.scan_repo(stale_repo, include_tests=True, check_stale_allowlists=True)
+        stale_rc = stale_rep.get("rule_counts", {})
+        expected_stale = len(ss.HOST_SPLIT_FILENAME_ALLOWLIST) + len(ss.CALLBACK_BAG_ALLOWLIST)
+        proto_entries = [
+            e
+            for files in stale_rep.get("slices", {}).values()
+            for e in files
+            if e["file"] == "native/src/serve/protocol.h"
+        ]
+        stale_ok = (
+            stale_rc.get("stale_allowlist", 0) == expected_stale
+            and len(proto_entries) == 1
+            and {h["rule"] for h in proto_entries[0]["hits"]} == {"cuda_ifdef_in_shared_header", "stale_allowlist"}
+        )
+        print(
+            f"{'PASS' if stale_ok else 'FAIL'} wave4b-stale-allowlist-ratchet: "
+            f"got={stale_rc.get('stale_allowlist', 0)} expected={expected_stale} proto_entries={len(proto_entries)}"
+        )
+        if not stale_ok:
+            failures += 1
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0

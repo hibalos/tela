@@ -1181,11 +1181,17 @@ WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const Re
 }
 
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
-                        int window_frames, int window_overlap, WindowFitFn fit_fn) {
-  auto single = [&] {
+                        int window_frames, int window_overlap, WindowFitFn fit_fn, WindowFitFn bare_fit_fn) {
+  auto single = [&](bool dropped = false, std::size_t est_bytes = 0) {
     Window w = build_window_span(0, total_video_t, total_audio_t, total_ref_audio_t,
                                  total_audio_t, total_ref_audio_t, true, true);
-    return WindowPlan{.window_t = total_video_t, .stride_t = total_video_t, .overlap_t = 0, .windows = {std::move(w)}};
+    return WindowPlan{.window_t = total_video_t,
+                      .stride_t = total_video_t,
+                      .overlap_t = 0,
+                      .auto_windowed = false,
+                      .dropped_step_cache = dropped,
+                      .est_single_pass_bytes = est_bytes,
+                      .windows = {std::move(w)}};
   };
   if (total_video_t < 12 || (total_video_t - 2) % 5 != 0) return single();
 
@@ -1197,12 +1203,18 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
   } else if (fit_fn) {
     const WindowFit single_fit = fit_fn(total_video_t);
     est_single_pass_bytes = single_fit.peak_bytes;
-    if (single_fit.fits) return single();
+    if (single_fit.fits) return single(false, est_single_pass_bytes);
+    if (bare_fit_fn) {
+      const WindowFit bare_fit = bare_fit_fn(total_video_t);
+      est_single_pass_bytes = bare_fit.peak_bytes;
+      if (bare_fit.fits) return single(true, est_single_pass_bytes);
+    }
     auto_windowed = true;
+    const WindowFitFn& window_fit = bare_fit_fn ? bare_fit_fn : fit_fn;
     win_t = 12;
     for (int cand : {42, 37, 32, 27, 22, 17, 12}) {
       if (cand >= total_video_t) continue;
-      if (fit_fn(cand).fits) {
+      if (window_fit(cand).fits) {
         win_t = cand;
         break;
       }
@@ -1210,7 +1222,7 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
   } else {
     return single();
   }
-  if (total_video_t <= win_t) return single();
+  if (total_video_t <= win_t) return single(false, est_single_pass_bytes);
 
   const int stride_t = choose_window_stride(win_t, window_overlap);
   std::vector<int> starts;
@@ -1221,8 +1233,12 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
   const int win_audio = total_audio_t > 0 ? std::min(total_audio_t, window_audio_ticks(win_t)) : 0;
   const int win_ref_audio = total_ref_audio_t > 0 ? std::min(total_ref_audio_t, window_audio_ticks(win_t)) : 0;
 
-  WindowPlan plan{.window_t = win_t, .stride_t = stride_t, .overlap_t = win_t - stride_t,
-                  .auto_windowed = auto_windowed, .est_single_pass_bytes = est_single_pass_bytes};
+  WindowPlan plan{.window_t = win_t,
+                  .stride_t = stride_t,
+                  .overlap_t = win_t - stride_t,
+                  .auto_windowed = auto_windowed,
+                  .dropped_step_cache = false,
+                  .est_single_pass_bytes = est_single_pass_bytes};
   plan.windows.reserve(starts.size());
   for (std::size_t i = 0; i < starts.size(); ++i) {
     plan.windows.push_back(build_window_span(starts[i], win_t, win_audio, win_ref_audio,

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,9 @@ enum class DecodePrecision : std::uint8_t {
   fp16,
 };
 
+std::size_t resolve_decode_budget(std::size_t vram_budget,
+                                  std::optional<std::size_t> live_usable_bytes) noexcept;
+
 class Decoder {
  public:
   using FrameCallback = void (*)(void* ctx, const std::uint8_t* rgb, int frame_index);
@@ -88,14 +92,17 @@ class Decoder {
   static bool is_fast_checkpoint(const Safetensors& st) noexcept;
   static std::size_t host_bytes(DecodePrecision precision) noexcept;
   static std::size_t host_bytes(const std::filesystem::path& checkpoint, DecodePrecision precision);
-  static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0);
+  static std::size_t scratch_bytes_for_limit(int t, int h, int w, DecodePrecision precision, std::size_t limit_bytes);
+  static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0,
+                                   std::size_t owned_bytes = 0);
   static std::size_t scratch_bytes(const std::filesystem::path& checkpoint, int t, int h, int w,
-                                   DecodePrecision precision, std::size_t vram_budget = 0);
+                                   DecodePrecision precision, std::size_t vram_budget = 0,
+                                   std::size_t owned_bytes = 0);
 
   void set_vram_budget(std::size_t bytes);
   void release_gpu() const noexcept;
   std::size_t host_bytes() const noexcept;
-  std::size_t scratch_bytes(int t, int h, int w) const;
+  std::size_t scratch_bytes(int t, int h, int w, std::size_t owned_bytes = 0) const;
   std::string arch_label() const;
 
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w,

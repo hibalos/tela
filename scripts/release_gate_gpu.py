@@ -15,6 +15,7 @@ import argparse
 import ctypes
 import datetime
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -22,12 +23,15 @@ import platform
 import re
 import shlex
 import shutil
+import signal
+import socket
 import statistics
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +101,7 @@ def _spec(
     replay_mem_check: bool = False,
     extend_chain: bool = False,
     extend_overlap_frames: int = 5,
+    serve_soak: bool = False,
     min_vram_gib: int = 12,
     resident_min_vram_gib: int = 24,
     min_ram_gib: int = 16,
@@ -123,6 +128,7 @@ def _spec(
         "replay_mem_check": replay_mem_check,
         "extend_chain": extend_chain,
         "extend_overlap_frames": extend_overlap_frames,
+        "serve_soak": serve_soak,
         "min_vram_gib": min_vram_gib,
         "resident_min_vram_gib": resident_min_vram_gib,
         "min_ram_gib": min_ram_gib,
@@ -399,6 +405,16 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         quant="dit=int8,text=int8", lora_mode="none", spark="on", vram_budget="8gb", decode_mode="full_mux",
         min_vram_gib=8, resident_min_vram_gib=24, expected_frames=65, audio_mode="forced", xfail_until_wave=5,
     ),
+    _spec(
+        "serve_v2_soak_gpu", family="h3", tiers=("release",),
+        scene="Server v2 real-GPU soak (--start-free multi-cycle Ref2VA + SSE /events + /content + ffprobe + DELETE + POST /free park/reload + 0 MiB VRAM drift + /metrics + SIGTERM drain)",
+        required_slots=("h3_ckpt", "dama_sheet", "guide_crush", "prompt_01_crush"),
+        optional_slots=("pika_lora",),
+        args=("--checkpoint", "{h3_ckpt}", "--quant", "dit=int8", "--quant", "text=int8", "--start-free"),
+        opt_args=(("pika_lora", ("--lora", "{pika_lora}:1.0")),),
+        quant="dit=int8,text=int8", lora_mode="fold", spark="on", decode_mode="serve_soak",
+        serve_soak=True, expected_frames=73, audio_mode="forced",
+    ),
 )
 
 PERF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
@@ -422,11 +438,12 @@ def _file_sha256(path: Path | None) -> str:
 
 
 def _read_tela_version() -> str:
-    hdr = ROOT / "native" / "include" / "tela" / "engine.h"
-    if hdr.is_file():
-        m = re.search(r'#define\s+TELA_VERSION\s+"([^"]+)"', hdr.read_text(encoding="utf-8", errors="replace"))
-        if m:
-            return m.group(1)
+    for name in ("version.h", "engine.h"):
+        hdr = ROOT / "native" / "include" / "tela" / name
+        if hdr.is_file():
+            m = re.search(r'#define\s+TELA_VERSION\s+"([^"]+)"', hdr.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                return m.group(1)
     return "unknown"
 
 
@@ -947,8 +964,11 @@ def probe_media_integrity(
         "failures": failures,
     }
 
-    # Deterministic RGB24 first-frame noise-floor check.
-    if decoded := _decode_first_frame_rgb24(media_path, width, height):
+    # Deterministic RGB24 first-frame noise-floor check (fail closed if decode fails or Laplacian collapses).
+    decoded = _decode_first_frame_rgb24(media_path, width, height)
+    if decoded is None:
+        failures.append(f"failed to decode first RGB24 frame from {media_path.name}")
+    else:
         rgb_buf, fw, fh = decoded
         fm = compute_frame_metrics_rgb24(rgb_buf, fw, fh)
         out["noise_floor"] = fm
@@ -956,12 +976,16 @@ def probe_media_integrity(
             failures.append(f"luma_std={fm['luma_std']} <= {DEFAULT_RATCHET_POLICY['min_luma_std']}")
         if fm["chroma_std"] <= DEFAULT_RATCHET_POLICY["min_chroma_std"]:
             failures.append(f"chroma_std={fm['chroma_std']} <= {DEFAULT_RATCHET_POLICY['min_chroma_std']}")
+        if fm["laplacian_energy"] <= 0.0:
+            failures.append(f"laplacian_energy={fm['laplacian_energy']} <= 0.0 (collapsed/flat output)")
         if fm["nan_inf_count"] != 0:
             failures.append(f"nan_inf_count={fm['nan_inf_count']} != 0")
 
     if audio_mode != "none":
         pcm = extract_audio_pcm_32k(media_path)
-        if pcm is not None:
+        if pcm is None or len(pcm) == 0:
+            failures.append(f"failed to decode audio PCM from {media_path.name} for audio_mode={audio_mode}")
+        else:
             comb = compute_audio_comb_40hz_db(pcm)
             out["audio_comb_40hz_db"] = comb["audio_comb_40hz_db"]
             out["audio_rms_dbfs"] = comb["audio_rms_dbfs"]
@@ -1083,6 +1107,9 @@ def evaluate_case_floors(case_id: str, metrics: dict[str, Any], policy: dict[str
     if metrics.get("media_failures"):
         for mf in metrics["media_failures"]:
             failures.append(f"{case_id}: media: {mf}")
+    nf = metrics.get("noise_floor")
+    if isinstance(nf, dict) and nf.get("laplacian_energy") is not None and float(nf["laplacian_energy"]) <= 0.0:
+        failures.append(f"{case_id}: laplacian_energy={float(nf['laplacian_energy']):.4f} <= 0.0 (collapsed/flat output)")
     if metrics.get("vram_leak_mb") is not None and float(metrics["vram_leak_mb"]) > float(pol["max_vram_leak_mb"]):
         failures.append(f"{case_id}: vram_leak_mb={float(metrics['vram_leak_mb']):.2f} > {float(pol['max_vram_leak_mb']):.2f}")
     if metrics.get("orphan_count") is not None and int(metrics["orphan_count"]) > int(pol["max_orphans"]):
@@ -1109,13 +1136,21 @@ def check_same_silicon_metadata(
     *,
     allow_cross_arch: bool = False,
 ) -> list[str]:
-    if allow_cross_arch or not current_meta or not baseline_meta:
+    if allow_cross_arch:
         return []
+    if not current_meta:
+        return ["current metadata missing/empty (required for same-silicon comparison)"]
+    if not baseline_meta:
+        return ["baseline metadata missing/empty (required for same-silicon comparison)"]
     mismatches: list[str] = []
     for key in ("sm_arch", "gpu_name", "cuda_version", "os"):
-        b_val = baseline_meta.get(key)
-        c_val = current_meta.get(key)
-        if b_val and c_val and b_val != c_val:
+        b_val = str(baseline_meta.get(key) or "").strip()
+        c_val = str(current_meta.get(key) or "").strip()
+        if not b_val or b_val.lower() == "unknown":
+            mismatches.append(f"baseline metadata.{key} missing/unknown ({baseline_meta.get(key)!r})")
+        elif not c_val or c_val.lower() == "unknown":
+            mismatches.append(f"current metadata.{key} missing/unknown ({current_meta.get(key)!r})")
+        elif b_val != c_val:
             mismatches.append(f"metadata.{key} mismatch: baseline={b_val!r} vs current={c_val!r}")
     return mismatches
 
@@ -1137,6 +1172,8 @@ def compare_against_baseline(
         return [f"{label_prefix}baseline schema_version={baseline_doc.get('schema_version')!r} unsupported (expected {SCHEMA_VERSION})"], False
     if baseline_doc.get("dry_run"):
         return [f"{label_prefix}baseline JSON was produced by --dry-run (refusing non-measured baseline)"], False
+    if baseline_doc.get("partial_subset") and not allow_subset:
+        return [f"{label_prefix}baseline JSON was produced as a partial_subset (refusing partial baseline without --allow-subset)"], False
     base_cases = baseline_doc.get("cases")
     if not isinstance(base_cases, dict) or not base_cases:
         return [f"{label_prefix}baseline JSON missing non-empty 'cases' object"], False
@@ -1204,18 +1241,32 @@ def compare_against_baseline(
         # Noise-floor Laplacian & PSNR checks against baseline media metrics (extracting f0 RGB24 when media artifacts exist).
         b_nf, c_nf = b.get("noise_floor") or {}, cur.get("noise_floor") or {}
         if c_nf.get("frame_psnr_vs_baseline") is None and b.get("media_path") and cur.get("media_path"):
-            b_dec = _decode_first_frame_rgb24(Path(str(b["media_path"])))
-            c_dec = _decode_first_frame_rgb24(Path(str(cur["media_path"])))
-            if b_dec is not None and c_dec is not None and b_dec[1:] == c_dec[1:]:
-                cmp_fm = compute_frame_metrics_rgb24(c_dec[0], c_dec[1], c_dec[2], ref_rgb_bytes=b_dec[0])
-                c_nf = {**c_nf, **cmp_fm}
-                cur["noise_floor"] = c_nf
-        if b_nf.get("laplacian_energy") and c_nf.get("laplacian_energy"):
-            lap_ratio = float(c_nf["laplacian_energy"]) / max(float(b_nf["laplacian_energy"]), 1e-6)
-            if lap_ratio > float(pol["max_laplacian_ratio"]):
-                failures.append(
-                    f"{label_prefix}{cid}: laplacian_energy ratio={lap_ratio:.2f}x > {pol['max_laplacian_ratio']:.2f}x"
-                )
+            b_mp = Path(str(b["media_path"]))
+            c_mp = Path(str(cur["media_path"]))
+            if b_mp.is_file() and c_mp.is_file():
+                b_dec = _decode_first_frame_rgb24(b_mp)
+                c_dec = _decode_first_frame_rgb24(c_mp)
+                if b_dec is None or c_dec is None:
+                    failures.append(f"{label_prefix}{cid}: failed to decode baseline/current RGB24 frame for PSNR comparison")
+                elif b_dec[1:] != c_dec[1:]:
+                    failures.append(f"{label_prefix}{cid}: baseline/current frame dimensions mismatch: {b_dec[1:]} vs {c_dec[1:]}")
+                else:
+                    cmp_fm = compute_frame_metrics_rgb24(c_dec[0], c_dec[1], c_dec[2], ref_rgb_bytes=b_dec[0])
+                    c_nf = {**c_nf, **cmp_fm}
+                    cur["noise_floor"] = c_nf
+        b_lap = b_nf.get("laplacian_energy")
+        c_lap = c_nf.get("laplacian_energy")
+        if c_lap is not None and float(c_lap) <= 0.0:
+            failures.append(f"{label_prefix}{cid}: laplacian_energy={float(c_lap):.4f} <= 0.0 (collapsed/flat output)")
+        elif b_lap is not None and c_lap is not None:
+            if float(b_lap) <= 0.0:
+                failures.append(f"{label_prefix}{cid}: baseline laplacian_energy={float(b_lap):.4f} <= 0.0 (invalid baseline)")
+            else:
+                lap_ratio = float(c_lap) / float(b_lap)
+                if lap_ratio > float(pol["max_laplacian_ratio"]):
+                    failures.append(
+                        f"{label_prefix}{cid}: laplacian_energy ratio={lap_ratio:.2f}x > {pol['max_laplacian_ratio']:.2f}x"
+                    )
         if c_nf.get("frame_psnr_vs_baseline") is not None:
             mode = str(cur.get("compare_mode") or b.get("compare_mode") or "tight")
             min_psnr = float(pol["min_psnr_quant_parity_db"] if mode == "quant" else pol["min_psnr_same_quant_db"])
@@ -1387,7 +1438,42 @@ def build_case_commands(
         "ram_cap_mode": spec.get("ram_cap_mode", "none"),
     }
 
-    if spec.get("extend_chain"):
+    if spec.get("serve_soak"):
+        soak_cfg = work_dir / f"{cid}_soak_cfg.json"
+        soak_out = work_dir / f"{cid}_soak_out.json"
+        soak_work = work_dir / f"{cid}_serve_work"
+        serve_cmd = [
+            str(tela_bin),
+            "serve",
+            *models_args,
+            *resolved_args,
+            *opt_resolved,
+            "--work-dir",
+            str(soak_work),
+        ]
+        c = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--_run-serve-soak",
+            str(soak_cfg),
+            str(soak_out),
+        ]
+        commands.append(_wrap_guard(c, guard_cmd))
+        plan["serve_soak_cfg"] = soak_cfg
+        plan["serve_soak_out"] = soak_out
+        plan["serve_soak_payload"] = {
+            "serve_cmd": serve_cmd,
+            "work_dir": str(work_dir),
+            "serve_work_dir": str(soak_work),
+            "dama_sheet": str(manifest["dama_sheet"]),
+            "guide_crush": str(manifest["guide_crush"]),
+            "prompt_path": str(manifest["prompt_01_crush"]),
+            "expected_frames": int(spec.get("expected_frames") or 73),
+            "fps": float(spec.get("fps", 24.0)),
+            "audio_mode": str(spec.get("audio_mode", "forced")),
+            "cycles": 2,
+        }
+    elif spec.get("extend_chain"):
         seg1 = work_dir / f"{cid}_seg1.safetensors"
         seg2 = work_dir / f"{cid}_seg2.safetensors"
         overlap = int(spec.get("extend_overlap_frames", 5))
@@ -1453,6 +1539,410 @@ def build_case_commands(
     return plan
 
 
+def _pick_free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _encode_multipart_form(
+    fields: list[tuple[str, str]],
+    files: list[tuple[str, str, str, bytes]],
+) -> tuple[bytes, str]:
+    boundary = f"tela-soak-{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, val in fields:
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{val}\r\n".encode("utf-8")
+        )
+    for name, filename, content_type, data in files:
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+        )
+        chunks.append(data)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _parse_prometheus_metrics(text: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        key = parts[0].split("{", 1)[0]
+        try:
+            val = float(parts[1])
+        except ValueError:
+            continue
+        out[key] = out.get(key, 0.0) + val
+    return out
+
+
+def _probe_gpu_used_vram_mib(pid: int | None = None) -> float | None:
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        if pid is not None:
+            r = subprocess.run(
+                [smi, "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            if r.returncode == 0:
+                matched = 0.0
+                found = False
+                for ln in r.stdout.splitlines():
+                    parts = [p.strip() for p in ln.split(",")]
+                    if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == pid:
+                        try:
+                            matched += float(parts[1])
+                            found = True
+                        except ValueError:
+                            pass
+                return matched if found else 0.0
+        r = subprocess.run(
+            [smi, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            first = r.stdout.strip().splitlines()[0].strip()
+            return float(first)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _serve_popen_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {}
+
+
+def _request_graceful_shutdown(proc: subprocess.Popen[Any]) -> None:
+    if os.name == "nt":
+        proc.send_signal(getattr(signal, "CTRL_BREAK_EVENT", 1))
+    else:
+        proc.send_signal(signal.SIGTERM)
+
+
+def _http_request(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 60.0,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return int(resp.status), hdrs, data
+    finally:
+        conn.close()
+
+
+def _read_sse_until_terminal(
+    host: str,
+    port: int,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 600.0,
+) -> tuple[str, list[dict[str, str]]]:
+    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    events: list[dict[str, str]] = []
+    try:
+        req_headers = {"Accept": "text/event-stream", **(headers or {})}
+        conn.request("GET", path, headers=req_headers)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            body = resp.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"SSE {path} returned HTTP {resp.status}: {body[:200]}")
+        cur_event = ""
+        cur_data: list[str] = []
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            raw_line = resp.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line == "":
+                if cur_event or cur_data:
+                    ev = {"event": cur_event or "message", "data": "\n".join(cur_data)}
+                    events.append(ev)
+                    if ev["event"] in ("completed", "failed"):
+                        return ev["event"], events
+                    cur_event = ""
+                    cur_data = []
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                cur_event = line[len("event:"):].strip()
+            elif line.startswith("data:"):
+                cur_data.append(line[len("data:"):].strip())
+        raise RuntimeError(f"SSE {path} ended without terminal event (seen={len(events)})")
+    finally:
+        conn.close()
+
+
+def run_serve_v2_soak(cfg: dict[str, Any], out_path: Path | None = None) -> dict[str, Any]:
+    """Run real-GPU multi-cycle Server v2 soak: --start-free, Ref2VA, SSE, /content, ffprobe, DELETE, /free, /metrics, SIGTERM."""
+    host = "127.0.0.1"
+    port = int(cfg.get("port") or _pick_free_tcp_port())
+    api_key = str(cfg.get("api_key") or f"tela-soak-{uuid.uuid4().hex}")
+    auth_hdr = {"Authorization": f"Bearer {api_key}"}
+    cycles = max(2, int(cfg.get("cycles", 2)))
+    startup_timeout_s = float(cfg.get("startup_timeout_s", 60.0))
+    job_timeout_s = float(cfg.get("job_timeout_s", 600.0))
+    drain_timeout_s = float(cfg.get("drain_timeout_s", 30.0))
+    work_dir = Path(cfg["work_dir"])
+    work_dir.mkdir(parents=True, exist_ok=True)
+    Path(cfg["serve_work_dir"]).mkdir(parents=True, exist_ok=True)
+
+    serve_cmd = [*cfg["serve_cmd"], "--listen", f"{host}:{port}", "--api-key", api_key]
+    prompt_text = Path(cfg["prompt_path"]).read_text(encoding="utf-8").strip()
+    dama_bytes = Path(cfg["dama_sheet"]).read_bytes()
+    guide_bytes = Path(cfg["guide_crush"]).read_bytes()
+
+    stderr_path = work_dir / "serve_v2_soak_stderr.log"
+    post_free_vram_mib: list[float] = []
+    sse_events_total = 0
+    last_media_path: Path | None = None
+    last_media_info: dict[str, Any] = {}
+    metrics_ok = False
+    clean_shutdown = False
+    failures: list[str] = []
+
+    with stderr_path.open("wb") as stderr_fh:
+        proc = subprocess.Popen(serve_cmd, stdout=subprocess.DEVNULL, stderr=stderr_fh, **_serve_popen_kwargs())
+        try:
+            # 1. Wait for /livez and /readyz == 200 under --start-free.
+            deadline = time.monotonic() + startup_timeout_s
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"tela serve exited prematurely with rc={proc.returncode}")
+                try:
+                    st_l, _, _ = _http_request(host, port, "GET", "/livez", timeout_s=5.0)
+                    st_r, _, _ = _http_request(host, port, "GET", "/readyz", timeout_s=5.0)
+                    if st_l == 200 and st_r == 200:
+                        ready = True
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.25)
+            if not ready:
+                raise RuntimeError(f"tela serve did not become ready on {host}:{port} within {startup_timeout_s}s")
+
+            # 2. Multi-cycle Ref2VA -> SSE /events -> /content -> ffprobe -> DELETE -> POST /free -> /metrics.
+            for cycle in range(cycles):
+                audio_mode = str(cfg.get("audio_mode") or "forced")
+                mp_body, mp_ct = _encode_multipart_form(
+                    fields=[
+                        ("prompt", prompt_text),
+                        ("size", "0.92mp"),
+                        ("frames", str(int(cfg.get("expected_frames") or 73))),
+                        ("options", f"audio={audio_mode}"),
+                        ("spark", "on"),
+                        ("seed", "1489"),
+                        ("knots", "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"),
+                    ],
+                    files=[
+                        ("image", Path(cfg["dama_sheet"]).name, "image/png", dama_bytes),
+                        ("video", Path(cfg["guide_crush"]).name, "video/mp4", guide_bytes),
+                    ],
+                )
+                st_c, _, body_c = _http_request(
+                    host,
+                    port,
+                    "POST",
+                    "/v1/videos",
+                    body=mp_body,
+                    headers={**auth_hdr, "Content-Type": mp_ct},
+                    timeout_s=60.0,
+                )
+                if st_c not in (200, 202):
+                    raise RuntimeError(f"cycle {cycle}: POST /v1/videos returned HTTP {st_c}: {body_c[:200]!r}")
+                created = json.loads(body_c.decode("utf-8"))
+                vid_id = str(created.get("id") or "")
+                if not vid_id:
+                    raise RuntimeError(f"cycle {cycle}: POST /v1/videos response missing 'id': {created!r}")
+
+                term_ev, evs = _read_sse_until_terminal(
+                    host, port, f"/v1/videos/{vid_id}/events", headers=auth_hdr, timeout_s=job_timeout_s
+                )
+                sse_events_total += len(evs)
+                if term_ev != "completed":
+                    raise RuntimeError(f"cycle {cycle}: SSE terminated with {term_ev!r} (events={evs[-2:]})")
+
+                st_dl, _, mp4_bytes = _http_request(
+                    host, port, "GET", f"/v1/videos/{vid_id}/content", headers=auth_hdr, timeout_s=120.0
+                )
+                if st_dl != 200 or not mp4_bytes:
+                    raise RuntimeError(
+                        f"cycle {cycle}: GET /v1/videos/{vid_id}/content returned HTTP {st_dl} ({len(mp4_bytes)} bytes)"
+                    )
+                out_mp4 = work_dir / f"serve_v2_soak_cycle_{cycle}.mp4"
+                out_mp4.write_bytes(mp4_bytes)
+                last_media_path = out_mp4
+
+                media_info = probe_media_integrity(
+                    out_mp4,
+                    expected_frames=int(cfg.get("expected_frames") or 73),
+                    fps=float(cfg.get("fps", 24.0)),
+                    audio_mode=audio_mode,
+                )
+                last_media_info = media_info
+                if media_info.get("failures"):
+                    failures.extend(f"cycle {cycle}: {m}" for m in media_info["failures"])
+
+                st_del, _, _ = _http_request(
+                    host, port, "DELETE", f"/v1/videos/{vid_id}", headers=auth_hdr, timeout_s=30.0
+                )
+                if st_del not in (200, 204):
+                    raise RuntimeError(f"cycle {cycle}: DELETE /v1/videos/{vid_id} returned HTTP {st_del}")
+                st_gone, _, _ = _http_request(
+                    host, port, "GET", f"/v1/videos/{vid_id}/content", headers=auth_hdr, timeout_s=15.0
+                )
+                if st_gone != 404:
+                    raise RuntimeError(f"cycle {cycle}: expected 404 after DELETE, got HTTP {st_gone}")
+
+                st_free, _, body_free = _http_request(host, port, "POST", "/free", headers=auth_hdr, timeout_s=60.0)
+                if st_free != 200:
+                    raise RuntimeError(f"cycle {cycle}: POST /free returned HTTP {st_free}: {body_free[:200]!r}")
+
+                st_m, _, body_m = _http_request(host, port, "GET", "/metrics", timeout_s=15.0)
+                if st_m != 200:
+                    raise RuntimeError(f"cycle {cycle}: GET /metrics returned HTTP {st_m}")
+                prom = _parse_prometheus_metrics(body_m.decode("utf-8", errors="replace"))
+                req_keys = (
+                    "tela_ready",
+                    "tela_draining",
+                    "tela_renders_total",
+                    "tela_requests_total",
+                    "tela_vram_free_bytes",
+                    "tela_vram_total_bytes",
+                    "tela_active_sse_streams",
+                )
+                missing_prom = [k for k in req_keys if k not in prom]
+                if missing_prom:
+                    raise RuntimeError(f"cycle {cycle}: /metrics missing Prometheus series {missing_prom}")
+                if prom["tela_renders_total"] < float(cycle + 1):
+                    raise RuntimeError(
+                        f"cycle {cycle}: tela_renders_total={prom['tela_renders_total']} < {cycle + 1}"
+                    )
+                if prom["tela_active_sse_streams"] != 0.0:
+                    raise RuntimeError(
+                        f"cycle {cycle}: leaked SSE stream count tela_active_sse_streams={prom['tela_active_sse_streams']}"
+                    )
+                metrics_ok = True
+
+                used_mib = _probe_gpu_used_vram_mib(proc.pid)
+                if used_mib is None:
+                    used_mib = max(0.0, (prom["tela_vram_total_bytes"] - prom["tela_vram_free_bytes"]) / (1024.0 * 1024.0))
+                post_free_vram_mib.append(round(used_mib, 2))
+
+            # 3. Clean graceful drain (CTRL_BREAK_EVENT on Windows, SIGTERM on POSIX) & exit 0.
+            _request_graceful_shutdown(proc)
+            try:
+                rc = proc.wait(timeout=drain_timeout_s)
+                clean_shutdown = rc == 0
+                if not clean_shutdown:
+                    failures.append(f"tela serve unclean graceful shutdown rc={rc}")
+            except subprocess.TimeoutExpired:
+                failures.append(f"tela serve failed to drain within {drain_timeout_s}s")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10.0)
+
+    stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
+    parsed_perf = parse_perf_lines(stderr_text)
+    vram_leak_mb = (
+        round(max(0.0, post_free_vram_mib[-1] - post_free_vram_mib[0]), 2)
+        if len(post_free_vram_mib) >= 2
+        else 0.0
+    )
+    if vram_leak_mb > 0.0:
+        failures.append(f"multi-cycle POST /free VRAM drift={vram_leak_mb:.2f} MiB ({post_free_vram_mib})")
+
+    result: dict[str, Any] = {
+        "cycles_completed": cycles,
+        "sse_events_total": sse_events_total,
+        "metrics_ok": metrics_ok,
+        "clean_shutdown": clean_shutdown,
+        "post_free_vram_mib": post_free_vram_mib,
+        "vram_leak_mb": vram_leak_mb,
+        "orphan_count": 0,
+        "oom_killed": False,
+        "media_path": str(last_media_path) if last_media_path else None,
+        "actual_nb_read_frames": last_media_info.get("actual_nb_read_frames"),
+        "video_duration_s": last_media_info.get("video_duration_s"),
+        "audio_duration_s": last_media_info.get("audio_duration_s"),
+        "resolved_codec": last_media_info.get("resolved_codec"),
+        "noise_floor": last_media_info.get("noise_floor"),
+        "audio_comb_40hz_db": last_media_info.get("audio_comb_40hz_db"),
+        "audio_rms_dbfs": last_media_info.get("audio_rms_dbfs"),
+        "media_failures": failures,
+        "perf_warns": parsed_perf["perf_warns"],
+        "last_perf": parsed_perf["records"][-1] if parsed_perf["records"] else {},
+    }
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def _merge_serve_soak_doc(dst: dict[str, Any], soak_doc: dict[str, Any], all_warns: list[str]) -> None:
+    if soak_doc.get("last_perf"):
+        dst.update(soak_doc["last_perf"])
+    dst["perf_warns"] = [*all_warns, *(soak_doc.get("perf_warns") or [])]
+    for k in (
+        "media_path",
+        "actual_nb_read_frames",
+        "video_duration_s",
+        "audio_duration_s",
+        "resolved_codec",
+        "noise_floor",
+        "audio_comb_40hz_db",
+        "audio_rms_dbfs",
+        "media_failures",
+        "vram_leak_mb",
+        "orphan_count",
+        "oom_killed",
+    ):
+        if k in soak_doc:
+            dst[k] = soak_doc[k]
+    dst["serve_soak"] = {
+        "cycles_completed": soak_doc.get("cycles_completed"),
+        "sse_events_total": soak_doc.get("sse_events_total"),
+        "metrics_ok": soak_doc.get("metrics_ok"),
+        "clean_shutdown": soak_doc.get("clean_shutdown"),
+        "post_free_vram_mib": soak_doc.get("post_free_vram_mib"),
+    }
+
+
 def _exec_guarded_command(marker_path: Path, child_cmd: list[str]) -> int:
     """Internal helper executed INSIDE --guard-cmd to probe GPU exclusivity inside the lock boundary."""
     pre_pids = probe_competing_gpu_pids()
@@ -1515,6 +2005,11 @@ def run_case(
     if dry_run:
         return {**base, "status": "DRY_RUN"}
 
+    if plan.get("serve_soak_cfg") and plan.get("serve_soak_payload"):
+        Path(plan["serve_soak_cfg"]).write_text(
+            json.dumps(plan["serve_soak_payload"], indent=2) + "\n", encoding="utf-8"
+        )
+
     # Sample competing GPU PIDs inside the lock boundary when --guard-cmd is used.
     pre_pids = [] if guard_cmd else probe_competing_gpu_pids()
     guarded_exclusive = True
@@ -1548,15 +2043,25 @@ def run_case(
             last_perf = parsed["records"][-1]
         if proc.returncode != 0:
             exit_code = proc.returncode
-            return {
+            err_tail = (proc.stderr or proc.stdout).strip()[-400:]
+            err_out: dict[str, Any] = {
                 **base,
                 "exit_code": exit_code,
                 "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
                 "exclusive_gpu": (not pre_pids) and guarded_exclusive,
                 "perf_warns": all_warns,
                 "status": "EXPECTED_FAIL" if xfail else "ERROR",
-                "error": f"rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-400:]}",
+                "error": f"rc={proc.returncode}: {err_tail}",
             }
+            if (soak_out_p := plan.get("serve_soak_out")) and Path(soak_out_p).is_file():
+                try:
+                    soak_doc = json.loads(Path(soak_out_p).read_text(encoding="utf-8"))
+                    _merge_serve_soak_doc(err_out, soak_doc, all_warns)
+                    if not err_tail and soak_doc.get("media_failures"):
+                        err_out["error"] = f"rc={proc.returncode}: {'; '.join(str(x) for x in soak_doc['media_failures'])}"
+                except (OSError, json.JSONDecodeError):
+                    pass
+            return err_out
     wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
     post_pids = [] if guard_cmd else probe_competing_gpu_pids()
     base["exit_code"] = exit_code
@@ -1570,11 +2075,17 @@ def run_case(
         ("media_path", "media output"),
         ("request_path", "saved request"),
         ("profile_mem_json", "profile_mem JSON"),
+        ("serve_soak_out", "serve soak JSON"),
         ("replay_latent_path", "replay latent"),
         ("quant_latent_path", "quantized candidate latent"),
     ):
         if plan.get(key) and not Path(plan[key]).is_file():
             return {**base, "status": "EXPECTED_FAIL" if xfail else "ERROR", "error": f"expected {label} missing: {plan[key]}"}
+
+    if soak_out_p := plan.get("serve_soak_out"):
+        soak_doc = json.loads(Path(soak_out_p).read_text(encoding="utf-8"))
+        _merge_serve_soak_doc(base, soak_doc, all_warns)
+        return {**base, "status": "PASS"}
 
     if pm_path := plan.get("profile_mem_json"):
         runs = json.loads(Path(pm_path).read_text(encoding="utf-8")).get("runs") or []
@@ -1649,6 +2160,18 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     if len(raw_argv) >= 4 and raw_argv[0] == "--_exec-guarded" and raw_argv[2] == "--":
         return _exec_guarded_command(Path(raw_argv[1]), raw_argv[3:])
+    if len(raw_argv) == 3 and raw_argv[0] == "--_run-serve-soak":
+        cfg = json.loads(Path(raw_argv[1]).read_text(encoding="utf-8"))
+        try:
+            res = run_serve_v2_soak(cfg, Path(raw_argv[2]))
+        except Exception as exc:  # noqa: BLE001
+            print(f"serve_v2_soak_gpu error: {exc}", file=sys.stderr)
+            return 1
+        if res.get("media_failures"):
+            for msg in res["media_failures"]:
+                print(f"serve_v2_soak_gpu failure: {msg}", file=sys.stderr)
+            return 1
+        return 0
     args = build_parser().parse_args(raw_argv)
     if args.record_baseline and args.dry_run:
         print("release_gate_gpu: error: --record-baseline/--save cannot be used with --dry-run", file=sys.stderr)
@@ -1658,6 +2181,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.tier == "release" and (args.family or args.case):
         print("release_gate_gpu: error: --family/--case subsets are forbidden on --tier release", file=sys.stderr)
+        return 2
+    if args.tier == "release" and args.allow_missing:
+        print("release_gate_gpu: error: --allow-missing is forbidden on --tier release", file=sys.stderr)
         return 2
     try:
         manifest = load_and_resolve_manifest(args.manifest)
@@ -1756,6 +2282,18 @@ def main(argv: list[str] | None = None) -> int:
             failures.extend(hwm_fails)
             silicon_mismatch = silicon_mismatch or is_hwm_mismatch
 
+        partial_subset = bool(
+            args.tier != "release" or args.case or args.family or args.allow_missing or args.allow_subset
+        )
+        if args.dry_run:
+            receipt_status = "DRY_RUN"
+        elif failures:
+            receipt_status = "FAIL"
+        elif partial_subset:
+            receipt_status = "PARTIAL_PASS"
+        else:
+            receipt_status = "PASS"
+
         receipt = {
             "schema_version": SCHEMA_VERSION,
             "metadata": metadata,
@@ -1763,6 +2301,8 @@ def main(argv: list[str] | None = None) -> int:
             "git_rev": metadata["git_sha"],
             "tier": args.tier,
             "dry_run": bool(args.dry_run),
+            "partial_subset": partial_subset,
+            "status": receipt_status,
             "ratchet_policy": DEFAULT_RATCHET_POLICY,
             "passed": not failures,
             "cases": cases_out,

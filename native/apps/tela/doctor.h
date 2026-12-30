@@ -10,8 +10,9 @@
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 #include "kernels/common/l2.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>

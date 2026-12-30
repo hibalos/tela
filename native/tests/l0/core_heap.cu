@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "common/gpu_support.h"
+#include "core/admission.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/heap.h"
 #include "core/pinned_uploader.h"
@@ -729,6 +731,291 @@ void test_wave_d4_sliced_pinning() {
   require(tela::Pinned::total_pinned_bytes() == pins_before, "probe.reset() restores pin accounting");
 }
 
+void fill_pattern_bytes(std::byte* dst, std::size_t bytes, std::uint32_t seed) {
+  for (std::size_t i = 0; i < bytes; ++i)
+    dst[i] = static_cast<std::byte>((i * 131u + (i >> 8) * 17u + seed) & 0xFFu);
+}
+
+void test_sliced_pinned_dma_and_heap_split(std::mt19937& random) {
+  constexpr std::size_t k_total = 6 * MiB;
+  constexpr std::size_t k_slice = 2 * MiB;
+  auto stream = tela::gpu::Stream::create(false, true);
+
+  auto buf = tela::Pinned::unpinned(k_total);
+  fill_pattern_bytes(buf->data(), k_total, 0x29u);
+  require(buf->pin(0, k_total, 0, nullptr, k_slice), "Pinned::pin(6 MiB, slice=2 MiB) must succeed");
+  require(buf->is_pinned() && buf->pinned_offset() == 0 && buf->pinned_bytes() == k_total,
+          "sliced 6 MiB pin metadata mismatch");
+  const auto slices = buf->pinned_slices();
+  require(slices.size() == 3, "6 MiB with 2 MiB slice_bytes must produce 3 slices");
+
+  std::vector<tela::Copy> copies;
+  buf->append_copies(0, 0, k_total, copies);
+  require(copies.size() == 3, "append_copies across 3 slices must emit 3 Copy records");
+  std::size_t cursor = 0;
+  for (const tela::Copy& copy : copies) {
+    require(copy.file == nullptr && copy.offset == cursor && copy.bytes > 0, "contiguous sliced Copy");
+    const std::size_t copy_lo = static_cast<std::size_t>(copy.host - buf->data());
+    const std::size_t copy_hi = copy_lo + copy.bytes;
+    bool in_single_slice = false;
+    for (const tela::cuda::PinSlice& s : slices) {
+      if (copy_lo >= s.offset_bytes && copy_hi <= s.offset_bytes + s.bytes) {
+        in_single_slice = true;
+        break;
+      }
+    }
+    require(in_single_slice, "every Copy must lie strictly inside one PinSlice");
+    cursor += copy.bytes;
+  }
+  require(cursor == k_total, "sliced Copy list must cover all 6 MiB");
+
+  tela::Pieces pieces;
+  pieces.slot_bytes = k_total;
+  pieces.copies.assign(2, copies);
+
+  tela::Arena dev;
+  dev.resize(k_total);
+  std::vector<std::byte> got(k_total, std::byte{0});
+
+  auto verify_ring = [&](tela::PinnedUploader* uploader, const char* label) {
+    tela::Ring ring(pieces, 1, static_cast<std::byte*>(dev.at(0)), stream, uploader);
+    for (int p = 0; p < 2; ++p) {
+      std::fill(got.begin(), got.end(), std::byte{0});
+      auto guard = ring.lease(p);
+      CUDA_CHECK(cudaMemcpyAsync(got.data(), guard.ptr, k_total, cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      require(std::memcmp(got.data(), buf->data(), k_total) == 0,
+              std::string("sliced Ring DMA mismatch on ") + label);
+    }
+  };
+  verify_ring(nullptr, "direct cudaMemcpyAsync");
+  tela::PinnedUploader uploader("test_sliced_ring", 2 * MiB);
+  verify_ring(&uploader, "PinnedUploader batch");
+
+  tela::Heap heap;
+  (void)heap.alloc(2 * MiB);
+  heap.align_granularity();
+  const std::size_t tail_off = heap.used();
+  heap.reserve_host(tail_off + k_total);
+  (void)heap.alloc_unmapped(k_total);
+  const std::size_t tail_words = k_total / 4;
+  const std::uint32_t tail_seed = std::uint32_t(random());
+  auto* tail_host = reinterpret_cast<std::uint32_t*>(heap.host_mut_at(tail_off));
+  for (std::size_t i = 0; i < tail_words; ++i) tail_host[i] = std::uint32_t(i) * 2654435761u + tail_seed;
+
+  heap.pin_host_tail(tail_off, k_slice);
+  require(heap.host_is_pinned() && heap.host_pinned_offset() == tail_off && heap.host_pinned_bytes() == k_total,
+          "Heap::pin_host_tail(6 MiB, slice=2 MiB) must pin full tail");
+  const auto heap_copies = heap.host_copies(tail_off, k_total);
+  require(heap_copies.size() == 3 && heap_copies[0].offset == 0 && heap_copies[0].bytes == k_slice &&
+              heap_copies[1].offset == k_slice && heap_copies[1].bytes == k_slice &&
+              heap_copies[2].offset == 2 * k_slice && heap_copies[2].bytes == k_slice,
+          "Heap::sources must split 6 MiB tail across 3x2 MiB slices");
+
+  heap.set_resident(heap.used(), stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  require_pattern(Buffer{reinterpret_cast<std::uint32_t*>(heap.base_address() + tail_off), tail_words, tail_seed},
+                  "after Heap::set_resident H2D restore from 3-slice pinned tail");
+}
+
+void test_partial_pin_boundary_dma() {
+  constexpr std::size_t k_total = 4 * MiB;
+  constexpr std::size_t k_half = 2 * MiB;
+  auto stream = tela::gpu::Stream::create(false, true);
+
+  auto buf = tela::Pinned::reserved(k_total);
+  buf->commit(0, k_total);
+  fill_pattern_bytes(buf->data(), k_total, 0x73u);
+  require(buf->pin(k_half, k_half, 0, nullptr), "partial pin [2 MiB, 4 MiB) must succeed");
+  require(buf->is_pinned() && buf->pinned_offset() == k_half && buf->pinned_bytes() == k_half,
+          "partial pin range mismatch");
+
+  std::vector<tela::Copy> copies;
+  buf->append_copies(0, 0, k_total, copies);
+  require(copies.size() == 2 && copies[0].offset == 0 && copies[0].bytes == k_half &&
+              copies[1].offset == k_half && copies[1].bytes == k_half,
+          "partial pin must split [0, 4 MiB) at 2 MiB boundary");
+
+  tela::Pieces pieces;
+  pieces.slot_bytes = k_total;
+  pieces.copies.push_back(copies);
+  tela::Arena dev;
+  dev.resize(k_total);
+  std::vector<std::byte> got(k_total, std::byte{0});
+
+  {
+    tela::Ring ring(pieces, 1, static_cast<std::byte*>(dev.at(0)), stream, nullptr);
+    auto guard = ring.lease(0);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), guard.ptr, k_total, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(std::memcmp(got.data(), buf->data(), k_total) == 0, "partial-pin Ring direct DMA mismatch");
+  }
+  {
+    tela::PinnedUploader uploader("test_partial_pin", 2 * MiB);
+    tela::Ring ring(pieces, 1, static_cast<std::byte*>(dev.at(0)), stream, &uploader);
+    std::fill(got.begin(), got.end(), std::byte{0});
+    auto guard = ring.lease(0);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), guard.ptr, k_total, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(std::memcmp(got.data(), buf->data(), k_total) == 0, "partial-pin Ring uploader DMA mismatch");
+  }
+}
+
+void test_ring_null_device_and_zero_byte_copies() {
+  constexpr std::size_t k_slot = 64 * 1024;
+  constexpr std::size_t k_payload = 4096;
+  auto stream = tela::gpu::Stream::create(false, true);
+  tela::Pinned src(k_payload, 0, nullptr);
+  fill_pattern_bytes(src.data(), k_payload, 0x4Du);
+
+  tela::Pieces pieces;
+  pieces.slot_bytes = k_slot;
+  pieces.copies.push_back({
+      tela::Copy{nullptr, 0, 0, nullptr},
+      tela::Copy{src.data(), 64, k_payload, nullptr},
+      tela::Copy{nullptr, 64 + k_payload, 0, nullptr},
+  });
+  pieces.copies.push_back({
+      tela::Copy{nullptr, 0, 0, nullptr},
+      tela::Copy{nullptr, 128, 0, nullptr},
+  });
+
+  bool threw_null = false;
+  try {
+    tela::Ring bad(pieces, 1, nullptr, stream, nullptr);
+    (void)bad;
+  } catch (const std::invalid_argument&) {
+    threw_null = true;
+  }
+  require(threw_null, "Ring must throw std::invalid_argument on null device buffer");
+
+  tela::Arena dev;
+  dev.resize(k_slot);
+  std::vector<std::byte> got(k_payload, std::byte{0});
+
+  auto check_zero_copies = [&](tela::PinnedUploader* uploader, const char* label) {
+    CUDA_CHECK(cudaMemsetAsync(dev.at(0), 0xEE, k_slot, stream));
+    tela::Ring ring(pieces, 1, static_cast<std::byte*>(dev.at(0)), stream, uploader);
+    {
+      auto g0 = ring.lease(0);
+      CUDA_CHECK(cudaMemcpyAsync(got.data(), g0.ptr + 64, k_payload, cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      require(std::memcmp(got.data(), src.data(), k_payload) == 0,
+              std::string("zero-byte Copy skipped cleanly on ") + label);
+    }
+    {
+      auto g1 = ring.lease(1);
+      require(g1.ptr != nullptr, std::string("all-zero-byte piece succeeded on ") + label);
+    }
+  };
+  check_zero_copies(nullptr, "direct path");
+  tela::PinnedUploader uploader("test_zero_copy", 256 * 1024);
+  check_zero_copies(&uploader, "uploader batch path");
+}
+
+void test_ring_multi_gpu_device_guard() {
+  int device_count = 0;
+  CUDA_CHECK(cudaGetDeviceCount(&device_count));
+  if (device_count < 2) return;
+
+  constexpr std::size_t k_slot = 256 * 1024;
+  tela::Pinned src(k_slot, 0, nullptr);
+  fill_pattern_bytes(src.data(), k_slot, 0x91u);
+  tela::Pieces pieces;
+  pieces.slot_bytes = k_slot;
+  pieces.copies.push_back({
+      tela::Copy{src.data(), 0, k_slot / 2, nullptr},
+      tela::Copy{src.data() + k_slot / 2, k_slot / 2, k_slot / 2, nullptr},
+  });
+
+  const tela::gpu::DeviceGuard restore_caller(0);
+  tela::gpu::Stream dev1_stream;
+  tela::Arena dev1_buf;
+  std::unique_ptr<tela::PinnedUploader> dev1_uploader;
+  {
+    const tela::gpu::DeviceGuard on_dev1(1);
+    dev1_stream = tela::gpu::Stream::create(false, true);
+    dev1_buf.resize(k_slot);
+    dev1_uploader = std::make_unique<tela::PinnedUploader>("test_multigpu_ring", 256 * 1024);
+  }
+
+  CUDA_CHECK(cudaSetDevice(0));
+  auto run_from_dev0 = [&](tela::PinnedUploader* uploader, const char* label) {
+    int cur = -1;
+    {
+      tela::Ring ring(pieces, 1, static_cast<std::byte*>(dev1_buf.at(0)), dev1_stream, uploader);
+      CUDA_CHECK(cudaGetDevice(&cur));
+      require(cur == 0, std::string("Ring ctor must preserve active device 0 on ") + label);
+      ring.prefetch();
+      auto guard = ring.lease(0);
+      CUDA_CHECK(cudaGetDevice(&cur));
+      require(cur == 0, std::string("Ring::lease must preserve active device 0 on ") + label);
+
+      std::vector<std::byte> got(k_slot, std::byte{0});
+      {
+        const tela::gpu::DeviceGuard on_dev1(1);
+        CUDA_CHECK(cudaMemcpyAsync(got.data(), guard.ptr, k_slot, cudaMemcpyDeviceToHost, dev1_stream));
+        CUDA_CHECK(cudaStreamSynchronize(dev1_stream));
+      }
+      require(std::memcmp(got.data(), src.data(), k_slot) == 0,
+              std::string("multi-GPU Ring DMA mismatch on ") + label);
+    }
+    CUDA_CHECK(cudaGetDevice(&cur));
+    require(cur == 0, std::string("~Ring must preserve active device 0 on ") + label);
+  };
+  run_from_dev0(nullptr, "direct");
+  run_from_dev0(dev1_uploader.get(), "uploader");
+
+  {
+    const tela::gpu::DeviceGuard on_dev1(1);
+    dev1_uploader.reset();
+    dev1_buf.release();
+    dev1_stream.reset();
+  }
+}
+
+void test_alloc_unmapped_defer_commit_padding(std::mt19937& random) {
+  auto stream = tela::gpu::Stream::create(false, true);
+  tela::Heap heap;
+  (void)heap.alloc(2 * MiB);
+  heap.align_granularity();
+  const std::size_t tail_off = heap.used();
+  const std::size_t page = tela::os::page_size_bytes();
+  const std::size_t pad_align = std::max<std::size_t>(65536, 4 * page);
+  heap.reserve_host(tail_off + 4 * MiB);
+
+  (void)heap.alloc_unmapped(100, 16, {}, 0, false);
+  const auto ram_res = tela::admission::Resource{tela::admission::ResourceKind::ram, 0};
+  const auto before_lim = tela::cuda::memory_ledger().inspect(ram_res);
+  require(before_lim.has_value(), "ram resource must exist in ledger");
+  const std::size_t ram_before = before_lim->account.owned_bytes;
+
+  void* p1 = heap.alloc_unmapped(pad_align, pad_align, {}, 0, true);
+  const std::size_t off1 = reinterpret_cast<std::uintptr_t>(p1) - heap.base_address();
+  const std::size_t first_end = ((tail_off + 100 + page - 1) / page) * page;
+  const std::size_t second_end = ((off1 + page - 1) / page) * page;
+  const std::size_t expected_delta = second_end > first_end ? second_end - first_end : 0;
+  require(off1 > tail_off + 100 && expected_delta > 0, "second alloc_unmapped must span uncommitted padding pages");
+
+  const auto after_lim = tela::cuda::memory_ledger().inspect(ram_res);
+  require(after_lim.has_value(), "ram resource must exist after alloc_unmapped");
+  const std::size_t ram_delta = after_lim->account.owned_bytes - ram_before;
+  require(ram_delta == expected_delta,
+          "alloc_unmapped(defer_host_commit=true) must commit alignment padding pages while deferring payload, delta=" +
+              std::to_string(ram_delta));
+
+  std::memset(heap.host_mut_at(tail_off + 100), 0x00, off1 - (tail_off + 100));
+  const std::size_t words = pad_align / 4;
+  const std::uint32_t seed = std::uint32_t(random());
+  auto* dst = reinterpret_cast<std::uint32_t*>(heap.host_mut_at(off1, pad_align));
+  for (std::size_t i = 0; i < words; ++i) dst[i] = std::uint32_t(i) * 2654435761u + seed;
+
+  heap.set_resident(heap.used(), stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  require_pattern(Buffer{reinterpret_cast<std::uint32_t*>(p1), words, seed},
+                  "after defer_host_commit padding + restore");
+}
+
 }
 
 int main() {
@@ -747,5 +1034,10 @@ int main() {
     test_deferred_reserve_align_and_restore(random);
     test_seppia_elastic_vmm(random);
     test_wave_d4_sliced_pinning();
+    test_sliced_pinned_dma_and_heap_split(random);
+    test_partial_pin_boundary_dma();
+    test_ring_null_device_and_zero_byte_copies();
+    test_ring_multi_gpu_device_guard();
+    test_alloc_unmapped_defer_commit_padding(random);
   });
 }
