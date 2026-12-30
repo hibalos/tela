@@ -1398,7 +1398,8 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
   if (!request.loop)
     temporary = assign_modulation(request, view, diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion));
   const Modulation& mod = request.loop ? request.loop->mods.at(eval_idx) : temporary;
-  if (b.step_sigma != nullptr) lora::set_sigma(b.step_sigma, view.sigmas.video, stream);
+  if (b.step_sigma != nullptr)
+    lora::set_sigma(b.step_sigma, (request.loop && request.loop->tail) ? view.sigmas.audio : view.sigmas.video, stream);
   embed_layout_inputs(w, b, request, view, x_in, stream);
   LiteCaPass* active_liteca = (skip_block_mask == 0) ? liteca : nullptr;
   if (active_liteca != nullptr && active_liteca->skip) {

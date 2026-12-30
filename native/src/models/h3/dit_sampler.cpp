@@ -1588,17 +1588,6 @@ const char* liteca_disable_reason(const StepCacheCheck& check) noexcept {
 plan::Settings effective_step_attention(const StepCacheCheck& check, const plan::Settings& attention,
                                         bool log_disable) {
   plan::Settings out = attention;
-  if (request.loop) {
-    out.variant = plan::Variant::dense;
-    out.reblock_reuse = false;
-    out.ref_cache = plan::RefCache::off;
-    out.ref_cache_mask = 0;
-    out.reuse_blocks = 0;
-    out.reuse_adaptive = false;
-    out.step_cache = plan::StepCache::off;
-    if (log_disable) perf::state().set_field("adapter_attention", "dense");
-    return out;
-  }
   if (out.step_cache == plan::StepCache::liteca) {
     const char* reason = liteca_disable_reason(check);
     if (reason != nullptr) {
@@ -1642,6 +1631,18 @@ plan::Settings effective_step_attention(const StepCacheCheck& check, const plan:
 
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable,
                                         bool has_sigma_lora) {
+  if (request.loop) {
+    plan::Settings out = attention;
+    out.variant = plan::Variant::dense;
+    out.reblock_reuse = false;
+    out.ref_cache = plan::RefCache::off;
+    out.ref_cache_mask = 0;
+    out.reuse_blocks = 0;
+    out.reuse_adaptive = false;
+    out.step_cache = plan::StepCache::off;
+    if (log_disable) perf::state().set_field("adapter_attention", "dense");
+    return out;
+  }
   const StepCacheCheck check{
       .steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0,
       .sampler = request.sampler,
@@ -1716,7 +1717,8 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
 }
 
 looped::PlanFit looped::plan_fit(const Model& model, const Request& request, const plan::Settings& attention) {
-  const auto eff = effective_step_attention(request, attention);
+  const auto eff = effective_step_attention(request, attention, false,
+                                            lora::has_sigma_gate(model.weights.branch_factors));
   const auto shape = make_dit_shape(request, eval_schedule(request.sampler, request.sigmas));
   const auto plan = pick_dit_plan(model, shape, &request, eff, 0, false, false, false,
                                   [](const plan::Settings&) { return std::size_t(0); });

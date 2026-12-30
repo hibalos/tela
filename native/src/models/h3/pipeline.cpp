@@ -1301,8 +1301,9 @@ class H3Pipeline final : public engine::Pipeline {
           s.request.shift_video != model::shift_video || s.request.shift_audio != model::shift_audio)
         throw engine::ValidationError("Looped requires four Euler steps, one layout and CFG 1 without ControlNet",
                                       "looped-adapter");
-      if (!settings.pih3.empty() && model_.weights.adaln_unpruned)
-        throw engine::ValidationError("aligned pi-H3 requires a pruned plain H3 head", "looped-pih3");
+      if (!settings.pih3.empty() &&
+          (model_.weights.adaln_unpruned || model_.weights.curve_dim != model::curve_dim))
+        throw engine::ValidationError("aligned pi-H3 requires a pruned plain H3 head with rank-8 AdaLN", "looped-pih3");
       loop->split = s.request.audio_t > 0 &&
           std::ranges::all_of(s.request.mask_audio, [](float m) { return m == 1.f; });
       loop->carry = tail && loop->carry;
