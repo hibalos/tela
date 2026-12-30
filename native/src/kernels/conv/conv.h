@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kernels/conv/types.h"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -7,22 +9,6 @@
 #include <cstdint>
 
 namespace tela::conv {
-
-enum class Path : std::uint8_t { base, fast };
-
-enum class Format : std::uint8_t {
-  fp16,
-  int8,
-  int8_rot,
-};
-
-struct Shape {
-  int n = 0, d = 0, h = 0, w = 0, c = 0;
-};
-
-struct Pad {
-  int front = 0, top = 0, bottom = 0, left = 0, right = 0;
-};
 
 struct Input {
   const void* codes = nullptr;

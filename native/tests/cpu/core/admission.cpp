@@ -1,7 +1,7 @@
 #include "common/test_support.h"
 #include "core/admission.h"
 #include "core/bump.h"
-#include "core/capacity.h"
+#include "core/capacity_host.h"
 #include "core/capacity_host.h"
 #include "core/checked.h"
 
@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <exception>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -207,6 +208,76 @@ void test_wddm_unresolved_process_usage_fallback() {
   ok.release([] {});
   g.release([] {});
   ledger.verify();
+}
+
+int g_plain_fn_calls = 0;
+void plain_teardown_fn() { ++g_plain_fn_calls; }
+
+void test_borrowed_teardown() {
+  // Deterministic stand-in for allocation/copy failure during std::function construction.
+  struct ThrowOnCopyCleanup {
+    int calls = 0;
+    std::array<std::uint64_t, 8> pad{};
+    ThrowOnCopyCleanup() = default;
+    ThrowOnCopyCleanup(const ThrowOnCopyCleanup&) { throw std::bad_alloc(); }
+    void operator()() { ++calls; }
+  } cleanup;
+
+  struct ConstNonCopyableCleanup {
+    mutable int calls = 0;
+    ConstNonCopyableCleanup() = default;
+    ConstNonCopyableCleanup(const ConstNonCopyableCleanup&) = delete;
+    void operator()() const { ++calls; }
+  };
+  const ConstNonCopyableCleanup const_cleanup;
+
+  Ledger ledger({{k_gpu0, Account{.free_bytes = 64}}});
+  auto grant = ledger.reserve(std::array{Amount{k_gpu0, 48}});
+  grant.back([] {});
+
+  int actions = 0;
+  const Ledger::Action const_action = [&] { ++actions; };
+  Ledger::Action mut_action = [&] { ++actions; };
+
+  grant.teardown_bytes(0, const_action);
+  require(actions == 1 && grant.is_backed() && ledger.inspect(k_gpu0)->account.owned_bytes == 48,
+          "zero-byte teardown runs const Action without returning memory");
+  grant.teardown_bytes(0, mut_action);
+  require(actions == 2 && grant.is_backed() && ledger.inspect(k_gpu0)->account.owned_bytes == 48,
+          "zero-byte teardown runs non-const Action lvalue cleanly");
+  grant.teardown_bytes(0, Ledger::Action([&] { ++actions; }));
+  require(actions == 3 && grant.is_backed() && ledger.inspect(k_gpu0)->account.owned_bytes == 48,
+          "zero-byte teardown runs rvalue Action cleanly");
+
+  grant.teardown_bytes(16, cleanup);
+  require(cleanup.calls == 1 && grant.is_backed() && ledger.inspect(k_gpu0)->account.owned_bytes == 32,
+          "partial teardown borrows non-copyable callback without allocating");
+  grant.teardown_bytes(16, const_cleanup);
+  require(const_cleanup.calls == 1 && grant.is_backed() && ledger.inspect(k_gpu0)->account.owned_bytes == 16,
+          "partial teardown borrows const non-copyable functor cleanly");
+  grant.teardown(cleanup);
+  require(cleanup.calls == 2 && !grant && ledger.inspect(k_gpu0)->account.owned_bytes == 0,
+          "full teardown borrows callback and retires grant");
+  grant.teardown(cleanup);
+  require(cleanup.calls == 3 && ledger.snapshot().healthy, "unbacked cleanup runs once");
+
+  g_plain_fn_calls = 0;
+  auto fn_grant = ledger.reserve(std::array{Amount{k_gpu0, 8}});
+  fn_grant.back([] {});
+  fn_grant.teardown(&plain_teardown_fn);
+  require(g_plain_fn_calls == 1 && !fn_grant && ledger.inspect(k_gpu0)->account.owned_bytes == 0,
+          "plain function pointer teardown works without std::function");
+
+  auto owned = ledger.reserve(std::array{Amount{k_gpu0, 8}});
+  owned.back([] {});
+  owned.release(const_cleanup);
+  require(const_cleanup.calls == 2 && !owned && ledger.inspect(k_gpu0)->account.owned_bytes == 0,
+          "release also borrows const non-copyable functor without copying");
+
+  auto failing = ledger.reserve(std::array{Amount{k_gpu0, 8}});
+  failing.back([] {});
+  failing.teardown([] { throw std::bad_alloc(); });
+  require(!failing && !ledger.snapshot().healthy, "throwing cleanup still poisons ledger");
 }
 
 void test_grant_transactions_and_opaque() {
@@ -522,6 +593,7 @@ int main() {
     test_account_cross_product();
     test_uma_propagation_and_multi_gpu_isolation();
     test_wddm_unresolved_process_usage_fallback();
+    test_borrowed_teardown();
     test_grant_transactions_and_opaque();
     test_ledger_last_page_epoch_8_workers();
     test_scoped_verify_opaque_isolation_and_gate_upgrade();

@@ -137,7 +137,7 @@ def _compute_metrics(
 ) -> tuple[dict[str, Any] | None, str | None]:
     numel = math.prod(shape) if shape else 1
     if numel == 0:
-        return {"max_abs": 0.0, "rmse": 0.0, "rel_l2": 0.0, "global_cos": 1.0, "min_row_cos": 1.0 if len(shape) == 2 else None}, None
+        return None, f"empty tensor (numel=0, shape={list(shape)})"
     use_np = np is not None
     arr_b = _decode_f64(raw_b, dtype_b, shape, use_np)
     arr_a = _decode_f64(raw_a, dtype_a, shape, use_np)
@@ -149,16 +149,19 @@ def _compute_metrics(
         diff = arr_a - arr_b
         max_abs = float(np.max(np.abs(diff)))
         min_rc: float | None = None
-        if len(shape) == 2:
+        if len(shape) >= 2:
             if max_abs == 0.0:
                 min_rc = 1.0
             else:
-                row_eq = np.all(arr_b == arr_a, axis=1)
-                nb, na = np.linalg.norm(arr_b, axis=1), np.linalg.norm(arr_a, axis=1)
+                cols = shape[-1]
+                rb = arr_b.reshape(-1, cols)
+                ra = arr_a.reshape(-1, cols)
+                row_eq = np.all(rb == ra, axis=1)
+                nb, na = np.linalg.norm(rb, axis=1), np.linalg.norm(ra, axis=1)
                 denom = nb * na
-                cos = np.zeros(shape[0], dtype=np.float64)
+                cos = np.zeros(rb.shape[0], dtype=np.float64)
                 nz = denom > 0.0
-                cos[nz] = np.clip(np.sum(arr_b * arr_a, axis=1)[nz] / denom[nz], -1.0, 1.0)
+                cos[nz] = np.clip(np.sum(rb * ra, axis=1)[nz] / denom[nz], -1.0, 1.0)
                 cos[((nb == 0.0) & (na == 0.0)) | row_eq] = 1.0
                 min_rc = float(np.min(cos))
         return _finalize_metrics(
@@ -186,11 +189,12 @@ def _compute_metrics(
         sum_a2 += va * va
         dot_ba += vb * va
     min_rc = None
-    if len(shape) == 2:
+    if len(shape) >= 2:
         if max_abs == 0.0:
             min_rc = 1.0
         else:
-            rows, cols = shape
+            cols = shape[-1]
+            rows = numel // cols
             min_rc = 1.0
             for r in range(rows):
                 off = r * cols

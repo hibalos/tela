@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "doctor.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 #include "preview.h"
 
 #include <cstdio>

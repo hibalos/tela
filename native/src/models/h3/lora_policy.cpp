@@ -212,7 +212,7 @@ std::string_view policy_unmatched_hint(const void*, std::string_view name) {
   return is_h3_dial_tensor(name) ? "a MiniMax-H3 dial tensor; pass this file to --dial instead of --lora" : "";
 }
 
-lora::KeyPolicy lora_policy() noexcept {
+lora::KeyOps lora_policy() noexcept {
   return {nullptr, &policy_alias, &policy_overlay, &policy_external, &policy_unmatched_hint};
 }
 

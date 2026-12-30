@@ -487,6 +487,7 @@ void test_int4_field_mutations(const gpu::Facts& facts, cudaStream_t stream) {
     dit.model.weights.blocks[0].base_adaln_bias = reinterpret_cast<const float*>(base_ptr + 320);
   });
   check_hash_miss("weights.adaln_unpruned", [&] { dit.model.weights.adaln_unpruned = true; });
+  check_hash_miss("weights.curve_dim", [&] { dit.model.weights.curve_dim = 12; });
   check_hash_miss("weights.head_norm", [&] {
     dit.model.weights.head_norm = reinterpret_cast<const __nv_bfloat16*>(base_ptr + 384);
   });

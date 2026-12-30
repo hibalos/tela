@@ -2,6 +2,7 @@
 
 #include "core/os.h"
 #include "core/spill_file.h"
+#include "gpu/memory_plan.h"
 #include "tela/engine.h"
 
 #include <algorithm>
@@ -42,10 +43,39 @@ struct ClipProbe {
   int width = 0, height = 0;
   double fps = 0;
   int fps_num = 0, fps_den = 0;
+  int r_fps_num = 0, r_fps_den = 0;
+  double r_fps = 0;
+  double duration_s = 0.0;
+  bool has_avg_fps = false;
+  bool is_vfr = false;
   std::int64_t nb_frames = 0;
   bool has_audio = false;
   int audio_rate = 0;
   std::string audio_codec;
+};
+
+enum class ClipScaleMode : std::uint8_t { none, exact, cover, max_megapixels };
+
+struct ClipScale {
+  ClipScaleMode mode = ClipScaleMode::none;
+  int width = 0;
+  int height = 0;
+  double max_megapixels = 0.0;
+  const char* flags = "lanczos";
+};
+
+struct ClipReadBounds {
+  int source_frames = 0;
+  int target_frames = 0;
+  std::size_t source_rgb_bytes = 0;
+  std::size_t target_rgb_bytes = 0;
+  bool compacts_on_read = false;
+
+  constexpr std::size_t peak_rgb_bytes() const noexcept {
+    if (compacts_on_read) return target_rgb_bytes;
+    return target_frames > source_frames ? vram::sat_add(source_rgb_bytes, target_rgb_bytes)
+                                         : std::max(source_rgb_bytes, target_rgb_bytes);
+  }
 };
 
 struct AudioSpan {
@@ -170,7 +200,7 @@ class SpillFrameSink final : public FrameSink {
   bool is_finished() const noexcept { return finished_; }
   int width() const noexcept { return width_; }
   int height() const noexcept { return height_; }
-  int frame_count() const noexcept { return static_cast<int>(ranges_.size()); }
+  int frame_count() const noexcept { return frames_written_; }
   double fps() const noexcept { return fps_; }
   std::shared_ptr<SpillSession> session() const noexcept { return session_; }
   std::vector<SpillRange>& ranges() noexcept { return ranges_; }
@@ -182,7 +212,7 @@ class SpillFrameSink final : public FrameSink {
   std::shared_ptr<SpillSession> session_;
   std::vector<SpillRange> ranges_;
   std::vector<float> audio_;
-  int width_ = 0, height_ = 0, audio_rate_ = 0;
+  int width_ = 0, height_ = 0, frames_written_ = 0, audio_rate_ = 0;
   double fps_ = 24.0;
   std::size_t frame_bytes_ = 0;
   bool open_ = false, finished_ = false;
@@ -325,10 +355,14 @@ int default_video_crf();
 std::string default_video_codec();
 std::string default_video_preset();
 
-Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0);
-// ffprobe fields, no decode
+std::pair<int, int> resolve_decode_size(int src_w, int src_h, const ClipScale& scale) noexcept;
+ClipReadBounds clip_read_bounds(const ClipProbe& info, int max_frames = 0, double target_fps = 24.0,
+                                const ClipScale& scale = {}) noexcept;
+Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0,
+               gpu::HostFitCredit credit = {}, const ClipScale& scale = {});
 ClipProbe probe_clip(const std::filesystem::path& file);
-Picture read_picture(const std::filesystem::path& image);
+Picture read_picture(const std::filesystem::path& image, gpu::HostFitCredit credit = {},
+                     const ClipScale& scale = {});
 Pcm read_pcm(const std::filesystem::path& file);
 ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
                                  int target_frames, int target_w, int target_h);

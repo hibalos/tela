@@ -46,6 +46,51 @@ __device__ __forceinline__ void load_f8(const float* p, float (&v)[8]) {
   v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
 }
 
+__global__ void set_sigma_kernel(float* __restrict__ dst, float value) {
+  if (threadIdx.x == 0) *dst = value;
+}
+
+__global__ void __launch_bounds__(256)
+mask_inactive_bf16_kernel(__nv_bfloat16* __restrict__ buf, std::size_t elems,
+                          const float* __restrict__ sigma_dev, float lo, float hi, bool aligned16) {
+  const float s = *sigma_dev;
+  if (s >= lo && s <= hi) return;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (aligned16) {
+    const std::size_t vecs = elems >> 3;
+    if (idx < vecs) {
+      reinterpret_cast<uint4*>(buf)[idx] = make_uint4(0u, 0u, 0u, 0u);
+    } else if (idx < vecs + (elems & 7u)) {
+      buf[(vecs << 3) + (idx - vecs)] = __float2bfloat16_rn(0.f);
+    }
+  } else if (idx < elems) {
+    buf[idx] = __float2bfloat16_rn(0.f);
+  }
+}
+
+void mask_inactive_bf16(__nv_bfloat16* buf, std::size_t elems, const float* sigma_dev, SigmaGate sigma,
+                        cudaStream_t stream) {
+  if (!sigma_dev || !sigma.active() || elems == 0) return;
+  const bool aligned16 = kernels::is_aligned16(buf);
+  const std::size_t n = aligned16 ? ((elems >> 3) + (elems & 7u)) : elems;
+  mask_inactive_bf16_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(buf, elems, sigma_dev, sigma.lo, sigma.hi,
+                                                                    aligned16);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+__device__ __forceinline__ unsigned compute_active_mask(const float* sigma_dev,
+                                                        const float (&lo)[k_max_batched_factors],
+                                                        const float (&hi)[k_max_batched_factors], int count) {
+  if (!sigma_dev) return (1u << count) - 1u;
+  const float s = *sigma_dev;
+  unsigned mask = 0u;
+#pragma unroll
+  for (int i = 0; i < k_max_batched_factors; ++i) {
+    if (i < count && s >= lo[i] && s <= hi[i]) mask |= (1u << i);
+  }
+  return mask;
+}
+
 template <bool TransW>
 __global__ void __launch_bounds__(256)
 small_gemm_bf16_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
@@ -75,12 +120,44 @@ struct DownArgs {
   float scale[k_max_batched_factors];
   int rank[k_max_batched_factors];
   int r_off[k_max_batched_factors];
+  const float* sigma_dev;
+  float sigma_lo[k_max_batched_factors];
+  float sigma_hi[k_max_batched_factors];
   int count;
   int M;
   int K;
   int R_tot;
   bool packed_mid;
+  bool zero_inactive;
 };
+
+struct DownDest {
+  __nv_bfloat16* dst;
+  int ld;
+  int dc;
+  float scale;
+  int fi;
+};
+
+__device__ __forceinline__ DownDest resolve_down_dest(const DownArgs& args, int c) noexcept {
+  DownDest d{args.dst[0], args.packed_mid ? args.R_tot : args.rank[0], c, args.scale[0], 0};
+  if (args.count > 1 && c >= args.r_off[1]) {
+    if (args.count <= 2 || c < args.r_off[2]) {
+      d.fi = 1;
+      d.scale = args.scale[1];
+      if (!args.packed_mid) { d.dst = args.dst[1]; d.ld = args.rank[1]; d.dc = c - args.r_off[1]; }
+    } else if (args.count <= 3 || c < args.r_off[3]) {
+      d.fi = 2;
+      d.scale = args.scale[2];
+      if (!args.packed_mid) { d.dst = args.dst[2]; d.ld = args.rank[2]; d.dc = c - args.r_off[2]; }
+    } else {
+      d.fi = 3;
+      d.scale = args.scale[3];
+      if (!args.packed_mid) { d.dst = args.dst[3]; d.ld = args.rank[3]; d.dc = c - args.r_off[3]; }
+    }
+  }
+  return d;
+}
 
 template <linear::Input In, int MaxN>
 __global__ void __launch_bounds__(256, MaxN <= 64 ? 3 : 2)
@@ -95,6 +172,34 @@ lora_down_multi_kernel(DownArgs args) {
   const int warp = tid >> 5, lane = tid & 31;
   const int wm = warp >> 1, wn = warp & 1;
   const int gid = lane >> 2, t4 = lane & 3;
+
+  const unsigned active_mask = compute_active_mask(args.sigma_dev, args.sigma_lo, args.sigma_hi, args.count);
+  unsigned tile_active = 0u;
+#pragma unroll
+  for (int i = 0; i < k_max_batched_factors; ++i) {
+    if (i < args.count && (active_mask & (1u << i)) != 0u &&
+        args.r_off[i] < bn + MaxN && (args.r_off[i] + args.rank[i]) > bn) {
+      tile_active |= (1u << i);
+    }
+  }
+  if (tile_active == 0u) {
+    kernels::pdl_wait();
+    if (args.zero_inactive) {
+      const int r0 = bm + wm * 16 + gid, r1 = r0 + 8;
+      const __nv_bfloat162 zero2 = __floats2bfloat162_rn(0.f, 0.f);
+#pragma unroll
+      for (int ni = 0; ni < kN8; ++ni) {
+        const int c = bn + wn * kNPerWarp + ni * 8 + t4 * 2;
+        if (c >= args.R_tot) continue;
+        const DownDest d = resolve_down_dest(args, c);
+        if (r0 < args.M) *reinterpret_cast<__nv_bfloat162*>(d.dst + std::size_t(r0) * d.ld + d.dc) = zero2;
+        if (r1 < args.M) *reinterpret_cast<__nv_bfloat162*>(d.dst + std::size_t(r1) * d.ld + d.dc) = zero2;
+      }
+    }
+    kernels::pdl_launch_dependents();
+    return;
+  }
+
   const int num_k = (args.K + kBK - 1) / kBK;
 
   __shared__ alignas(128) std::uint8_t sX[2][kBM * kBK * 2];
@@ -223,32 +328,19 @@ lora_down_multi_kernel(DownArgs args) {
   kernels::pdl_launch_dependents();
 
   const int r0 = bm + wm * 16 + gid, r1 = r0 + 8;
+  const __nv_bfloat162 zero2 = __floats2bfloat162_rn(0.f, 0.f);
 #pragma unroll
   for (int ni = 0; ni < kN8; ++ni) {
     const int c = bn + wn * kNPerWarp + ni * 8 + t4 * 2;
     if (c >= args.R_tot) continue;
-    float sc = args.scale[0];
-    __nv_bfloat16* dst = args.dst[0];
-    int ld = args.packed_mid ? args.R_tot : args.rank[0];
-    int dc = c;
-    if (args.count > 1 && c >= args.r_off[1]) {
-      if (args.count <= 2 || c < args.r_off[2]) {
-        sc = args.scale[1];
-        if (!args.packed_mid) { dst = args.dst[1]; ld = args.rank[1]; dc = c - args.r_off[1]; }
-      } else if (args.count <= 3 || c < args.r_off[3]) {
-        sc = args.scale[2];
-        if (!args.packed_mid) { dst = args.dst[2]; ld = args.rank[2]; dc = c - args.r_off[2]; }
-      } else {
-        sc = args.scale[3];
-        if (!args.packed_mid) { dst = args.dst[3]; ld = args.rank[3]; dc = c - args.r_off[3]; }
-      }
-    }
+    const DownDest d = resolve_down_dest(args, c);
+    const bool fi_active = (active_mask & (1u << d.fi)) != 0u;
     if (r0 < args.M)
-      *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r0) * ld + dc) =
-          __floats2bfloat162_rn(acc[ni][0] * sc, acc[ni][1] * sc);
+      *reinterpret_cast<__nv_bfloat162*>(d.dst + std::size_t(r0) * d.ld + d.dc) =
+          fi_active ? __floats2bfloat162_rn(acc[ni][0] * d.scale, acc[ni][1] * d.scale) : zero2;
     if (r1 < args.M)
-      *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r1) * ld + dc) =
-          __floats2bfloat162_rn(acc[ni][2] * sc, acc[ni][3] * sc);
+      *reinterpret_cast<__nv_bfloat162*>(d.dst + std::size_t(r1) * d.ld + d.dc) =
+          fi_active ? __floats2bfloat162_rn(acc[ni][2] * d.scale, acc[ni][3] * d.scale) : zero2;
   }
 }
 
@@ -276,6 +368,9 @@ struct UpArgs {
   const __nv_bfloat16* b[k_max_batched_factors];
   int rank[k_max_batched_factors];
   int r_off[k_max_batched_factors];
+  const float* sigma_dev;
+  float sigma_lo[k_max_batched_factors];
+  float sigma_hi[k_max_batched_factors];
   int count;
   int M;
   int N;
@@ -295,6 +390,12 @@ lora_up_epilogue_kernel(UpArgs args) {
   const int bm = int(blockIdx.y) * kBM;
   const int bn = int(blockIdx.x) * kBN;
   if (bm >= args.M || bn >= args.N) return;
+
+  const unsigned active_mask = compute_active_mask(args.sigma_dev, args.sigma_lo, args.sigma_hi, args.count);
+  if (active_mask == 0u) {
+    kernels::pdl_wait();
+    return;
+  }
 
   const int tid = int(threadIdx.x);
   const int warp = tid >> 5, lane = tid & 31;
@@ -322,6 +423,7 @@ lora_up_epilogue_kernel(UpArgs args) {
 
 #pragma unroll 1
   for (int fi = 0; fi < args.count; ++fi) {
+    if ((active_mask & (1u << fi)) == 0u) continue;
     const __nv_bfloat16* b_ptr = (fi == 0) ? args.b[0] : (fi == 1) ? args.b[1] : (fi == 2) ? args.b[2] : args.b[3];
     const int f_rank = (fi == 0) ? args.rank[0] : (fi == 1) ? args.rank[1] : (fi == 2) ? args.rank[2] : args.rank[3];
     const int f_off = (fi == 0) ? args.r_off[0] : (fi == 1) ? args.r_off[1] : (fi == 2) ? args.r_off[2] : args.r_off[3];
@@ -594,7 +696,8 @@ void apply_kron_w1(const __nv_bfloat16* x, const __nv_bfloat16* w1, __nv_bfloat1
 }
 
 void apply_kron(const Factors& f, const __nv_bfloat16* x, int rows, int cols, __nv_bfloat16* y, int ldy, bool accum,
-                __nv_bfloat16* mid, void* blas_ws, cudaStream_t stream, __nv_bfloat16* swiglu_out = nullptr) {
+                __nv_bfloat16* mid, void* blas_ws, cudaStream_t stream, __nv_bfloat16* swiglu_out = nullptr,
+                const float* sigma_dev = nullptr) {
   const auto& k = f.kron;
   if (!k.w1 || !k.w2 || k.c1 <= 0 || k.r2 <= 0 || k.c2 <= 0 || k.r1 <= 0 ||
       std::int64_t(k.c1) * k.c2 != cols || std::int64_t(k.r1) * k.r2 != f.out_rows ||
@@ -603,6 +706,7 @@ void apply_kron(const Factors& f, const __nv_bfloat16* x, int rows, int cols, __
 
   if (can_kron_w1_first(f, ldy)) {
     apply_kron_w1(x, k.w1, mid, rows, k.r1, k.c1, k.c2, 0, k.r1 * k.c2, k.swap_halves, 1.f, false, blas_ws, stream);
+    mask_inactive_bf16(mid, std::size_t(rows) * k.r1 * k.c2, sigma_dev, f.sigma, stream);
     detail::bf16_gemm(mid, k.w2, y, rows * k.r1, k.r2, k.c2, k.c2, k.r2, f.scale, accum ? 1.f : 0.f, blas_ws,
                       detail::k_blas_ws_bytes, stream);
     if (swiglu_out) norm::swiglu_strip(y, 0, rows, ldy / 2, swiglu_out, stream);
@@ -611,6 +715,7 @@ void apply_kron(const Factors& f, const __nv_bfloat16* x, int rows, int cols, __
 
   detail::bf16_gemm(x, k.w2, mid, rows * k.c1, k.r2, k.c2, k.c2, k.r2, 1.f, 0.f, blas_ws, detail::k_blas_ws_bytes,
                     stream);
+  mask_inactive_bf16(mid, std::size_t(rows) * k.c1 * k.r2, sigma_dev, f.sigma, stream);
   if (swiglu_out && !use_kron_batched(k.r1, k.c1, k.r2, k.swap_halves)) {
     const std::size_t n = std::size_t(rows) * (ldy / (2 * k_vec));
     auto launch = [&]<int K>() {
@@ -628,17 +733,19 @@ void apply_kron(const Factors& f, const __nv_bfloat16* x, int rows, int cols, __
 }
 
 void apply_factor(const Factors& f, const __nv_bfloat16* x, int m, int cols, __nv_bfloat16* y, std::int64_t ldy,
-                  float beta, __nv_bfloat16* mid_buf, void* blas_ws, cudaStream_t stream) {
+                  float beta, __nv_bfloat16* mid_buf, void* blas_ws, cudaStream_t stream,
+                  const float* sigma_dev = nullptr) {
   if (f.out_rows <= 0) throw std::runtime_error("lora branch: factor out_rows must be positive");
   if (f.row_offset < 0 || std::int64_t(f.row_offset) + f.out_rows > ldy)
     throw std::out_of_range("lora branch: factor row slice exceeds output width");
   if (f.kind == AdapterKind::kron) {
-    apply_kron(f, x, m, cols, y, int(ldy), beta != 0.f, mid_buf, blas_ws, stream);
+    apply_kron(f, x, m, cols, y, int(ldy), beta != 0.f, mid_buf, blas_ws, stream, nullptr, sigma_dev);
     return;
   }
   if (!f.lora.a || !f.lora.b) throw std::runtime_error("lora branch: null factor pointer");
   detail::bf16_gemm(x, f.lora.a, mid_buf, m, f.lora.rank, cols, cols, f.lora.rank, 1.f, 0.f, blas_ws,
                     detail::k_blas_ws_bytes, stream);
+  mask_inactive_bf16(mid_buf, std::size_t(m) * f.lora.rank, sigma_dev, f.sigma, stream);
   detail::bf16_gemm(mid_buf, f.lora.b, y + f.row_offset, m, f.out_rows, f.lora.rank, f.lora.rank, ldy, f.scale, beta,
                     blas_ws, detail::k_blas_ws_bytes, stream);
 }
@@ -771,7 +878,8 @@ BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::
 
 void run_branch_fast(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
                      __nv_bfloat16* y, const linear::Gate* gate, const BranchLayout& l, __nv_bfloat16* mid,
-                     cudaStream_t stream, std::span<const BranchSlice> slices = {}) {
+                     cudaStream_t stream, std::span<const BranchSlice> slices = {},
+                     const float* sigma_dev = nullptr) {
   const bool pdl_on = device_supports_pdl();
   const std::size_t x_row_stride = input_row_stride(input, cols);
 
@@ -790,11 +898,13 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
       const int m = std::min(strip, rows - r0);
       DownArgs dargs{};
       dargs.x = x + std::size_t(r0) * x_row_stride;
+      dargs.sigma_dev = sigma_dev;
       dargs.count = count;
       dargs.M = m;
       dargs.K = cols;
       dargs.R_tot = batch_rank;
       dargs.packed_mid = true;
+      dargs.zero_inactive = false;
       int r_off = 0;
       for (int i = 0; i < count; ++i) {
         dargs.a[i] = batch[i]->lora.a;
@@ -802,6 +912,8 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
         dargs.scale[i] = (group_size[i] > 1) ? batch[i]->scale : 1.f;
         dargs.rank[i] = batch[i]->lora.rank;
         dargs.r_off[i] = r_off;
+        dargs.sigma_lo[i] = batch[i]->sigma.lo;
+        dargs.sigma_hi[i] = batch[i]->sigma.hi;
         r_off += batch[i]->lora.rank;
       }
       for (int i = count; i < k_max_batched_factors; ++i) dargs.r_off[i] = batch_rank;
@@ -818,6 +930,7 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
         if (done[i]) continue;
         UpArgs uargs{};
         uargs.mid = mid;
+        uargs.sigma_dev = sigma_dev;
         uargs.M = m;
         uargs.N = batch[i]->out_rows;
         uargs.R_tot = batch_rank;
@@ -835,6 +948,8 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
           uargs.b[gc] = batch[j]->lora.b;
           uargs.rank[gc] = batch[j]->lora.rank;
           uargs.r_off[gc] = dargs.r_off[j];
+          uargs.sigma_lo[gc] = batch[j]->sigma.lo;
+          uargs.sigma_hi[gc] = batch[j]->sigma.hi;
           ++gc;
         }
         uargs.count = gc;
@@ -860,7 +975,8 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
 
 void run_branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
                 __nv_bfloat16* y, const linear::Gate* gate, void* scratch, cudaStream_t stream, int out_cols,
-                const Factors* swiglu_tail = nullptr, __nv_bfloat16* swiglu_out = nullptr) {
+                const Factors* swiglu_tail = nullptr, __nv_bfloat16* swiglu_out = nullptr,
+                const float* sigma_dev = nullptr) {
   const BranchLayout l = plan(factors, rows, cols, input, gate != nullptr, out_cols);
   if (l.mid_cols == 0) return;
   if (!scratch) throw std::runtime_error("lora branch: scratch buffer is null");
@@ -870,7 +986,8 @@ void run_branch(std::span<const Factors> factors, linear::Input input, const __n
 
   auto* base = static_cast<std::byte*>(scratch);
   if (l.fast_tc) {
-    run_branch_fast(factors, input, x, rows, cols, y, gate, l, reinterpret_cast<__nv_bfloat16*>(base), stream);
+    run_branch_fast(factors, input, x, rows, cols, y, gate, l, reinterpret_cast<__nv_bfloat16*>(base), stream, {},
+                    sigma_dev);
     return;
   }
 
@@ -904,11 +1021,13 @@ void run_branch(std::span<const Factors> factors, linear::Input input, const __n
       if (!is_active(f)) continue;
       if (&f == swiglu_tail) {
         const std::size_t at = std::size_t(r0) * ldy;
-        apply_kron(f, in, m, cols, y + at, ldy, true, mid, blas_ws, stream, swiglu_out + at / 2);
+        apply_kron(f, in, m, cols, y + at, ldy, true, mid, blas_ws, stream, swiglu_out + at / 2, sigma_dev);
       } else if (l.need_delta) {
-        apply_factor(f, in, m, cols, delta, ldy, (l.any_sliced || !first) ? 1.f : 0.f, mid, blas_ws, stream);
+        apply_factor(f, in, m, cols, delta, ldy, (l.any_sliced || !first) ? 1.f : 0.f, mid, blas_ws, stream,
+                     sigma_dev);
       } else {
-        apply_factor(f, in, m, cols, y + std::size_t(r0) * std::size_t(ldy), ldy, 1.f, mid, blas_ws, stream);
+        apply_factor(f, in, m, cols, y + std::size_t(r0) * std::size_t(ldy), ldy, 1.f, mid, blas_ws, stream,
+                     sigma_dev);
       }
       first = false;
     }
@@ -951,6 +1070,12 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
 
 }
 
+void set_sigma(float* dst, float val, cudaStream_t stream) {
+  if (!dst) return;
+  set_sigma_kernel<<<1, 1, 0, stream>>>(dst, val);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int cols, linear::Input input,
                                  bool gated, int out_cols) {
   const BranchLayout l = plan(factors, rows, cols, input, gated, out_cols);
@@ -981,7 +1106,7 @@ std::size_t down_packed_bytes(std::span<const Factors> factors, int rows) {
 }
 
 void branch_down_packed(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
-                        __nv_bfloat16* mid, cudaStream_t stream) {
+                        __nv_bfloat16* mid, cudaStream_t stream, const float* sigma_dev) {
   if (rows <= 0) return;
   int out_rows = 0;
   for (const Factors& f : factors) {
@@ -999,11 +1124,13 @@ void branch_down_packed(std::span<const Factors> factors, const __nv_bfloat16* x
   }
   DownArgs dargs{};
   dargs.x = x;
+  dargs.sigma_dev = sigma_dev;
   dargs.count = count;
   dargs.M = rows;
   dargs.K = cols;
   dargs.R_tot = r_tot;
   dargs.packed_mid = true;
+  dargs.zero_inactive = false;
   int r_off = 0;
   for (int i = 0; i < count; ++i) {
     dargs.a[i] = batch[i]->lora.a;
@@ -1011,6 +1138,8 @@ void branch_down_packed(std::span<const Factors> factors, const __nv_bfloat16* x
     dargs.scale[i] = (count > 1) ? batch[i]->scale : 1.f;
     dargs.rank[i] = batch[i]->lora.rank;
     dargs.r_off[i] = r_off;
+    dargs.sigma_lo[i] = batch[i]->sigma.lo;
+    dargs.sigma_hi[i] = batch[i]->sigma.hi;
     r_off += batch[i]->lora.rank;
   }
   for (int i = count; i < k_max_batched_factors; ++i) dargs.r_off[i] = r_tot;
@@ -1018,7 +1147,7 @@ void branch_down_packed(std::span<const Factors> factors, const __nv_bfloat16* x
 }
 
 void branch_up_slices(std::span<const Factors> factors, const __nv_bfloat16* mid, int row_begin, int rows, int width,
-                      std::span<const BranchSlice> slices, cudaStream_t stream) {
+                      std::span<const BranchSlice> slices, cudaStream_t stream, const float* sigma_dev) {
   if (rows <= 0 || slices.empty()) return;
   if (!mid || !kernels::is_aligned16(mid) || row_begin < 0 || width <= 0 || width % 8)
     throw std::invalid_argument("lora branch_up_slices: invalid projection arguments");
@@ -1040,6 +1169,7 @@ void branch_up_slices(std::span<const Factors> factors, const __nv_bfloat16* mid
       throw std::invalid_argument("lora branch_up_slices: invalid output slice");
   UpArgs uargs{};
   uargs.mid = mid + std::size_t(row_begin) * std::size_t(r_tot);
+  uargs.sigma_dev = sigma_dev;
   uargs.M = rows;
   uargs.N = width;
   uargs.R_tot = r_tot;
@@ -1051,6 +1181,8 @@ void branch_up_slices(std::span<const Factors> factors, const __nv_bfloat16* mid
   for (int k = 0; k < count; ++k) {
     uargs.rank[k] = batch[k]->lora.rank;
     uargs.r_off[k] = r_off;
+    uargs.sigma_lo[k] = batch[k]->sigma.lo;
+    uargs.sigma_hi[k] = batch[k]->sigma.hi;
     r_off += batch[k]->lora.rank;
   }
   const bool pdl_on = device_supports_pdl();
@@ -1064,7 +1196,7 @@ void branch_up_slices(std::span<const Factors> factors, const __nv_bfloat16* mid
 }
 
 void branch_slices(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols, int width,
-                   std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream) {
+                   std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream, const float* sigma_dev) {
   if (rows <= 0 || slices.empty()) return;
   int out_rows = 0;
   for (const Factors& f : factors) {
@@ -1087,7 +1219,7 @@ void branch_slices(std::span<const Factors> factors, const __nv_bfloat16* x, int
   const std::span<const Factors> plane_span(planes, std::size_t(count));
   const BranchLayout l = plan(plane_span, rows, cols, linear::Input::plain, false, width);
   run_branch_fast(plane_span, linear::Input::plain, x, rows, cols, nullptr, nullptr, l,
-                  static_cast<__nv_bfloat16*>(scratch), stream, slices);
+                  static_cast<__nv_bfloat16*>(scratch), stream, slices, sigma_dev);
 }
 
 std::size_t down_scratch_bytes(std::span<const Factors> factors, int rows) {
@@ -1097,7 +1229,8 @@ std::size_t down_scratch_bytes(std::span<const Factors> factors, int rows) {
 }
 
 int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
-                void* scratch, linear::SwiGLUBranch* out, int max_out, cudaStream_t stream) {
+                void* scratch, linear::SwiGLUBranch* out, int max_out, cudaStream_t stream,
+                const float* sigma_dev) {
   if (factors.empty() || rows <= 0) return 0;
   const std::size_t total_mid = mid_bytes_for(factors, rows);
   if (total_mid == 0) return 0;
@@ -1106,9 +1239,11 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
 
   DownArgs dargs{};
   dargs.x = x;
+  dargs.sigma_dev = sigma_dev;
   dargs.M = rows;
   dargs.K = cols;
   dargs.packed_mid = false;
+  dargs.zero_inactive = true;
   bool fast_down = (cols > 0 && cols % 8 == 0);
   std::size_t off = 0;
   int count = 0, r_tot = 0;
@@ -1129,6 +1264,8 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
       dargs.scale[count] = f.scale;
       dargs.rank[count] = f.lora.rank;
       dargs.r_off[count] = r_tot;
+      dargs.sigma_lo[count] = f.sigma.lo;
+      dargs.sigma_hi[count] = f.sigma.hi;
       r_tot += f.lora.rank;
     } else {
       fast_down = false;
@@ -1146,32 +1283,37 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
   int idx = 0;
   for (const Factors& f : factors) {
     if (f.kind != AdapterKind::lora || f.lora.rank <= 0 || f.scale == 0.f) continue;
-    detail::bf16_gemm(x, f.lora.a, const_cast<__nv_bfloat16*>(out[idx].mid), rows, f.lora.rank, cols, cols, f.lora.rank,
+    auto* mid = const_cast<__nv_bfloat16*>(out[idx].mid);
+    detail::bf16_gemm(x, f.lora.a, mid, rows, f.lora.rank, cols, cols, f.lora.rank,
                       f.scale, 0.f, blas_ws, detail::k_blas_ws_bytes, stream);
+    mask_inactive_bf16(mid, std::size_t(rows) * f.lora.rank, sigma_dev, f.sigma, stream);
     ++idx;
   }
   return count;
 }
 
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
-            __nv_bfloat16* y, void* scratch, cudaStream_t stream, int out_cols) {
-  run_branch(factors, input, x, rows, cols, y, nullptr, scratch, stream, out_cols);
+            __nv_bfloat16* y, void* scratch, cudaStream_t stream, int out_cols, const float* sigma_dev) {
+  run_branch(factors, input, x, rows, cols, y, nullptr, scratch, stream, out_cols, nullptr, nullptr, sigma_dev);
 }
 
 bool try_branch_swiglu(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
-                       __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols) {
+                       __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols,
+                       const float* sigma_dev) {
   const auto tail = std::find_if(factors.rbegin(), factors.rend(), is_active);
   if (tail == factors.rend() || tail->kind != AdapterKind::kron || tail->dora_scale != nullptr ||
       tail->row_offset != 0 || tail->out_rows != out_cols ||
       tail->kron.r1 % 2 != 0 || tail->kron.r2 % k_vec != 0 || rows <= 0)
     return false;
-  run_branch(factors, linear::Input::plain, x, rows, cols, fc1, nullptr, scratch, stream, out_cols, &*tail, out);
+  run_branch(factors, linear::Input::plain, x, rows, cols, fc1, nullptr, scratch, stream, out_cols, &*tail, out,
+             sigma_dev);
   return true;
 }
 
 void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
-                 const linear::Gate& gate, void* scratch, cudaStream_t stream, int out_cols) {
-  run_branch(factors, input, x, rows, cols, nullptr, &gate, scratch, stream, out_cols);
+                 const linear::Gate& gate, void* scratch, cudaStream_t stream, int out_cols,
+                 const float* sigma_dev) {
+  run_branch(factors, input, x, rows, cols, nullptr, &gate, scratch, stream, out_cols, nullptr, nullptr, sigma_dev);
 }
 
 }

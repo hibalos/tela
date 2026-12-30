@@ -1,7 +1,7 @@
 #include "common/test_support.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "core/safetensors.h"
+#include "core/safetensors_cuda.h"
 #include "core/sha256.h"
 
 #include <array>

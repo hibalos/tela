@@ -141,7 +141,7 @@ void test_cli_option_and_saliency_and_store_bytes(const fs::path& dir) {
   const auto it = std::find_if(defs.begin(), defs.end(),
                                [](const tela::engine::OptionDef& d) { return d.key == "plato-key"; });
   require(it != defs.end(), "plato-key registered in option_defs");
-  require(it->kind == tela::engine::OptionKind::model_asset && it->http == tela::engine::HttpPolicy::deny &&
+  require(it->kind == tela::engine::OptionKind::model_asset && it->http == tela::engine::HttpMode::deny &&
               it->model_subdir != nullptr && std::string_view(it->model_subdir) == "plato_keys",
           "plato-key OptionDef metadata");
 

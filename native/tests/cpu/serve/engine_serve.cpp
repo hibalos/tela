@@ -1,3 +1,4 @@
+#include "common/serve_fixture.h"
 #include "common/test_support.h"
 #include "core/check.h"
 #include "core/log.h"
@@ -8,12 +9,12 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "models/h3/options.h"
-#include "render_spec.h"
 #include "serve.h"
-#include "serve/preview.h"
-#include "shots.h"
+#include "serve/http.h"
+#include "serve_cuda.h"
+#include "spec/render_spec.h"
+#include "spec/shots.h"
 
-#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <atomic>
@@ -31,6 +32,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -125,31 +127,249 @@ void assert_openai_error_envelope(int status, const std::string& body, std::stri
 }
 
 std::string raw_tcp_exchange(int port, std::string_view payload) {
-  httplib::Error conn_err = httplib::Error::Success;
-  const auto fd = httplib::detail::create_client_socket(
-      "127.0.0.1", "", port, AF_INET, false, false, nullptr, 5, 0, 5, 0, 5, 0, "", conn_err);
-  require(fd != INVALID_SOCKET, "raw TCP connect failed");
-  struct CloseGuard {
-    socket_t s;
-    ~CloseGuard() noexcept { httplib::detail::close_socket(s); }
-  } guard{fd};
-
-  std::size_t off = 0;
-  while (off < payload.size()) {
-    const int chunk = static_cast<int>(std::min<std::size_t>(payload.size() - off, 65536u));
-    const auto n = ::send(fd, payload.data() + off, chunk, 0);
-    require(n > 0, "raw TCP send failed");
-    off += static_cast<std::size_t>(n);
-  }
-  std::string out;
-  char buf[4096];
-  for (;;) {
-    const auto n = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
-    if (n <= 0) break;
-    out.append(buf, static_cast<std::size_t>(n));
-  }
-  return out;
+  return tela::serve_test::raw_exchange(port, payload, false, 5000);
 }
+
+using TestHeaders = std::vector<std::pair<std::string, std::string>>;
+
+struct TestUploadItem {
+  std::string name;
+  std::string content;
+  std::string filename;
+  std::string content_type;
+};
+using TestUploadItems = std::vector<TestUploadItem>;
+
+struct TestResponse {
+  int status = 0;
+  std::string body;
+  std::vector<tela::serve_test::Header> headers;
+
+  std::string get_header_value(std::string_view name) const {
+    for (const auto& h : headers) {
+      if (tela::serve_test::ascii_ieq(h.name, name)) return h.value;
+    }
+    return {};
+  }
+  bool has_header(std::string_view name) const {
+    for (const auto& h : headers) {
+      if (tela::serve_test::ascii_ieq(h.name, name)) return true;
+    }
+    return false;
+  }
+};
+
+struct TestResponseOpt {
+  std::optional<TestResponse> val;
+  explicit operator bool() const noexcept { return val.has_value(); }
+  const TestResponse* operator->() const { return &*val; }
+  TestResponse* operator->() { return &*val; }
+  const TestResponse& operator*() const { return *val; }
+};
+
+class TestClient {
+ public:
+  TestClient(std::string, int port) : port_(port) {}
+  void set_read_timeout(int sec, int) { timeout_ms_ = std::max(1000, sec * 1000); }
+  void set_connection_timeout(int, int) {}
+
+  static std::vector<tela::serve_test::Header> to_hdrs(const TestHeaders& h) {
+    std::vector<tela::serve_test::Header> out;
+    out.reserve(h.size());
+    for (const auto& [k, v] : h) out.push_back({k, v});
+    return out;
+  }
+
+  static TestResponseOpt wrap(tela::serve_test::ClientResponse r) {
+    return TestResponseOpt{TestResponse{r.status, std::move(r.body), std::move(r.headers)}};
+  }
+
+  TestResponseOpt Get(const std::string& path, const TestHeaders& hdrs = {}) {
+    try {
+      return wrap(tela::serve_test::get(port_, path, to_hdrs(hdrs), timeout_ms_));
+    } catch (...) {
+      return {};
+    }
+  }
+
+  template <class Fn>
+  requires std::invocable<Fn, const char*, size_t>
+  TestResponseOpt Get(const std::string& path, Fn&& receiver) {
+    try {
+      auto sse = tela::serve_test::SseClient::open(port_, path, {}, timeout_ms_);
+      const auto& h = sse.response_head();
+      TestResponse res{h.status, {}, h.headers};
+      while (const auto frame = sse.next_frame(timeout_ms_)) {
+        std::string block;
+        if (!frame->event.empty()) block += "event: " + frame->event + "\n";
+        if (!frame->data.empty()) block += "data: " + frame->data + "\n";
+        block += "\n";
+        if (!receiver(block.data(), block.size())) break;
+      }
+      sse.close();
+      return TestResponseOpt{std::move(res)};
+    } catch (...) {
+      return {};
+    }
+  }
+
+  TestResponseOpt Delete(const std::string& path, const TestHeaders& hdrs = {}) {
+    try {
+      return wrap(tela::serve_test::del(port_, path, to_hdrs(hdrs), timeout_ms_));
+    } catch (...) {
+      return {};
+    }
+  }
+
+  TestResponseOpt Options(const std::string& path, const TestHeaders& hdrs = {}) {
+    try {
+      return wrap(tela::serve_test::options(port_, path, to_hdrs(hdrs), timeout_ms_));
+    } catch (...) {
+      return {};
+    }
+  }
+
+  TestResponseOpt Post(const std::string& path, const std::string& body, const std::string& content_type) {
+    return Post(path, TestHeaders{}, body, content_type);
+  }
+
+  TestResponseOpt Post(const std::string& path, const TestHeaders& hdrs, const std::string& body,
+                       const std::string& content_type) {
+    try {
+      return wrap(tela::serve_test::post(port_, path, body, content_type, to_hdrs(hdrs), timeout_ms_));
+    } catch (...) {
+      return {};
+    }
+  }
+
+  TestResponseOpt Post(const std::string& path, const TestUploadItems& items) {
+    return Post(path, TestHeaders{}, items);
+  }
+
+  TestResponseOpt Post(const std::string& path, const TestHeaders& hdrs, const TestUploadItems& items) {
+    std::vector<tela::serve_test::MultipartPart> parts;
+    parts.reserve(items.size());
+    for (const auto& it : items) {
+      parts.push_back({it.name, it.filename, it.content_type, it.content});
+    }
+    try {
+      return wrap(tela::serve_test::post_multipart(port_, path, parts, to_hdrs(hdrs), timeout_ms_));
+    } catch (...) {
+      return {};
+    }
+  }
+
+ private:
+  int port_ = 0;
+  int timeout_ms_ = 10000;
+};
+
+struct TestBackendConfig {
+  std::function<cli::RenderResult(const cli::RenderSpec&, const serve::ProgressFn&)> render;
+  std::function<cli::RenderResult(const cli::RenderSpec&, const serve::ProgressFn&, const serve::PreviewFn&)>
+      render_with_preview;
+  std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
+  std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
+  std::function<void()> cancel;
+  std::function<nlohmann::json()> list_models;
+  std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
+  std::function<const engine::Family*(std::string_view)> resolve_family;
+  std::function<void(std::span<const fs::path>, const fs::path&, std::string_view)> concat_clips;
+  std::string gpu_name = "CUDA GPU";
+  std::string default_model = "tela";
+  fs::path models_dir;
+  std::vector<parse::ModelRoot> model_roots;
+  fs::path work_dir;
+  std::string api_key;
+  std::string cors_origin;
+  std::string log_format = "text";
+  int job_ttl_s = 3600;
+  std::size_t max_work_mb = 0;
+  std::size_t max_body_mb = 256;
+  std::size_t max_video_jobs = cli::k_max_video_jobs;
+  std::size_t max_image_artifacts = cli::k_max_image_artifacts;
+  bool allow_local_paths = false;
+  bool allow_legacy_render = false;
+  bool preload_codecs = true;
+  bool strict_fastpath = false;
+  bool initially_ready = true;
+  bool start_free = false;
+  std::int64_t idle_unload_ms = 0;
+};
+
+class TestServer {
+ public:
+  TestServer(TestBackendConfig cfg, std::string host = "127.0.0.1", int port = 0, int = 32) {
+    serve::RenderBackend b;
+    b.gpu_name = std::move(cfg.gpu_name);
+    b.default_model = std::move(cfg.default_model);
+    b.models_dir = std::move(cfg.models_dir);
+    b.model_roots = std::move(cfg.model_roots);
+    b.log_format = cfg.log_format;
+    b.preload_codecs = cfg.preload_codecs;
+    b.strict_fastpath = cfg.strict_fastpath;
+    b.list_models = std::move(cfg.list_models);
+    b.resolve_spec = std::move(cfg.resolve_spec);
+    b.resolve_family = std::move(cfg.resolve_family);
+    b.concat_clips = std::move(cfg.concat_clips);
+    b.cancel_hook = std::move(cfg.cancel);
+    if (cfg.vram_mb) {
+      b.vram_info = [fn = std::move(cfg.vram_mb)]() -> serve::VramInfo {
+        const auto [f, t] = fn();
+        return {f, t};
+      };
+    }
+    if (cfg.free_vram) {
+      b.free_vram = [fn = std::move(cfg.free_vram)]() -> serve::VramInfo {
+        const auto [f, t] = fn();
+        return {f, t};
+      };
+    }
+    if (cfg.render_with_preview) {
+      b.render = [fn = std::move(cfg.render_with_preview)](const cli::RenderSpec& spec,
+                                                           const serve::RenderContext& ctx) {
+        return fn(spec, ctx.on_progress, ctx.on_preview);
+      };
+    } else if (cfg.render) {
+      b.render = [fn = std::move(cfg.render)](const cli::RenderSpec& spec, const serve::RenderContext& ctx) {
+        return fn(spec, ctx.on_progress);
+      };
+    }
+
+    serve::ServerOptions opts;
+    opts.host = std::move(host);
+    opts.port = port;
+    opts.work_dir = std::move(cfg.work_dir);
+    opts.api_key = std::move(cfg.api_key);
+    opts.cors_origin = std::move(cfg.cors_origin);
+    opts.log_format = std::move(cfg.log_format);
+    opts.job_ttl_s = cfg.job_ttl_s;
+    opts.max_work_mb = cfg.max_work_mb;
+    opts.max_body_mb = cfg.max_body_mb;
+    opts.max_video_jobs = cfg.max_video_jobs;
+    opts.max_image_artifacts = cfg.max_image_artifacts;
+    opts.allow_local_paths = cfg.allow_local_paths;
+    opts.allow_legacy_render = cfg.allow_legacy_render;
+    opts.start_free = cfg.start_free;
+    opts.initially_ready = cfg.initially_ready;
+    opts.idle_unload_ms = cfg.idle_unload_ms;
+    srv_ = std::make_unique<serve::Server>(std::move(b), std::move(opts));
+  }
+
+  int port() const noexcept { return srv_->port(); }
+  serve::ServerStats stats() const noexcept { return srv_->stats(); }
+  void start() { srv_->start(); }
+  void stop() noexcept { srv_->stop(); }
+  void set_ready(bool r) noexcept { srv_->set_ready(r); }
+  void set_default_model(std::string m) { srv_->set_default_model(std::move(m)); }
+  void set_draining(bool d) noexcept {
+    if (d) (void)srv_->start_drain();
+    else (void)srv_->resume();
+  }
+
+ private:
+  std::unique_ptr<serve::Server> srv_;
+};
 
 std::size_t count_dir_files(const fs::path& dir) {
   std::error_code ec;
@@ -168,9 +388,9 @@ void test_option_schema_completeness() {
     require(!def.key.empty(), "engine OptionDef key non-empty");
     require(seen.insert(def.key).second, "duplicate engine OptionDef key: " + std::string(def.key));
     if (def.kind == engine::OptionKind::host_path)
-      require(def.http == engine::HttpPolicy::deny, "host_path must deny HTTP: " + std::string(def.key));
+      require(def.http == engine::HttpMode::deny, "host_path must deny HTTP: " + std::string(def.key));
     if (def.kind == engine::OptionKind::media_input)
-      require(def.http == engine::HttpPolicy::upload_only, "media_input must be upload_only: " + std::string(def.key));
+      require(def.http == engine::HttpMode::upload_only, "media_input must be upload_only: " + std::string(def.key));
   }
 
   for (const engine::Family& fam : engine::families()) {
@@ -180,9 +400,9 @@ void test_option_schema_completeness() {
       require(!def.key.empty(), "family OptionDef key non-empty");
       require(fam_seen.insert(def.key).second, "duplicate OptionDef key across engine/family: " + std::string(def.key));
       if (def.kind == engine::OptionKind::host_path)
-        require(def.http == engine::HttpPolicy::deny, "family host_path must deny HTTP: " + std::string(def.key));
+        require(def.http == engine::HttpMode::deny, "family host_path must deny HTTP: " + std::string(def.key));
       if (def.kind == engine::OptionKind::media_input)
-        require(def.http == engine::HttpPolicy::upload_only,
+        require(def.http == engine::HttpMode::upload_only,
                 "family media_input must be upload_only: " + std::string(def.key));
     }
     if (std::string_view(fam.name) == "h3") {
@@ -202,7 +422,7 @@ void test_option_schema_completeness() {
   check::write_text(presets_dir / "default.txt",
               "checkpoint=default_h3.safetensors\nlora=pika_default.safetensors:1\nspark=on\n");
 
-  cli::ServeOptionPolicy p1;
+  cli::ServeOptionConfig p1;
   cli::partition_startup_options({}, p1, presets_dir / "default.txt");
   p1.startup_checkpoint = "/m/default_h3.safetensors";
   p1.startup_family = "h3";
@@ -213,7 +433,7 @@ void test_option_schema_completeness() {
   require(has(eff1, "lora=pika_default.safetensors:1") && has(eff1, "spark=on"),
           "P0-1: partition_startup_options preserves default.txt lora and spark");
 
-  cli::ServeOptionPolicy p2;
+  cli::ServeOptionConfig p2;
   const std::vector<std::string> lora_override = {
       "checkpoint=/m/a.safetensors",
       "lora=none",
@@ -229,7 +449,7 @@ void test_option_schema_completeness() {
               parsed_eff2.loras[0].strength == 0.8f,
           "P0-2: --lora none --lora X preserves X after build_effective_options");
 
-  cli::ServeOptionPolicy p3;
+  cli::ServeOptionConfig p3;
   const std::vector<std::string> iso_opts = {
       "checkpoint=/models/a_h3.safetensors",
       "vram-budget=12gb",
@@ -250,7 +470,7 @@ void test_option_schema_completeness() {
 void test_canvas_upload_suffix() {
   const TempDir tmp("tela_canvas_suffix");
   cli::ScopedTempFiles temps;
-  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+  const cli::MediaResolver resolver{cli::SpecMode::http_upload, tmp.dir, &temps};
   const std::string uri = "data:application/x-safetensors;base64,YQ==";
   for (const char* filename : {"clip.safetensors", "clip.SAFETENSORS"})
     require(fs::path(resolver.materialize_upload("canvas", "a", filename, "application/octet-stream")).extension() ==
@@ -277,9 +497,9 @@ void test_canvas_upload_preflight() {
   std::ifstream file(path, std::ios::binary);
   const std::string payload((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
   std::atomic<int> renders{0};
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.work_dir = tmp.dir / "work";
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     ++renders;
     const fs::path uploaded = cli::find_option_value(spec.options, "canvas");
     require(uploaded.extension() == ".safetensors" && read_as<float>(Safetensors(uploaded), "video") == values,
@@ -287,10 +507,10 @@ void test_canvas_upload_preflight() {
     check::write_text(spec.out, "image");
     return {.out = spec.out};
   };
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+  TestServer server(std::move(backend), "127.0.0.1", 0);
   server.start();
-  httplib::Client client("127.0.0.1", server.port());
-  const httplib::UploadFormDataItems parts{{"prompt", "edit", {}, {}}, {"image", "rgb", "ref.png", "image/png"},
+  TestClient client("127.0.0.1", server.port());
+  const TestUploadItems parts{{"prompt", "edit", {}, {}}, {"image", "rgb", "ref.png", "image/png"},
                                             {"canvas", payload, "clip.SAFETENSORS", "application/octet-stream"}};
   const auto multipart = client.Post("/v1/images/edits", parts);
   require(multipart && multipart->status == 200, "multipart canvas reaches the backend");
@@ -322,27 +542,27 @@ void test_openai_error_envelope_and_wire_http() {
   write_stub_safetensors(diff_dir / "unrelated_flux.safetensors", {"flux_double_blocks.0.weight"});
 
   const std::string bad_cors_err = check::error_of([&] {
-    cli::RenderBackend bad;
+    TestBackendConfig bad;
     bad.cors_origin = "https://ok.example\r\nX-Injected: 1";
-    cli::HttpServer srv(std::move(bad), "127.0.0.1", 0);
+    TestServer srv(std::move(bad), "127.0.0.1", 0);
   });
   require(!bad_cors_err.empty(), "CRLF in cors_origin rejected at construction");
 
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.models_dir = tmp.dir / "models";
   backend.default_model = "minimax-h3-ref2va-int4.safetensors";
   backend.work_dir = tmp.dir / "work";
   backend.cors_origin = "https://app.example.com";
   backend.max_body_mb = 1;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     check::write_text(spec.out, fake_png);
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client cli_http("127.0.0.1", server.port());
+  TestClient cli_http("127.0.0.1", server.port());
 
   const auto m1 = cli_http.Get("/v1/models");
   const auto m2 = cli_http.Get("/v1/models");
@@ -367,11 +587,11 @@ void test_openai_error_envelope_and_wire_http() {
           "GET /v1/images/generations returns 405 Allow: POST");
   assert_openai_error_envelope(405, m405->body, "invalid_request_error", "405");
 
-  const auto opt = cli_http.Options("/v1/images/generations", httplib::Headers{{"Origin", "https://app.example.com"}});
+  const auto opt = cli_http.Options("/v1/images/generations", TestHeaders{{"Origin", "https://app.example.com"}});
   require(opt && opt->status == 204 && opt->get_header_value("Access-Control-Allow-Origin") == "https://app.example.com",
           "OPTIONS returns 204 with CORS headers");
 
-  const auto echoed = cli_http.Get("/health", httplib::Headers{{"X-Request-Id", "req_custom_42"}});
+  const auto echoed = cli_http.Get("/health", TestHeaders{{"X-Request-Id", "req_custom_42"}});
   require(echoed && echoed->status == 200 && echoed->get_header_value("X-Request-Id") == "req_custom_42",
           "X-Request-Id echoed");
   const auto auto_id = cli_http.Get("/health");
@@ -393,13 +613,20 @@ void test_openai_error_envelope_and_wire_http() {
   require(chunked_raw.find("HTTP/1.1 200") == 0, "Transfer-Encoding: chunked accepted with 200");
 
   const std::string body_100 = R"({"prompt":"expect continue","size":"64x64"})";
-  const std::string expect_req =
+  const std::string expect_head =
       "POST /v1/images/generations HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
       "Expect: 100-continue\r\nContent-Length: " +
-      std::to_string(body_100.size()) + "\r\nConnection: close\r\n\r\n" + body_100;
-  const std::string expect_raw = raw_tcp_exchange(server.port(), expect_req);
-  require(expect_raw.find("100 Continue") != std::string::npos && expect_raw.find("200 OK") != std::string::npos,
-          "Expect: 100-continue emits 100 Continue then 200 OK");
+      std::to_string(body_100.size()) + "\r\nConnection: close\r\n\r\n";
+  {
+    auto sock = tela::serve_test::OwnedSocket::connect(server.port(), 5000);
+    require(tela::serve_test::send_all(sock.get(), expect_head, 5000), "send Expect headers");
+    std::string carry;
+    const std::string cont = tela::serve_test::recv_until(sock.get(), "\r\n\r\n", 5000, &carry);
+    require(cont.find("100 Continue") != std::string::npos, "Expect: 100-continue emits 100 Continue");
+    require(tela::serve_test::send_all(sock.get(), body_100, 5000), "send body after 100 Continue");
+    const auto final_resp = tela::serve_test::read_response(sock.get(), carry, 5000);
+    require(final_resp.status == 200, "Expect: 100-continue then emits 200 OK");
+  }
 
   const std::string big_body = R"({"prompt":")" + std::string((1u << 20) + 4096, 'a') + R"("})";
   const auto r413 = cli_http.Post("/v1/images/generations", big_body, "application/json");
@@ -422,12 +649,12 @@ void test_openai_images_generations_and_edits() {
   std::atomic<int> render_calls{0};
 
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.models_dir = tmp.dir / "models";
   backend.default_model = "minimax-h3-img.safetensors";
   backend.work_dir = tmp.dir / "work";
   backend.max_image_artifacts = 3;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     render_calls.fetch_add(1, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lk(cap_mu);
@@ -446,9 +673,9 @@ void test_openai_images_generations_and_edits() {
                              spec.width > 0 ? spec.width : 128, spec.height > 0 ? spec.height : 128, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client cli_http("127.0.0.1", server.port());
+  TestClient cli_http("127.0.0.1", server.port());
 
   for (const auto& [fmt, ctype, ext] : std::vector<std::tuple<std::string, std::string, std::string>>{
            {"png", "image/png", ".png"}, {"jpeg", "image/jpeg", ".jpg"}, {"webp", "image/webp", ".webp"}}) {
@@ -462,7 +689,7 @@ void test_openai_images_generations_and_edits() {
                                  .dump();
     const auto r = cli_http.Post(
         "/v1/images/generations",
-        httplib::Headers{{"X-Forwarded-Proto", "https"}, {"Host", "api.example.com"}},
+        TestHeaders{{"X-Forwarded-Proto", "https"}, {"Host", "api.example.com"}},
         body, "application/json");
     require(r && r->status == 200, "images/generations 200 for " + fmt);
     const auto j = nlohmann::json::parse(r->body);
@@ -500,9 +727,9 @@ void test_openai_images_generations_and_edits() {
   require(bad_fmt && bad_fmt->status == 400 && nlohmann::json::parse(bad_fmt->body)["error"]["param"] == "output_format",
           "invalid output_format rejected with 400");
 
-  const auto bad_stream = cli_http.Post("/v1/images/generations", R"({"prompt":"x","stream":true})", "application/json");
+  const auto bad_stream = cli_http.Post("/v1/images/generations", R"({"prompt":"x","stream":"yes"})", "application/json");
   require(bad_stream && bad_stream->status == 400 && nlohmann::json::parse(bad_stream->body)["error"]["param"] == "stream",
-          "stream=true rejected with 400");
+          "non-boolean stream rejected with 400");
 
   const int before_unknown = render_calls.load();
   const auto unk_model = cli_http.Post("/v1/images/generations", R"({"prompt":"x","model":"no-such-ckpt"})", "application/json");
@@ -593,13 +820,13 @@ void test_openai_videos_contract() {
   const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.models_dir = tmp.dir / "models";
   backend.default_model = "minimax-h3-ref2va-int4.safetensors";
   backend.work_dir = tmp.dir / "work";
   backend.job_ttl_s = 1800;
   backend.max_video_jobs = 8;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn& on_progress) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(gate_mu);
       rendered_prompts.push_back(spec.prompt);
@@ -621,9 +848,9 @@ void test_openai_videos_contract() {
                              spec.height > 0 ? spec.height : 1280, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client cli_http("127.0.0.1", server.port());
+  TestClient cli_http("127.0.0.1", server.port());
 
   const auto sync_400 = cli_http.Post("/v1/videos", R"({"prompt":"bad","denoise":0.5})", "application/json");
   require(sync_400 && sync_400->status == 400, "invalid inpaint options return synchronous 400 before queueing");
@@ -643,8 +870,8 @@ void test_openai_videos_contract() {
   require(j1["remixed_from_video_id"].is_null(), "remixed_from_video_id present as null");
   const std::string id1 = j1["id"].get<std::string>();
 
-  const auto wait_video_status = [](httplib::Client& client, const std::string& id, std::string_view want,
-                                    const httplib::Headers& hdrs = {}) -> nlohmann::json {
+  const auto wait_video_status = [](TestClient& client, const std::string& id, std::string_view want,
+                                    const TestHeaders& hdrs = {}) -> nlohmann::json {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     nlohmann::json last;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -752,17 +979,17 @@ void test_http_smuggling_fail_closed() {
   fs::create_directories(work_dir);
 
   std::atomic<int> backend_calls{0};
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "minimax-h3.safetensors";
   backend.work_dir = work_dir;
-  backend.render = [&](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec&, const serve::ProgressFn&) -> cli::RenderResult {
     backend_calls.fetch_add(1, std::memory_order_relaxed);
     return {};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client cli_http("127.0.0.1", server.port());
+  TestClient cli_http("127.0.0.1", server.port());
 
   const std::vector<std::string> payloads = {
       R"({"prompt":"x","preset":"/etc/passwd"})",
@@ -807,21 +1034,21 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   TempDir tmp("tela_prod_tsan");
   const std::string payload_mp4(128u << 10, 'M');
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "default_h3.safetensors";
   backend.work_dir = tmp.dir / "work";
   backend.api_key = "sk-tela-secret-key-123";
   backend.initially_ready = false;
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{8192, 24576}; };
   backend.free_vram = [] { return std::pair<std::uint64_t, std::uint64_t>{16384, 24576}; };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     check::write_text(spec.out, payload_mp4);
     return cli::RenderResult{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.2, 0.1, false, 24, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 16);
   server.start();
-  httplib::Client cli_http("127.0.0.1", server.port());
+  TestClient cli_http("127.0.0.1", server.port());
 
   const auto livez = cli_http.Get("/livez");
   const auto readyz_0 = cli_http.Get("/readyz");
@@ -845,7 +1072,7 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   const auto readyz_1 = cli_http.Get("/readyz");
   require(readyz_1 && readyz_1->status == 200, "/readyz flips to 200 once ready");
 
-  const httplib::Headers auth{{"Authorization", "Bearer sk-tela-secret-key-123"}};
+  const TestHeaders auth{{"Authorization", "Bearer sk-tela-secret-key-123"}};
   const auto created = cli_http.Post("/v1/videos", auth, R"({"prompt":"toctou","frames":24})", "application/json");
   require(created && created->status == 202, "authenticated POST /v1/videos returns 202");
   const std::string vid = nlohmann::json::parse(created->body)["id"].get<std::string>();
@@ -871,7 +1098,7 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   std::vector<std::thread> threads;
   for (int i = 0; i < k_readers; ++i) {
     threads.emplace_back([&] {
-      httplib::Client c("127.0.0.1", server.port());
+      TestClient c("127.0.0.1", server.port());
       gate.arrive_and_wait();
       const auto r = c.Get("/v1/videos/" + vid + "/content", auth);
       if (r && r->status == 200) {
@@ -883,7 +1110,7 @@ void test_prod_lifecycle_and_tsan_concurrency() {
     });
   }
   threads.emplace_back([&] {
-    httplib::Client c("127.0.0.1", server.port());
+    TestClient c("127.0.0.1", server.port());
     gate.arrive_and_wait();
     std::this_thread::yield();
     const auto del = c.Delete("/v1/videos/" + vid, auth);
@@ -936,19 +1163,19 @@ void test_video_job_failure_logging() {
   TempDir tmp("serve_video_err_log");
   auto run_mode = [&](std::string log_fmt) {
     return check::capture_stderr(tmp.dir / ("err_" + log_fmt + ".log"), [&] {
-      cli::RenderBackend backend;
+      TestBackendConfig backend;
       backend.work_dir = tmp.dir / ("work_" + log_fmt);
       backend.log_format = log_fmt;
       backend.initially_ready = true;
       std::promise<void> render_invoked;
       auto render_future = render_invoked.get_future();
-      backend.render = [&render_invoked](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+      backend.render = [&render_invoked](const cli::RenderSpec&, const serve::ProgressFn&) -> cli::RenderResult {
         render_invoked.set_value();
         throw std::runtime_error("boom_gpu_oom");
       };
-      cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+      TestServer server(std::move(backend), "127.0.0.1", 0);
       server.start();
-      httplib::Client c("127.0.0.1", server.port());
+      TestClient c("127.0.0.1", server.port());
       const auto post = c.Post("/v1/videos", R"({"prompt":"boom"})", "application/json");
       require(post && post->status == 202, "enqueue failing video job");
       const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
@@ -1025,18 +1252,18 @@ void test_serve_json_log_sink_and_lifecycle() {
   {
     const std::string raw = check::capture_stderr(tmp.dir / "legacy_render.log", [&] {
       const auto sink = cli::install_serve_log_sink("json");
-      cli::RenderBackend backend;
+      TestBackendConfig backend;
       backend.work_dir = tmp.dir / "work_legacy";
       backend.allow_legacy_render = true;
       backend.log_format = "json";
       backend.initially_ready = true;
-      backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+      backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
         check::write_text(spec.out, "PNG");
         return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
       };
-      cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+      TestServer server(std::move(backend), "127.0.0.1", 0);
       server.start();
-      httplib::Client c("127.0.0.1", server.port());
+      TestClient c("127.0.0.1", server.port());
       const fs::path legacy_out = tmp.dir / "legacy_out.png";
       const std::string body = nlohmann::json{{"prompt", "hi"}, {"out", legacy_out.string()}}.dump();
       const auto r = c.Post("/render", body, "application/json");
@@ -1057,16 +1284,16 @@ void test_serve_json_log_sink_and_lifecycle() {
   {
     const std::string err_payload = "oom\"\n{\"injected\":true}\r\t\x01tail";
     const std::string raw = check::capture_stderr(tmp.dir / "video_inj.log", [&] {
-      cli::RenderBackend backend;
+      TestBackendConfig backend;
       backend.work_dir = tmp.dir / "work_inj";
       backend.log_format = "json";
       backend.initially_ready = true;
-      backend.render = [&err_payload](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+      backend.render = [&err_payload](const cli::RenderSpec&, const serve::ProgressFn&) -> cli::RenderResult {
         throw std::runtime_error(err_payload);
       };
-      cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+      TestServer server(std::move(backend), "127.0.0.1", 0);
       server.start();
-      httplib::Client c("127.0.0.1", server.port());
+      TestClient c("127.0.0.1", server.port());
       const auto post = c.Post("/v1/videos", R"({"prompt":"boom"})", "application/json");
       require(post && post->status == 202, "enqueue injected failure video job");
       const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
@@ -1184,7 +1411,7 @@ void test_spectral_http_policy() {
     return false;
   };
   const engine::OptionDef* def = engine::find_option("spectral", nullptr);
-  require(def != nullptr && def->kind == engine::OptionKind::flag && def->http == engine::HttpPolicy::allow,
+  require(def != nullptr && def->kind == engine::OptionKind::flag && def->http == engine::HttpMode::allow,
           "spectral is a flag option allowed over HTTP");
   require(!in_family("spectral"), "spectral lives in the engine table, not the h3 family table");
   for (const std::string_view key : {"spectral-trace", "spectral-delta", "spectral-min-scale", "spectral-schedule", "spectral-calib"})
@@ -1198,7 +1425,7 @@ void test_spectral_http_policy() {
                                      nlohmann::json{{"prompt", "p"}, {"spectral", "speed"}},
                                      nlohmann::json{{"prompt", "p"}, {"spectral", "speed:0.65@0,1.0@2"}}}) {
     cli::RenderSpec sp;
-    cli::parse_spec_json(body, sp, cli::SpecPolicy::http_upload, h3_fam);
+    cli::parse_spec_json(body, sp, cli::SpecMode::http_upload, h3_fam);
     cli::preflight_validate_options(sp.options, h3_fam, &tela_video);
   }
   const std::vector<std::string> valid = {"spectral=on:30x54@0,38x68@1"};
@@ -1220,7 +1447,7 @@ void test_spectral_http_policy() {
 void test_extend_media_modifiers() {
   const TempDir tmp("tela_extend_modifiers");
   cli::ScopedTempFiles temps;
-  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+  const cli::MediaResolver resolver{cli::SpecMode::http_upload, tmp.dir, &temps};
 
   const std::string bare = "prev.mp4";
   auto [base, suffix] = cli::split_media_option_modifiers(bare, "extend");
@@ -1254,7 +1481,7 @@ void test_extend_media_modifiers() {
   bool local_rejected = false;
   try {
     cli::RenderSpec local_spec;
-    cli::apply_spec_field(local_spec, "extend", "/etc/passwd:39:at=0:soft", cli::SpecPolicy::http_upload, nullptr,
+    cli::apply_spec_field(local_spec, "extend", "/etc/passwd:39:at=0:soft", cli::SpecMode::http_upload, nullptr,
                           &resolver);
   } catch (const cli::BadRequest& e) {
     local_rejected = std::string_view(e.what()).find("not allowed over HTTP") != std::string_view::npos;
@@ -1268,7 +1495,7 @@ void test_extend_media_modifiers() {
           "data URI base64 payload is kept intact when --extend modifiers are stripped");
 
   cli::RenderSpec spec;
-  cli::apply_spec_field(spec, "extend", uri, cli::SpecPolicy::http_upload, nullptr, &resolver);
+  cli::apply_spec_field(spec, "extend", uri, cli::SpecMode::http_upload, nullptr, &resolver);
   require(spec.options.size() == 1 && spec.options[0].starts_with("extend="),
           "HTTP --extend upload keeps one option");
   const std::string value = spec.options[0].substr(std::string("extend=").size());
@@ -1279,26 +1506,26 @@ void test_extend_media_modifiers() {
 
 void test_lora_http_option_policy() {
   const engine::OptionDef* def = engine::find_option("lora", nullptr);
-  require(def != nullptr && def->http == engine::HttpPolicy::bare_model_id && def->repeatable,
+  require(def != nullptr && def->http == engine::HttpMode::bare_model_id && def->repeatable,
           "lora is registered over HTTP as a repeatable bare model id, matching serve.md");
 
   const TempDir tmp("tela_lora_http");
   cli::ScopedTempFiles temps;
-  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+  const cli::MediaResolver resolver{cli::SpecMode::http_upload, tmp.dir, &temps};
 
   for (const char* cleared : {"none", "off"}) {
     cli::RenderSpec spec;
-    cli::apply_spec_field(spec, "lora", cleared, cli::SpecPolicy::http_upload, nullptr, &resolver);
+    cli::apply_spec_field(spec, "lora", cleared, cli::SpecMode::http_upload, nullptr, &resolver);
     require(spec.options.size() == 1 && spec.options[0] == std::string("lora=") + cleared,
             std::string("HTTP lora=") + cleared + " clears the startup LoRA stack");
   }
 
   cli::RenderSpec spec;
-  cli::apply_spec_field(spec, "lora", "style_boost.safetensors:0.8:branch", cli::SpecPolicy::http_upload, nullptr,
+  cli::apply_spec_field(spec, "lora", "style_boost.safetensors:0.8:branch", cli::SpecMode::http_upload, nullptr,
                         &resolver);
   require(spec.options.size() == 1 && spec.options[0] == "lora=style_boost.safetensors:0.8:branch",
           "HTTP lora keeps a bare file name plus strength/branch suffixes");
-  cli::apply_spec_field(spec, "lora", "detail_pass.safetensors:0.5:fold", cli::SpecPolicy::http_upload, nullptr,
+  cli::apply_spec_field(spec, "lora", "detail_pass.safetensors:0.5:fold", cli::SpecMode::http_upload, nullptr,
                         &resolver);
   require(spec.options.size() == 2, "HTTP lora is repeatable, so a second entry appends instead of replacing");
 
@@ -1307,7 +1534,7 @@ void test_lora_http_option_policy() {
     bool threw = false;
     try {
       cli::RenderSpec bad_spec;
-      cli::apply_spec_field(bad_spec, "lora", bad, cli::SpecPolicy::http_upload, nullptr, &resolver);
+      cli::apply_spec_field(bad_spec, "lora", bad, cli::SpecMode::http_upload, nullptr, &resolver);
     } catch (const cli::BadRequest& e) {
       threw = e.status == 400 &&
               std::string_view(e.what()).find("bare model identifier") != std::string_view::npos;
@@ -1329,22 +1556,22 @@ void test_structured_refs_inpaint_and_refmods() {
   const bool symlink_created = !symlink_ec;
 
   cli::RenderSpec captured{};
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.models_dir = td.dir;
   backend.default_model = "h3-test";
   backend.api_key = "secret-key-137";
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{20000, 24000}; };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     captured = spec;
     check::write_text(spec.out, "stub-png-bytes");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 1, 16, 16, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 16);
   server.start();
   server.set_ready(true);
-  httplib::Client cli_http("127.0.0.1", server.port());
-  const httplib::Headers auth = {{"Authorization", "Bearer secret-key-137"}};
+  TestClient cli_http("127.0.0.1", server.port());
+  const TestHeaders auth = {{"Authorization", "Bearer secret-key-137"}};
 
   const auto rm_unauth = cli_http.Get("/v1/refmods");
   require(rm_unauth && rm_unauth->status == 401, "GET /v1/refmods returns 401 without Bearer token");
@@ -1446,26 +1673,13 @@ void test_structured_refs_inpaint_and_refmods() {
   server.stop();
 }
 
-socket_t open_sse_and_read_header(int port, const std::string& path) {
-  httplib::Error conn_err = httplib::Error::Success;
-  const auto fd = httplib::detail::create_client_socket(
-      "127.0.0.1", "", port, AF_INET, false, false, nullptr, 5, 0, 5, 0, 5, 0, "", conn_err);
-  require(fd != INVALID_SOCKET, "raw SSE TCP connect failed");
+tela::serve_test::OwnedSocket open_sse_and_read_header(int port, const std::string& path) {
+  auto sock = tela::serve_test::OwnedSocket::connect(port, 5000);
   const std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-  std::size_t off = 0;
-  while (off < req.size()) {
-    const auto n = ::send(fd, req.data() + off, static_cast<int>(req.size() - off), 0);
-    require(n > 0, "raw SSE TCP send failed");
-    off += static_cast<std::size_t>(n);
-  }
-  std::string buf;
-  char tmp[1024];
-  while (buf.find("event:") == std::string::npos) {
-    const auto n = ::recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
-    require(n > 0, "raw SSE closed before initial event arrived: " + buf);
-    buf.append(tmp, static_cast<std::size_t>(n));
-  }
-  return fd;
+  require(tela::serve_test::send_all(sock.get(), req, 5000), "raw SSE TCP send failed");
+  const std::string got = tela::serve_test::recv_until(sock.get(), "event:", 5000);
+  require(got.find("event:") != std::string::npos, "raw SSE closed before initial event arrived: " + got);
+  return sock;
 }
 
 void test_torture_abrupt_sse_disconnects() {
@@ -1475,10 +1689,10 @@ void test_torture_abrupt_sse_disconnects() {
   bool entered = false;
   bool release = false;
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn& on_progress) -> cli::RenderResult {
     if (on_progress) on_progress(25);
     {
       std::unique_lock<std::mutex> lk(mu);
@@ -1490,9 +1704,9 @@ void test_torture_abrupt_sse_disconnects() {
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 32);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 32);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
   const auto post = c.Post("/v1/videos", R"({"prompt":"hold-for-sse","frames":4})", "application/json");
   require(post && post->status == 202, "enqueue video for 40 SSE disconnects");
   const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
@@ -1511,9 +1725,9 @@ void test_torture_abrupt_sse_disconnects() {
     for (int i = 0; i < k_wave; ++i) {
       clients.emplace_back([&] {
         try {
-          const socket_t fd = open_sse_and_read_header(server.port(), "/v1/videos/" + vid + "/events");
+          auto sock = open_sse_and_read_header(server.port(), "/v1/videos/" + vid + "/events");
           wave_gate.arrive_and_wait();
-          httplib::detail::close_socket(fd);
+          sock.close_rst();
         } catch (...) {
           wave_ok.store(false, std::memory_order_relaxed);
           wave_gate.arrive_and_wait();
@@ -1525,7 +1739,7 @@ void test_torture_abrupt_sse_disconnects() {
   }
 
   // While the video job is STILL blocked, /health must respond promptly (pool not starved!).
-  httplib::Client probe("127.0.0.1", server.port());
+  TestClient probe("127.0.0.1", server.port());
   probe.set_read_timeout(5, 0);
   const auto health = probe.Get("/health");
   require(health && health->status == 200, "/health hung after 40 abrupt SSE disconnects (thread pool starved)");
@@ -1538,6 +1752,161 @@ void test_torture_abrupt_sse_disconnects() {
   server.stop();
 }
 
+void test_image_streaming_and_disconnect_cancel() {
+  TempDir tmp("serve_image_stream");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool cancelled = false;
+  int entered = 0, stopped = 0;
+  std::atomic<bool> endless{false};
+  const auto png = std::make_shared<const std::string>("preview");
+
+  TestBackendConfig backend;
+  backend.default_model = "image-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.cancel = [&] {
+    { std::lock_guard<std::mutex> lk(mu); cancelled = true; }
+    cv.notify_all();
+  };
+  backend.render_with_preview = [&](const cli::RenderSpec& spec, const serve::ProgressFn& on_progress,
+                                    const serve::PreviewFn& on_preview) -> cli::RenderResult {
+    if (spec.prompt == "invalid") throw engine::ValidationError("bad \xff path", "size");
+    { std::lock_guard<std::mutex> lk(mu); cancelled = false; ++entered; }
+    cv.notify_all();
+    for (int step = 0; endless || step < 4; ++step) {
+      if (on_preview) on_preview(serve::PreviewFrame{png, step % 4, 4, 8, 8, std::uint64_t(step)});
+      if (on_progress) on_progress(step);
+      std::unique_lock<std::mutex> lk(mu);
+      if (endless) cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return cancelled; });
+      if (cancelled) {
+        ++stopped;
+        cv.notify_all();
+        throw std::runtime_error("cancelled");
+      }
+    }
+    std::ofstream(spec.out, std::ios::binary) << "final";
+    cli::RenderResult r;
+    r.out = spec.out, r.width = 64, r.height = 32;
+    return r;
+  };
+
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  TestClient c("127.0.0.1", server.port());
+  auto events = [](const std::string& body) {
+    std::vector<nlohmann::json> out;
+    for (std::size_t at = 0; (at = body.find("data: ", at)) != std::string::npos;) {
+      const std::size_t end = body.find('\n', at);
+      out.push_back(nlohmann::json::parse(body.substr(at + 6, end - at - 6)));
+      at = end;
+    }
+    return out;
+  };
+
+  const auto all = c.Post("/v1/images/generations", R"({"prompt":"x","stream":true,"partial_images":4})", "application/json");
+  require(all && all->status == 200 && all->get_header_value("Content-Type").starts_with("text/event-stream"),
+          "streamed image answers with an event stream");
+  const auto ev = events(all->body);
+  require(ev.size() == 5, "four partial images and a final one, got " + std::to_string(ev.size()));
+  for (int i = 0; i < 4; ++i)
+    require(ev[i]["type"] == "image_generation.partial_image" && ev[i]["partial_image_index"] == i && ev[i]["step"] == i + 1 &&
+                ev[i]["steps"] == 4 && ev[i]["b64_json"] == base64::encode("preview"),
+            "partial image " + std::to_string(i));
+  require(ev[4]["type"] == "image_generation.completed" && ev[4]["b64_json"] == base64::encode("final") &&
+              ev[4]["size"] == "64x32",
+          "completed event carries the image");
+
+  const auto two = c.Post("/v1/images/generations", R"({"prompt":"x","stream":true,"partial_images":2})", "application/json");
+  require(two && events(two->body).size() == 3, "partial_images limits the previews");
+  const auto none = c.Post("/v1/images/generations", R"({"prompt":"x","stream":true})", "application/json");
+  require(none && events(none->body).size() == 1, "no previews unless asked for");
+  const auto plain = c.Post("/v1/images/generations", R"({"prompt":"x","partial_images":2})", "application/json");
+  require(plain && plain->status == 200 && nlohmann::json::parse(plain->body)["data"][0]["b64_json"] == base64::encode("final"),
+          "without stream the answer is unchanged");
+  for (const auto& [body, param] : {std::pair{R"({"prompt":"x","stream":true,"n":2})", "n"},
+                                    std::pair{R"({"prompt":"x","stream":true,"response_format":"url"})", "response_format"},
+                                    std::pair{R"({"prompt":"x","stream":true,"partial_images":65})", "partial_images"}}) {
+    const auto r = c.Post("/v1/images/generations", body, "application/json");
+    require(r && r->status == 400 && nlohmann::json::parse(r->body)["error"]["param"] == param,
+            std::string("streamed request rejected on ") + param);
+  }
+
+  const TestUploadItems edit{{"prompt", "x", {}, {}}, {"stream", "true", {}, {}}, {"partial_images", "4", {}, {}},
+                                          {"image", "rgb", "ref.png", "image/png"}};
+  const auto edited = c.Post("/v1/images/edits", edit);
+  require(edited && edited->status == 200 && events(edited->body).size() == 5 &&
+              events(edited->body)[0]["type"] == "image_edit.partial_image" &&
+              events(edited->body)[4]["type"] == "image_edit.completed",
+          "multipart edits stream with their own event names");
+
+  const auto invalid = c.Post("/v1/images/generations", R"({"prompt":"invalid","stream":true})", "application/json");
+  require(invalid && events(invalid->body).size() == 1, "a failed stream ends with one event");
+  const auto failure = events(invalid->body)[0];
+  require(failure["type"] == "error" && failure["error"]["param"] == "size" &&
+              failure["error"]["type"] == "invalid_request_error",
+          "validation errors keep their status and parameter: " + failure.dump());
+
+  endless = true;
+  for (const bool abrupt : {false, true}) {
+    int done = 0;
+    { std::lock_guard<std::mutex> lk(mu); done = stopped; }
+    auto caller = tela::serve_test::OwnedSocket::connect(server.port(), 5000);
+    const std::vector<tela::serve_test::Header> json{{"Content-Type", "application/json"}};
+    require(tela::serve_test::send_all(caller.get(),
+                                       tela::serve_test::format_request(
+                                           "POST", "/v1/images/generations", json,
+                                           R"({"prompt":"x","stream":true,"partial_images":4})", true),
+                                       5000),
+            "raw image request sent");
+    require(tela::serve_test::recv_until(caller.get(), "event:", 5000).ends_with("event:"), "first preview arrived");
+    if (abrupt) caller.close_rst();
+    else caller.close();
+    std::unique_lock<std::mutex> lk(mu);
+    require(cv.wait_for(lk, std::chrono::seconds(10), [&] { return stopped == done + 1; }),
+            std::string("a streamed render stops when the caller ") + (abrupt ? "resets" : "closes"));
+  }
+  endless = false;
+  const auto after = c.Post("/v1/images/generations", R"({"prompt":"x"})", "application/json");
+  require(after && after->status == 200, "the next render is unaffected");
+  server.stop();
+}
+
+void test_image_stream_survives_a_stalled_reader() {
+  TempDir tmp("serve_image_stall");
+  const auto png = std::make_shared<const std::string>(1 << 20, 'p');
+  std::promise<void> rendered;
+  TestBackendConfig backend;
+  backend.default_model = "image-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.render_with_preview = [&](const cli::RenderSpec& spec, const serve::ProgressFn&,
+                                    const serve::PreviewFn& on_preview) -> cli::RenderResult {
+    for (int step = 0; step < 32; ++step) on_preview(serve::PreviewFrame{png, step, 32, 8, 8, std::uint64_t(step)});
+    std::ofstream(spec.out, std::ios::binary) << "final";
+    rendered.set_value();
+    cli::RenderResult r;
+    r.out = spec.out, r.width = 64, r.height = 32;
+    return r;
+  };
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+
+  auto reader = tela::serve_test::OwnedSocket::connect(server.port(), 5000);
+  const std::vector<tela::serve_test::Header> json{{"Content-Type", "application/json"}};
+  require(tela::serve_test::send_all(reader.get(),
+                                     tela::serve_test::format_request(
+                                         "POST", "/v1/images/generations", json,
+                                         R"({"prompt":"x","stream":true,"partial_images":32})", false),
+                                     5000),
+          "raw image request sent");
+  require(rendered.get_future().wait_for(std::chrono::seconds(20)) == std::future_status::ready,
+          "a reader that stops reading does not hold up the render");
+  const std::string body = tela::serve_test::recv_all(reader.get(), 20000);
+  require(body.find("event: image_generation.completed") != std::string::npos &&
+              body.size() > 32 * base64::encode(*png).size(),
+          "the stalled reader still gets every event");
+  server.stop();
+}
+
 void test_torture_stop_with_active_sse_and_queued_jobs() {
   TempDir tmp("serve_torture_stop");
   std::mutex mu;
@@ -1546,7 +1915,7 @@ void test_torture_stop_with_active_sse_and_queued_jobs() {
   bool cancelled = false;
   std::vector<std::string> started_prompts;
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
   backend.cancel = [&] {
@@ -1554,7 +1923,7 @@ void test_torture_stop_with_active_sse_and_queued_jobs() {
     cancelled = true;
     cv.notify_all();
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn& on_progress) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(mu);
       started_prompts.push_back(spec.prompt);
@@ -1569,9 +1938,9 @@ void test_torture_stop_with_active_sse_and_queued_jobs() {
     throw std::runtime_error("cancelled");
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
   const auto r0 = c.Post("/v1/videos", R"({"prompt":"active-job","frames":4})", "application/json");
   require(r0 && r0->status == 202, "enqueue active job");
   const std::string active_id = nlohmann::json::parse(r0->body).at("id").get<std::string>();
@@ -1585,16 +1954,12 @@ void test_torture_stop_with_active_sse_and_queued_jobs() {
   }
 
   // Keep an active SSE connection open while calling server.stop().
-  const socket_t sse_fd = open_sse_and_read_header(server.port(), "/v1/videos/" + active_id + "/events");
+  auto sse_sock = open_sse_and_read_header(server.port(), "/v1/videos/" + active_id + "/events");
   std::promise<bool> sse_eof;
   auto sse_fut = sse_eof.get_future();
   std::thread sse_reader([&] {
-    char buf[512];
-    for (;;) {
-      const auto n = ::recv(sse_fd, buf, static_cast<int>(sizeof(buf)), 0);
-      if (n <= 0) break;
-    }
-    httplib::detail::close_socket(sse_fd);
+    (void)tela::serve_test::recv_all(sse_sock.get(), 5000);
+    sse_sock.close();
     sse_eof.set_value(true);
   });
 
@@ -1623,11 +1988,11 @@ void test_torture_concurrent_images_and_delete_videos() {
   std::atomic<int> cancel_calls{0};
   fs::path cancelled_vid_path;
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
   backend.cancel = [&] { cancel_calls.fetch_add(1, std::memory_order_acq_rel); };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     if (spec.frames == 1) {
       {
         std::unique_lock<std::mutex> lk(mu);
@@ -1650,22 +2015,15 @@ void test_torture_concurrent_images_and_delete_videos() {
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 16);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
 
-  const auto rv = c.Post("/v1/videos", R"({"prompt":"vid-to-delete","frames":4})", "application/json");
-  require(rv && rv->status == 202, "enqueue video for concurrent image + delete");
-  const std::string vid = nlohmann::json::parse(rv->body).at("id").get<std::string>();
-  {
-    std::unique_lock<std::mutex> lk(mu);
-    cv.wait(lk, [&] { return vid_entered; });
-  }
-
+  // Part A: DELETE queued /v1/videos/{id} while /v1/images is actively rendering must NOT trigger backend.cancel().
   std::promise<int> img_status;
   auto img_fut = img_status.get_future();
   std::thread img_thr([&] {
-    httplib::Client ci("127.0.0.1", server.port());
+    TestClient ci("127.0.0.1", server.port());
     const auto ri = ci.Post("/v1/images/generations", R"({"prompt":"concurrent-img","size":"64x64"})", "application/json");
     img_status.set_value(ri ? ri->status : 0);
   });
@@ -1674,22 +2032,43 @@ void test_torture_concurrent_images_and_delete_videos() {
     cv.wait(lk, [&] { return img_entered; });
   }
 
-  // DELETE /v1/videos/{id} while /v1/images is actively rendering must NOT trigger spurious backend.cancel().
-  const auto del = c.Delete("/v1/videos/" + vid);
-  require(del && del->status == 200, "DELETE /v1/videos/{id} returns 200");
+  const auto rv_queued = c.Post("/v1/videos", R"({"prompt":"vid-queued-delete","frames":4})", "application/json");
+  require(rv_queued && rv_queued->status == 202, "enqueue video while /v1/images is active");
+  const std::string vid_queued = nlohmann::json::parse(rv_queued->body).at("id").get<std::string>();
+
+  const auto del_queued = c.Delete("/v1/videos/" + vid_queued);
+  require(del_queued && del_queued->status == 200, "DELETE queued /v1/videos/{id} returns 200");
   require(cancel_calls.load(std::memory_order_acquire) == 0,
           "DELETE /v1/videos/{id} must not cancel an in-flight /v1/images render");
 
   {
     std::lock_guard<std::mutex> lk(mu);
     img_release = true;
-    vid_release = true;
   }
   cv.notify_all();
   require(img_fut.get() == 200, "concurrent /v1/images/generations must succeed with 200");
   img_thr.join();
 
-  // Wait for worker to finish the cancelled job by submitting a fence video job and stopping cleanly.
+  // Part B: DELETE in-progress /v1/videos/{id} cancels active video and removes leaked output file on completion.
+  const auto rv = c.Post("/v1/videos", R"({"prompt":"vid-to-delete","frames":4})", "application/json");
+  require(rv && rv->status == 202, "enqueue active video for delete leak guard");
+  const std::string vid = nlohmann::json::parse(rv->body).at("id").get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return vid_entered; });
+  }
+
+  const auto del = c.Delete("/v1/videos/" + vid);
+  require(del && del->status == 200, "DELETE in-progress /v1/videos/{id} returns 200");
+  require(cancel_calls.load(std::memory_order_acquire) == 1,
+          "DELETE in-progress /v1/videos/{id} must invoke backend.cancel() once");
+
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    vid_release = true;
+  }
+  cv.notify_all();
+
   server.stop();
   require(!cancelled_vid_path.empty() && !fs::exists(cancelled_vid_path),
           "cancelled video job must delete its output file even if render returned normally");
@@ -1704,7 +2083,7 @@ void test_torture_cancel_during_set_and_needs_reconfigure() {
   std::vector<std::string> last_opts;
   int completed = 0;
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
   backend.cancel = [&] {
@@ -1712,7 +2091,7 @@ void test_torture_cancel_during_set_and_needs_reconfigure() {
     cancel_flag.store(true, std::memory_order_release);
     cv.notify_all();
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     // Mirrors execute_render + CancelScope: reset stale cancel flag at start, run set/reconfigure, fail cleanly if cancelled.
     struct Guard {
       std::atomic<bool>& flag;
@@ -1737,9 +2116,9 @@ void test_torture_cancel_during_set_and_needs_reconfigure() {
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
 
   const auto r1 = c.Post("/v1/videos", R"({"prompt":"cancel-in-set","frames":4})", "application/json");
   require(r1 && r1->status == 202, "enqueue job that will cancel during set");
@@ -1787,57 +2166,80 @@ void test_torture_unlocked_mp4_mux_barrier() {
   require(view.audio != nullptr && view.audio_samples == 64 && view.audio[0] == 0.25f,
           "OwnedOutput audio must survive source mutation");
 
-  // 2. Deterministic std::barrier(2) proving POST /free acquires render_mu while MP4 mux is unlocked in progress.
-  std::mutex render_mu;
+  // 2. Deterministic race proving POST /free serializes cleanly after an active video render (overlapped_free == false).
   std::mutex mux_mu;
   std::condition_variable mux_cv;
-  bool in_mux = false;
-  std::barrier mux_gate(2);
-  std::atomic<bool> free_ran_during_mux{false};
+  bool in_render = false;
+  bool release_render = false;
+  std::atomic<bool> render_active{false};
+  std::atomic<bool> overlapped_free{false};
+  std::atomic<bool> free_ran{false};
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
   backend.free_vram = [&]() -> std::pair<std::uint64_t, std::uint64_t> {
-    std::lock_guard<std::mutex> lk(render_mu);
-    free_ran_during_mux.store(true, std::memory_order_release);
-    mux_gate.arrive_and_wait();
+    if (render_active.load(std::memory_order_acquire)) {
+      overlapped_free.store(true, std::memory_order_release);
+    }
+    free_ran.store(true, std::memory_order_release);
     return {20000, 24000};
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
+    render_active.store(true, std::memory_order_release);
     {
-      std::lock_guard<std::mutex> lk(render_mu);
-      // Engine GPU render + copy_output completes here; render_mu is released before mux!
+      std::unique_lock<std::mutex> lk(mux_mu);
+      in_render = true;
+      mux_cv.notify_all();
+      mux_cv.wait(lk, [&] { return release_render; });
     }
-    {
-      std::lock_guard<std::mutex> lk(mux_mu);
-      in_mux = true;
-    }
-    mux_cv.notify_all();
-    mux_gate.arrive_and_wait();
     check::write_text(spec.out, "MP4_UNLOCKED");
+    render_active.store(false, std::memory_order_release);
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 2, 4, 4, 64, 32000};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
   const auto rv = c.Post("/v1/videos", R"({"prompt":"unlocked-mux","frames":2})", "application/json");
   require(rv && rv->status == 202, "enqueue unlocked-mux video");
   const std::string vid = nlohmann::json::parse(rv->body).at("id").get<std::string>();
   {
-    // Wait until the video worker has entered the unlocked mux phase before POST /free sets unload_in_progress.
     std::unique_lock<std::mutex> lk(mux_mu);
-    require(mux_cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_mux; }),
-            "unlocked-mux video entered mux phase");
+    require(mux_cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_render; }),
+            "unlocked-mux video entered render");
   }
 
-  const auto rf = c.Post("/free", "", "application/json");
-  require(rf && rf->status == 200 && free_ran_during_mux.load(std::memory_order_acquire),
-          "POST /free must acquire render_mu concurrently with unlocked MP4 mux");
+  std::promise<int> free_status;
+  auto free_fut = free_status.get_future();
+  std::atomic<bool> free_started{false};
+  std::thread free_thr([&] {
+    TestClient cf("127.0.0.1", server.port());
+    free_started.store(true, std::memory_order_release);
+    const auto rf = cf.Post("/free", "", "application/json");
+    free_status.set_value(rf ? rf->status : 0);
+  });
+  const auto connect_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < connect_deadline) {
+    if (free_started.load(std::memory_order_acquire) && server.stats().active_connections >= 1) break;
+    std::this_thread::yield();
+  }
+  require(free_started.load(std::memory_order_acquire) && server.stats().active_connections >= 1,
+          "POST /free request connected while render active");
+  require(!free_ran.load(std::memory_order_acquire) && !overlapped_free.load(std::memory_order_acquire),
+          "POST /free must not overlap active render");
+  {
+    std::lock_guard<std::mutex> lk(mux_mu);
+    release_render = true;
+  }
+  mux_cv.notify_all();
+  require(free_fut.get() == 200 && free_ran.load(std::memory_order_acquire) &&
+              !overlapped_free.load(std::memory_order_acquire),
+          "POST /free must serialize cleanly after active render without overlapping");
+  free_thr.join();
   const auto sse = c.Get("/v1/videos/" + vid + "/events");
   require(sse && sse->status == 200 && sse->body.find("event: completed") != std::string::npos,
-          "unlocked-mux video completes after barrier");
+          "unlocked-mux video completes cleanly");
   server.stop();
 }
 
@@ -1889,13 +2291,13 @@ void test_openai_100_parity_images_and_cors() {
             "compressed JPEG/WebP images decode cleanly");
   }
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.models_dir = tmp.dir / "models";
   backend.default_model = "minimax-h3-img.safetensors";
   backend.work_dir = tmp.dir / "work";
   backend.cors_origin = "https://sdk.example.com";
   backend.max_image_artifacts = 8;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     int my_call = 0;
     {
       std::lock_guard<std::mutex> lk(cap_mu);
@@ -1911,11 +2313,11 @@ void test_openai_100_parity_images_and_cors() {
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
 
-  const auto opt = c.Options("/v1/images/generations", httplib::Headers{{"Origin", "https://sdk.example.com"}});
+  const auto opt = c.Options("/v1/images/generations", TestHeaders{{"Origin", "https://sdk.example.com"}});
   require(opt && opt->status == 204, "OPTIONS preflight returns 204");
   const std::string allow_hdrs = opt->get_header_value("Access-Control-Allow-Headers");
   for (const char* hdr : {"OpenAI-Organization", "OpenAI-Project", "x-stainless-arch", "x-stainless-lang",
@@ -2070,7 +2472,7 @@ void test_openai_100_parity_videos_and_remix() {
   std::string captured_remix_ref_bytes;
   float custom_fps = 16.f;
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.models_dir = tmp.dir / "models";
   backend.default_model = "minimax-h3-ref2va-int4.safetensors";
   backend.work_dir = tmp.dir / "work";
@@ -2078,7 +2480,7 @@ void test_openai_100_parity_videos_and_remix() {
   backend.resolve_spec = [&](std::string_view) -> std::optional<engine::ModelSpec> {
     return engine::ModelSpec{.family = "h3", .default_fps = custom_fps, .supports_video = true, .supports_image = true};
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(mu);
       captured_specs.push_back(spec);
@@ -2103,9 +2505,9 @@ void test_openai_100_parity_videos_and_remix() {
                              spec.height > 0 ? spec.height : 1280, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
 
   auto wait_status = [&](const std::string& id, std::string_view want) -> nlohmann::json {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -2335,17 +2737,17 @@ void test_openai_100_parity_videos_and_remix() {
   server.stop();
 
   {
-    cli::RenderBackend ttl_backend;
+    TestBackendConfig ttl_backend;
     ttl_backend.default_model = "h3-test";
     ttl_backend.work_dir = tmp.dir / "work_ttl";
     ttl_backend.job_ttl_s = 2;
-    ttl_backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    ttl_backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
       check::write_text(spec.out, fake_mp4);
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
     };
-    cli::HttpServer ttl_server(std::move(ttl_backend), "127.0.0.1", 0, 4);
+    TestServer ttl_server(std::move(ttl_backend), "127.0.0.1", 0, 4);
     ttl_server.start();
-    httplib::Client tc("127.0.0.1", ttl_server.port());
+    TestClient tc("127.0.0.1", ttl_server.port());
     const auto r_exp = tc.Post("/v1/videos", R"({"prompt":"expire-me","frames":16})", "application/json");
     require(r_exp && r_exp->status == 202, "enqueue expiring job");
     const std::string exp_id = nlohmann::json::parse(r_exp->body)["id"].get<std::string>();
@@ -2377,7 +2779,7 @@ void test_weighted_multistage_sse_progress() {
 
   {
     std::vector<int> direct;
-    const cli::ProgressFn on_pct = [&](int p) { direct.push_back(p); };
+    const serve::ProgressFn on_pct = [&](int p) { direct.push_back(p); };
     tela_engine stub{};
     cli::ProgressRelay relay{&on_pct, &stub, 0};
 
@@ -2410,7 +2812,7 @@ void test_weighted_multistage_sse_progress() {
       require(direct[i] > direct[i - 1], "ProgressRelay emits strictly monotonic percentages");
   }
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
   std::mutex gate_mu;
@@ -2418,7 +2820,7 @@ void test_weighted_multistage_sse_progress() {
   bool allow_pass0 = false;
   bool allow_pass1 = false;
   bool allow_done = false;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn& on_progress) -> cli::RenderResult {
     auto wait_flag = [&](bool& flag) {
       std::unique_lock<std::mutex> lk(gate_mu);
       gate_cv.wait(lk, [&] { return flag; });
@@ -2452,9 +2854,9 @@ void test_weighted_multistage_sse_progress() {
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
   const auto created = c.Post("/v1/videos", R"({"prompt":"two-stage","frames":16})", "application/json");
   require(created && created->status == 202, "enqueue two-stage video job");
   const std::string id = nlohmann::json::parse(created->body)["id"].get<std::string>();
@@ -2537,7 +2939,7 @@ void test_start_free_and_idle_unload() {
   int render_count = 0;
   bool overlapped_free = false;
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
   backend.start_free = true;
@@ -2553,7 +2955,7 @@ void test_start_free_and_idle_unload() {
     st_cv.notify_all();
     return std::pair<std::uint64_t, std::uint64_t>{16384, 16384};
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
     {
       std::unique_lock<std::mutex> lk(st_mu);
       in_render = true;
@@ -2567,9 +2969,9 @@ void test_start_free_and_idle_unload() {
                              spec.frames > 0 ? spec.frames : 1, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
 
   const auto h0 = c.Get("/health");
   require(h0 && h0->status == 200, "GET /health 200 on --start-free");
@@ -2598,7 +3000,7 @@ void test_start_free_and_idle_unload() {
         cleared = true;
         break;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      std::this_thread::yield();
     }
     require(cleared, "vram_loaded becomes false after idle unload");
   }
@@ -2638,7 +3040,7 @@ void test_start_free_and_idle_unload() {
     const TempDir fail_tmp("tela_start_free_fail");
     std::atomic<int> fail_free_calls{0};
     std::atomic<bool> should_fail{true};
-    cli::RenderBackend fb;
+    TestBackendConfig fb;
     fb.default_model = "h3-test";
     fb.work_dir = fail_tmp.dir / "work";
     fb.start_free = true;
@@ -2648,14 +3050,14 @@ void test_start_free_and_idle_unload() {
       fail_free_calls.fetch_add(1, std::memory_order_acq_rel);
       return std::pair<std::uint64_t, std::uint64_t>{16384, 16384};
     };
-    fb.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    fb.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
       if (should_fail.load(std::memory_order_acquire)) throw std::runtime_error("failed before tela_open");
       check::write_text(spec.out, "OK_PNG");
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
     };
-    cli::HttpServer srv(std::move(fb), "127.0.0.1", 0, 4);
+    TestServer srv(std::move(fb), "127.0.0.1", 0, 4);
     srv.start();
-    httplib::Client fc("127.0.0.1", srv.port());
+    TestClient fc("127.0.0.1", srv.port());
 
     const auto bad = fc.Post("/v1/images/generations", R"({"prompt":"boom","width":64,"height":64})", "application/json");
     require(bad && bad->status == 500, "pre-open render failure returns 500");
@@ -2707,7 +3109,7 @@ void test_serve_multishot_and_cli_parity() {
   std::atomic<bool> fail_second{false};
   int concat_count = 0;
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "h3-test";
   backend.work_dir = work_dir;
   const engine::Family* h3_fam = nullptr;
@@ -2724,7 +3126,7 @@ void test_serve_multishot_and_cli_parity() {
     check::write_text(dst, merged);
     ++concat_count;
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn& on_progress) -> cli::RenderResult {
     const std::string ff = cli::find_option_value(spec.options, "first-frame");
     std::size_t idx = 0;
     {
@@ -2748,9 +3150,9 @@ void test_serve_multishot_and_cli_parity() {
                              spec.frames > 0 ? spec.frames : 16, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
 
   for (const char* bad_body : {
            R"({"shots":[]})",
@@ -2863,7 +3265,7 @@ void test_serve_multishot_and_cli_parity() {
   }
   require(count_shot_temp_dirs() == 0, "multi-shot RAII temp dir cleaned up on error/cancel");
 
-  const std::vector<cli::ShotEntry> cli_shots = cli::load_shots_json(valid_body, cli::SpecPolicy::local_fs);
+  const std::vector<cli::ShotEntry> cli_shots = cli::load_shots_json(valid_body, cli::SpecMode::local_fs);
   require(cli_shots.size() == 3 && cli_shots[0].spec.prompt == "shot one" && cli_shots[2].spec.seed == 777,
           "CLI load_shots_json parity with HTTP shots parser");
   const cli::ShotFrames sf1 = cli::resolve_shot_frames(cli_shots[1], "", "", "first-frame", "last-frame", 1, 3);
@@ -2874,15 +3276,15 @@ void test_serve_multishot_and_cli_parity() {
     cli::RenderSpec base_sr;
     base_sr.options.push_back("save-request=req.safetensors");
     require(!check::error_of([&] {
-               cli::validate_shots_upfront(base_sr, {}, cli_shots, cli::SpecPolicy::local_fs);
+               cli::validate_shots_upfront(base_sr, {}, cli_shots, cli::SpecMode::local_fs);
              }).empty(),
             "CLI validate_shots_upfront rejects top-level --save-request with --shots");
 
     const std::vector<cli::ShotEntry> cfg_bad =
-        cli::load_shots_json(R"([{"prompt":"a","cfg":3.0}])", cli::SpecPolicy::local_fs);
+        cli::load_shots_json(R"([{"prompt":"a","cfg":3.0}])", cli::SpecMode::local_fs);
     bool caught_cfg = false;
     try {
-      cli::validate_shots_upfront({}, {}, cfg_bad, cli::SpecPolicy::local_fs);
+      cli::validate_shots_upfront({}, {}, cfg_bad, cli::SpecMode::local_fs);
     } catch (const engine::ValidationError& e) {
       caught_cfg = (e.param == "prompt-neg");
     }
@@ -2890,7 +3292,7 @@ void test_serve_multishot_and_cli_parity() {
 
     cli::RenderSpec base_pneg;
     base_pneg.prompt_neg = "blurry";
-    cli::validate_shots_upfront(base_pneg, {}, cfg_bad, cli::SpecPolicy::local_fs);
+    cli::validate_shots_upfront(base_pneg, {}, cfg_bad, cli::SpecMode::local_fs);
   }
 
   server.stop();
@@ -2902,10 +3304,10 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
     std::condition_variable cons_cv;
     bool hold_consumer = true;
     bool consumer_entered = false;
-    std::vector<cli::PreviewFrame> received;
+    std::vector<serve::PreviewFrame> received;
 
     cli::ServePreviewCapture cap(
-        [&](cli::PreviewFrame f) {
+        [&](serve::PreviewFrame f) {
           {
             std::unique_lock<std::mutex> lk(cons_mu);
             received.push_back(f);
@@ -2976,7 +3378,7 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
     cap.finish();
 
     require(received.size() >= 2, "worker published first and latest frames");
-    for (const cli::PreviewFrame& f : received) {
+    for (const serve::PreviewFrame& f : received) {
       require(f.png && f.png->size() > 8 && f.png->starts_with("\x89PNG\r\n\x1A\n"), "published valid PNG bytes");
       require(f.width > 0 && f.height > 0 && f.width <= 128 && f.height <= 128, "preview dimensions bounded");
     }
@@ -2993,11 +3395,11 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
   std::weak_ptr<const std::string> weak_png;
   std::vector<std::string> seen_previews;
 
-  cli::RenderBackend backend;
+  TestBackendConfig backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
-  backend.render_with_preview = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress,
-                                    const cli::PreviewFn& on_preview) -> cli::RenderResult {
+  backend.render_with_preview = [&](const cli::RenderSpec& spec, const serve::ProgressFn& on_progress,
+                                    const serve::PreviewFn& on_preview) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(gate_mu);
       seen_previews.push_back(spec.preview);
@@ -3012,7 +3414,7 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
       }
       if (on_progress) on_progress(40);
       std::vector<std::uint8_t> rgb(16 * 16 * 3, 200);
-      cli::ServePreviewCapture cap([&](cli::PreviewFrame frame) {
+      cli::ServePreviewCapture cap([&](serve::PreviewFrame frame) {
         {
           std::lock_guard<std::mutex> lk(gate_mu);
           weak_png = frame.png;
@@ -3040,9 +3442,9 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
-  httplib::Client c("127.0.0.1", server.port());
+  TestClient c("127.0.0.1", server.port());
 
   for (const char* bad_prev : {
            R"({"prompt":"p","preview":"/etc/passwd"})",
@@ -3146,10 +3548,10 @@ void test_serve_audit_regressions() {
     std::condition_variable cons_cv;
     bool hold_stage1 = true;
     bool stage1_entered = false;
-    std::vector<cli::PreviewFrame> frames;
+    std::vector<serve::PreviewFrame> frames;
 
     cli::ServePreviewCapture cap(
-        [&](cli::PreviewFrame f) {
+        [&](serve::PreviewFrame f) {
           std::unique_lock<std::mutex> lk(cons_mu);
           frames.push_back(f);
           if (!stage1_entered) {
@@ -3207,8 +3609,8 @@ void test_serve_audit_regressions() {
 
   {
     std::vector<int> pcts;
-    cli::ServePreviewCapture throwing_cap([](cli::PreviewFrame) { throw std::runtime_error("preview sink boom"); });
-    const cli::ProgressFn prog = [&](int p) { pcts.push_back(p); };
+    cli::ServePreviewCapture throwing_cap([](serve::PreviewFrame) { throw std::runtime_error("preview sink boom"); });
+    const serve::ProgressFn prog = [&](int p) { pcts.push_back(p); };
     cli::ProgressRelay relay{&prog, nullptr, 0, &throwing_cap};
     std::vector<std::uint8_t> rgb(16 * 16 * 3, 90);
     tela_progress_event ev{};
@@ -3226,19 +3628,19 @@ void test_serve_audit_regressions() {
     int shot_ready = 0;
     int allow_shot_finish = 0;
 
-    cli::RenderBackend backend;
+    TestBackendConfig backend;
     backend.default_model = "h3-test";
     backend.work_dir = tmp.dir / "work";
     backend.concat_clips = [](std::span<const fs::path>, const fs::path& dst, std::string_view) {
       check::write_text(dst, "CONCAT_MP4");
     };
-    backend.render_with_preview = [&](const cli::RenderSpec& spec, const cli::ProgressFn&,
-                                      const cli::PreviewFn& on_preview) -> cli::RenderResult {
+    backend.render_with_preview = [&](const cli::RenderSpec& spec, const serve::ProgressFn&,
+                                      const serve::PreviewFn& on_preview) -> cli::RenderResult {
       const int idx = (spec.prompt == "s1") ? 1 : 2;
       std::mutex pmu;
       std::condition_variable pcv;
       bool published = false;
-      cli::ServePreviewCapture cap([&](cli::PreviewFrame frame) {
+      cli::ServePreviewCapture cap([&](serve::PreviewFrame frame) {
         if (on_preview) on_preview(std::move(frame));
         {
           std::lock_guard<std::mutex> lk(pmu);
@@ -3266,9 +3668,9 @@ void test_serve_audit_regressions() {
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 8, 64, 64, 0, 0};
     };
 
-    cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+    TestServer server(std::move(backend), "127.0.0.1", 0, 8);
     server.start();
-    httplib::Client c("127.0.0.1", server.port());
+    TestClient c("127.0.0.1", server.port());
 
     const auto r = c.Post("/v1/videos",
                           R"({"preview":"linear","shots":[{"prompt":"s1","frames":8},{"prompt":"s2","frames":8}]})",
@@ -3308,6 +3710,87 @@ void test_serve_audit_regressions() {
   }
 }
 
+void test_utf8_work_dir_media_roundtrip() {
+  TempDir tmp("serve_utf8_parent");
+  const fs::path utf8_work_dir = tmp.dir / parse::path_from_utf8("tela_utf8_caf\xC3\xA9_\xE6\x97\xA5\xE6\x9C\xAC");
+  const std::string png_payload = std::string("\x89PNG\r\n\x1a\nUTF8_UPLOAD_PNG", 23);
+  const std::string img_out_bytes = "UTF8_IMG_OUT_PNG_BYTES";
+  const std::string vid_out_bytes = "UTF8_VID_OUT_MP4_BYTES";
+
+  std::mutex seen_mu;
+  std::vector<std::string> seen_refs;
+  std::vector<std::string> seen_outs;
+
+  TestBackendConfig backend;
+  backend.default_model = "h3-utf8";
+  backend.work_dir = utf8_work_dir;
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
+    require(!spec.refs.empty(), "UTF-8 work_dir upload materialized ref");
+    const fs::path ref_path = parse::path_from_utf8(spec.refs.front());
+    require(fs::is_regular_file(ref_path),
+            "materialized upload in UTF-8 work_dir must exist via parse::path_from_utf8");
+    const fs::path out_path = parse::path_from_utf8(spec.out);
+    check::write_text(out_path, spec.frames == 1 ? img_out_bytes : vid_out_bytes);
+    {
+      std::lock_guard<std::mutex> lk(seen_mu);
+      seen_refs.push_back(spec.refs.front());
+      seen_outs.push_back(spec.out);
+    }
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false,
+                             spec.frames > 0 ? spec.frames : 1, 64, 64, 0, 0};
+  };
+
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  TestClient c("127.0.0.1", server.port());
+
+  const auto edit = c.Post(
+      "/v1/images/edits",
+      TestUploadItems{
+          {"prompt", "utf8 edit roundtrip", "", ""},
+          {"response_format", "url", "", ""},
+          {"image", png_payload, "caf\xC3\xA9.png", "image/png"},
+      });
+  require(edit && edit->status == 200, "multipart /v1/images/edits in UTF-8 work_dir returns 200");
+  const auto edit_j = nlohmann::json::parse(edit->body);
+  const std::string img_url = edit_j["data"][0]["url"].get<std::string>();
+  const std::size_t path_pos = img_url.find("/v1/images/");
+  require(path_pos != std::string::npos, "UTF-8 image edit returned /v1/images/{id}/content URL");
+  const auto img_dl = c.Get(img_url.substr(path_pos));
+  require(img_dl && img_dl->status == 200 && img_dl->body == img_out_bytes,
+          "downloading /v1/images/{id}/content from UTF-8 work_dir returns exact bytes");
+
+  const auto vid_post = c.Post(
+      "/v1/videos",
+      TestUploadItems{
+          {"prompt", "utf8 video roundtrip", "", ""},
+          {"frames", "4", "", ""},
+          {"input_reference", png_payload, "ref_\xE6\x97\xA5\xE6\x9C\xAC.png", "image/png"},
+      });
+  require(vid_post && vid_post->status == 202, "multipart /v1/videos in UTF-8 work_dir returns 202");
+  const std::string vid_id = nlohmann::json::parse(vid_post->body).at("id").get<std::string>();
+  const auto sse = c.Get("/v1/videos/" + vid_id + "/events");
+  require(sse && sse->status == 200 && sse->body.find("event: completed") != std::string::npos,
+          "UTF-8 work_dir video job completed");
+  const auto vid_dl = c.Get("/v1/videos/" + vid_id + "/content");
+  require(vid_dl && vid_dl->status == 200 && vid_dl->body == vid_out_bytes,
+          "downloading /v1/videos/{id}/content from UTF-8 work_dir returns exact bytes");
+  const auto vid_del = c.Delete("/v1/videos/" + vid_id);
+  require(vid_del && vid_del->status == 200, "DELETE /v1/videos/{id} in UTF-8 work_dir returns 200");
+  const auto vid_gone = c.Get("/v1/videos/" + vid_id + "/content");
+  require(vid_gone && vid_gone->status == 404, "deleted UTF-8 work_dir video content returns 404");
+
+  server.stop();
+  {
+    std::lock_guard<std::mutex> lk(seen_mu);
+    require(seen_refs.size() == 2 && seen_outs.size() == 2, "both UTF-8 renders executed");
+    for (const std::string& r : seen_refs) {
+      require(!fs::exists(parse::path_from_utf8(r)), "materialized UTF-8 upload cleaned up");
+    }
+    require(!fs::exists(parse::path_from_utf8(seen_outs[1])), "deleted UTF-8 video artifact removed from disk");
+  }
+}
+
 }
 
 int main() {
@@ -3327,6 +3810,8 @@ int main() {
     test_controlnet_http_preflight();
     test_structured_refs_inpaint_and_refmods();
     test_torture_abrupt_sse_disconnects();
+    test_image_streaming_and_disconnect_cancel();
+    test_image_stream_survives_a_stalled_reader();
     test_torture_stop_with_active_sse_and_queued_jobs();
     test_torture_concurrent_images_and_delete_videos();
     test_torture_cancel_during_set_and_needs_reconfigure();
@@ -3339,5 +3824,6 @@ int main() {
     test_serve_multishot_and_cli_parity();
     test_serve_live_preview_lifecycle_and_backpressure();
     test_serve_audit_regressions();
+    test_utf8_work_dir_media_roundtrip();
   });
 }

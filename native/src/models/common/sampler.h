@@ -26,6 +26,8 @@ enum class Sampler : std::uint8_t {
   dpmpp_2m_sde,
   dpmpp_3m_sde,
 };
+inline constexpr std::size_t k_sampler_count = static_cast<std::size_t>(Sampler::dpmpp_3m_sde) + 1;
+static_assert(k_sampler_count == 10 && static_cast<std::size_t>(Sampler::lcm) == 0);
 
 inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
     {"lcm", Sampler::lcm},
@@ -39,6 +41,7 @@ inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
     {"dpmpp_2m_sde", Sampler::dpmpp_2m_sde},
     {"dpmpp_3m_sde", Sampler::dpmpp_3m_sde},
 };
+static_assert(std::size(sampler_names) == k_sampler_count);
 
 inline constexpr double k_res_2s_c2 = 0.5;
 
@@ -82,8 +85,8 @@ constexpr bool supports_spectral_trace(Sampler sampler) noexcept {
   return stage_count(sampler) == 1 && (!needs_step_noise(sampler) || sampler == Sampler::lcm);
 }
 
-constexpr spectral::TailPolicy spectral_tail_policy(Sampler sampler) noexcept {
-  return sampler == Sampler::lcm ? spectral::TailPolicy{2, 0.5} : spectral::TailPolicy{1, 0.0};
+constexpr spectral::TailConfig spectral_tail_policy(Sampler sampler) noexcept {
+  return sampler == Sampler::lcm ? spectral::TailConfig{2, 0.5} : spectral::TailConfig{1, 0.0};
 }
 
 constexpr bool is_posterior_mean_sampler(Sampler sampler) noexcept {

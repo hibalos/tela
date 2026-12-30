@@ -64,11 +64,21 @@ void test_memory_and_spill_sink_fsm() {
     require(!error_of([&] { sink.write_frame(f0.data()); }).empty(),
             "SpillFrameSink must reject write_frame after finish");
 
-    engine::SpillFrameSource src(sink.ranges(), sink.frame_count(), k_w, k_h, sink.fps());
+    const std::vector<SpillRange> moved_ranges = std::move(sink.ranges());
+    require(sink.ranges().empty() && sink.frame_count() == 2,
+            "SpillFrameSink::frame_count must remain 2 after moving ranges()");
+
+    engine::SpillFrameSource src(moved_ranges, sink.frame_count(), k_w, k_h, sink.fps());
     std::vector<std::uint8_t> out(f0.size(), 0u);
     require(src.read_frame(out.data()) && out == f0, "SpillFrameSource frame 0 matches");
     require(src.read_frame(out.data()) && out == f1, "SpillFrameSource frame 1 matches");
     require(!src.read_frame(out.data()), "SpillFrameSource EOF after frame 1");
+
+    sink.open(k_w, k_h, 1, 24.0);
+    require(sink.frame_count() == 0, "SpillFrameSink::open must reset frame_count to 0");
+    sink.write_frame(f0.data());
+    sink.finish();
+    require(sink.frame_count() == 1, "SpillFrameSink::frame_count after reopen");
   }
 }
 

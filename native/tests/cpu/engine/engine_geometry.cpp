@@ -558,6 +558,30 @@ int main() {
         check::require(g_ref2va.extend_canvas_inherited, "the inherited branch is recorded so the log stays truthful");
         std::printf("extend geometry inheritance: clip canvas adopted, 32-px snapped, explicit size/mp still win\n");
       }
+
+      {
+        const std::uint8_t dummy_px[12]{};
+        engine::PackSettings ps;
+        const engine::ClipScale mp023{engine::ClipScaleMode::max_megapixels, 0, 0, ps.guide_megapixels, "area"};
+        for (const auto& [sw, sh] : std::array<std::pair<int, int>, 2>{{{2880, 2160}, {3840, 2160}}}) {
+          const auto [dw, dh] = engine::resolve_decode_size(sw, sh, mp023);
+          tela_inputs full_in{};
+          full_in.guide = dummy_px, full_in.guide_frames = 73, full_in.guide_width = sw, full_in.guide_height = sh,
+          full_in.guide_fps = 24.f;
+          tela_inputs scaled_in = full_in;
+          scaled_in.guide_width = dw, scaled_in.guide_height = dh;
+          const engine::Geometry g_full = engine::geometry(full_in, ps);
+          const engine::Geometry g_scaled = engine::geometry(scaled_in, ps);
+          check::require(g_full.width == g_scaled.width && g_full.height == g_scaled.height &&
+                             g_full.guides.size() == 1 && g_scaled.guides.size() == 1 &&
+                             g_full.guides[0].width == g_scaled.guides[0].width &&
+                             g_full.guides[0].height == g_scaled.guides[0].height &&
+                             g_full.guides[0].feed_width == g_scaled.guides[0].feed_width &&
+                             g_full.guides[0].feed_height == g_scaled.guides[0].feed_height,
+                         "resolve_decode_size 0.23MP preserves exact geometry() parity for " + pair(sw, sh) + " -> " +
+                             pair(dw, dh));
+        }
+      }
     }
   });
 }

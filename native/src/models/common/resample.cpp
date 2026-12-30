@@ -69,15 +69,24 @@ ResampledAudio resample_polyphase(const float* pcm, int count, int in_channels, 
     constexpr float k_pi_f = std::numbers::pi_v<float>;
     constexpr float k_lp_f = float(k_lowpass_width);
 
-    std::vector<float> rows(std::size_t(neu_i) * std::size_t(taps));
-    for (int i = 0; i < neu_i; ++i) {
-      for (int j = 0; j < taps; ++j) {
-        float t = float(-i) / float(neu_i) + float(j - width) / float(orig_i);
+    const double half_support = k_lowpass_width * double(orig_i) / base_d;
+    std::vector<int> phase_lo(static_cast<std::size_t>(neu_i), 0);
+    std::vector<int> phase_hi(static_cast<std::size_t>(neu_i), 0);
+    std::vector<float> rows(std::size_t(neu_i) * std::size_t(taps), 0.f);
+    for (int phase = 0; phase < neu_i; ++phase) {
+      const double center = double(phase) * double(orig_i) / double(neu_i) + double(width);
+      const int j_lo = std::max(0, static_cast<int>(std::floor(center - half_support)));
+      const int j_hi = std::min(taps, static_cast<int>(std::ceil(center + half_support)) + 1);
+      phase_lo[std::size_t(phase)] = j_lo;
+      phase_hi[std::size_t(phase)] = j_hi;
+      float* row = &rows[std::size_t(phase) * std::size_t(taps)];
+      for (int j = j_lo; j < j_hi; ++j) {
+        float t = float(-phase) / float(neu_i) + float(j - width) / float(orig_i);
         t = std::clamp(t * base, -k_lp_f, k_lp_f);
         const float window = std::pow(std::cos(t * k_pi_f / k_lp_f / 2.f), 2.f);
         t *= k_pi_f;
         const float sinc = t == 0.f ? 1.f : std::sin(t) / t;
-        rows[std::size_t(i) * std::size_t(taps) + std::size_t(j)] = sinc * (window * (base / float(orig_i)));
+        row[static_cast<std::size_t>(j)] = sinc * (window * (base / float(orig_i)));
       }
     }
 
@@ -85,11 +94,15 @@ ResampledAudio resample_polyphase(const float* pcm, int count, int in_channels, 
       const int source = std::min(s, in_channels - 1);
       for (int o = 0; o < out.count; ++o) {
         const int group = o / neu_i;
-        const float* row = &rows[std::size_t(o % neu_i) * std::size_t(taps)];
+        const int phase = o % neu_i;
+        const float* row = &rows[std::size_t(phase) * std::size_t(taps)];
+        const std::int64_t base_at = std::int64_t(group) * orig_i - width;
+        const std::int64_t j_lo = std::max<std::int64_t>(phase_lo[std::size_t(phase)], -base_at);
+        const std::int64_t j_hi = std::min<std::int64_t>(phase_hi[std::size_t(phase)], std::int64_t(count) - base_at);
         double sum = 0.0;
-        for (int j = 0; j < taps; ++j) {
-          const std::int64_t at = std::int64_t(group) * orig_i + j - width;
-          if (at >= 0 && at < count) sum += double(row[j]) * pcm[at * in_channels + source];
+        for (std::int64_t j = j_lo; j < j_hi; ++j) {
+          const float weight = row[static_cast<std::size_t>(j)];
+          if (weight != 0.f) sum += double(weight) * pcm[(base_at + j) * in_channels + source];
         }
         out.samples[std::size_t(s) * std::size_t(out.count) + std::size_t(o)] = float(sum);
       }

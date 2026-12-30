@@ -35,6 +35,8 @@ enum class DispatchPath : std::uint8_t {
   nvfp4a8_split,
   nvfp4a8_swiglu,
 };
+inline constexpr std::size_t k_dispatch_path_count = static_cast<std::size_t>(DispatchPath::nvfp4a8_swiglu) + 1;
+static_assert(k_dispatch_path_count == 12 && static_cast<std::size_t>(DispatchPath::unsupported) == 0);
 
 DispatchPath pick_dispatch_path(const DeviceCaps& caps, linear::Format format, linear::Path path,
                                 EpilogueKind epilogue, int rows, int hidden_dim, int ffn_dim,

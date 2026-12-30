@@ -4,6 +4,7 @@
 #include "models/h3/dit.h"
 #include "models/h3/dit_weights_internal.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 
 #include <array>
 #include <cstdint>

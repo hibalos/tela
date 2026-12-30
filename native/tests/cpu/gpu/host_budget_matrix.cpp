@@ -125,8 +125,9 @@ void test_vmm_grow_step_wddm_settle_and_pin_slices() {
               s5g[1].offset_bytes == 2 * GiB && s5g[1].bytes == 2 * GiB &&
               s5g[2].offset_bytes == 4 * GiB && s5g[2].bytes == 1 * GiB,
           "5 GiB splits into 2+2+1 GiB slices");
-  require(tela::cuda::plan_pin_slices(32 * GiB, 4096).size() == 16, "32 GiB hits 16-slice cap cleanly");
-  require(tela::cuda::plan_pin_slices(34 * GiB, 4096).empty(), ">16 slices rejected");
+  require(tela::cuda::plan_pin_slices(32 * GiB, 4096).size() == 16, "32 GiB splits into 16 slices");
+  require(tela::cuda::plan_pin_slices(512 * GiB, 4096).size() == 256, "512 GiB hits 256-slice cap cleanly");
+  require(tela::cuda::plan_pin_slices(514 * GiB, 4096).empty(), ">256 slices rejected");
   require(tela::cuda::plan_pin_slices(0, 4096).empty(), "0 bytes produces empty slice plan");
 }
 

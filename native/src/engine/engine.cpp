@@ -268,21 +268,6 @@ void populate_outputs(const RenderResult& r, tela_outputs& out) noexcept {
   out.peak_bytes = r.peak_bytes;
 }
 
-std::optional<ProbedModel> probe_all_families(const Safetensors& st, std::exception_ptr* captured_err) noexcept {
-  for (const Family& f : families()) {
-    if (!f.probe) continue;
-    try {
-      if (std::optional<ModelSpec> spec = f.probe(st)) {
-        if (!spec->family || !*spec->family) spec->family = f.name;
-        return ProbedModel{&f, *spec, static_cast<std::uint64_t>(st.total_bytes())};
-      }
-    } catch (const parse::ValidationError&) {
-      if (captured_err && !*captured_err) *captured_err = std::current_exception();
-    } catch (...) {}
-  }
-  return std::nullopt;
-}
-
 const Family* probe_family_or_throw(const fs::path& path) {
   if (path.empty()) return nullptr;
   std::optional<Safetensors> st;
@@ -292,7 +277,7 @@ const Family* probe_family_or_throw(const fs::path& path) {
     return nullptr;
   }
   std::exception_ptr err;
-  if (const auto probed = probe_all_families(*st, &err)) return probed->family;
+  if (const auto probed = detail::probe_all_families(*st, &err)) return probed->family;
   if (err) std::rethrow_exception(err);
   return nullptr;
 }
@@ -307,59 +292,6 @@ fs::path resolve_quantize_input(const Options& opts) {
 }
 
 std::span<const Family> families() { return detail::builtin_families(); }
-
-std::optional<ProbedModel> probe_model(const fs::path& path) {
-  if (path.empty()) return std::nullopt;
-  try {
-    const Safetensors st(path);
-    return probe_all_families(st, nullptr);
-  } catch (...) {
-    return std::nullopt;
-  }
-}
-
-const Family* probe_family_path(const fs::path& path) {
-  const auto probed = probe_model(path);
-  return probed ? probed->family : nullptr;
-}
-
-fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::ModelRoot> roots, bool emit_log) {
-  if (spec.empty()) throw parse::ValidationError("upscaler: checkpoint is empty", "upscaler");
-  if (fetch::is_url(parse::utf8_from_path(spec)))
-    return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
-  if (!parse::is_bare_filename(spec))
-    return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
-  std::error_code ec;
-  for (const char* folder : {"diffusion_models", "upscale_models"}) {
-    for (const parse::ModelRoot& rt : roots) {
-      if (rt.dir.empty()) continue;
-      const fs::path cand = rt.dir / folder / spec;
-      if (fs::exists(cand, ec) && !ec) {
-        if (emit_log)
-          log("model", "upscaler=" + parse::utf8_from_path(cand) + " [" + (rt.source ? rt.source : "") + "]");
-        return cand;
-      }
-      if (!spec.has_extension()) {
-        const fs::path with_ext =
-            rt.dir / folder / parse::path_from_utf8(parse::utf8_from_path(spec) + ".safetensors");
-        if (fs::exists(with_ext, ec) && !ec) {
-          if (emit_log)
-            log("model", "upscaler=" + parse::utf8_from_path(with_ext) + " [" + (rt.source ? rt.source : "") + "]");
-          return with_ext;
-        }
-      }
-    }
-  }
-  const std::string alias = parse::utf8_from_path(spec);
-  for (const Family& f : families()) {
-    if (!f.resolve_alias) continue;
-    if (const fs::path hit = f.resolve_alias(alias, roots); !hit.empty()) {
-      if (emit_log) log("model", "upscaler=" + parse::utf8_from_path(hit) + " [alias:" + alias + "]");
-      return hit;
-    }
-  }
-  return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
-}
 
 RenderMeta render_meta(const tela_engine* e) {
   if (!e) return {};
@@ -663,9 +595,9 @@ void render_stream(tela_engine& e, const tela_inputs& in, const RenderIO& io, te
     StageTransfer xfer;
     if (stage1_spill_sink && base.streamed_output && stage1_spill_sink->is_finished()) {
       xfer.spill_session = stage1_spill_sink->session();
-      xfer.spilled_ranges = std::move(stage1_spill_sink->ranges());
       xfer.frame_count = stage1_spill_sink->frame_count();
       xfer.width = stage1_spill_sink->width(), xfer.height = stage1_spill_sink->height();
+      xfer.spilled_ranges = std::move(stage1_spill_sink->ranges());
       xfer.fps = base.fps > 0.f ? base.fps : float(stage1_spill_sink->fps());
       xfer.audio = !base.audio.empty() ? std::move(base.audio) : std::move(stage1_spill_sink->audio());
       xfer.audio_rate = base.audio_rate > 0 ? base.audio_rate : stage1_spill_sink->audio_rate();

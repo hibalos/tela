@@ -1,6 +1,8 @@
 #include "common/test_support.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/sha256.h"
+#include "engine/inpaint.h"
 #include "engine/media.h"
 #include "engine/media/internal.h"
 
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -855,7 +858,9 @@ int main() {
                        "negative picked index throws");
       }
 
-      if (has_tool("ffmpeg") && has_tool("ffprobe")) {
+      (void)engine::require_media_tool("ffmpeg", "engine_media CFR compaction test");
+      (void)engine::require_media_tool("ffprobe", "engine_media CFR compaction test");
+      {
         const fs::path down_mp4 = dir / "compact_60fps_av.mp4";
         constexpr int k_src_n = 60;
         const std::vector<std::uint8_t> rgb = make_unique_frames(k_src_n);
@@ -885,6 +890,224 @@ int main() {
                        "end-to-end 60->24 read_clip SHA-256 parity");
         check::require(down.audio_samples > 0 && rms(down.audio.data(), down.audio.size()) > 0.05,
                        "end-to-end 60->24 read_clip preserved audio");
+
+        const engine::Clip capped = engine::read_clip(down_mp4, 10, 24.0);
+        std::vector<int> capped_picked = picked;
+        capped_picked.resize(10);
+        const std::vector<std::uint8_t> capped_ref = naive_resample(native.frames, capped_picked);
+        check::require(capped.count == 10 &&
+                           Sha256::hex_of(capped.frames.data(), capped.frames.size()) ==
+                               Sha256::hex_of(capped_ref.data(), capped_ref.size()),
+                       "end-to-end 60->24 max_frames=10 drains tail cleanly with SHA-256 parity");
+
+        const fs::path up_mp4 = dir / "upsample_12fps.mp4";
+        constexpr int k_up_n = 24;
+        const std::vector<std::uint8_t> up_rgb = make_unique_frames(k_up_n);
+        tela_outputs up_out{};
+        up_out.frames = up_rgb.data();
+        up_out.frame_count = k_up_n;
+        up_out.width = k_w;
+        up_out.height = k_h;
+        engine::write_clip(up_out, up_mp4, {0, "yuv444p", "libx264", "ultrafast"}, 12.0);
+        const engine::Clip up_native = engine::read_clip(up_mp4, 0, 0.0);
+        const engine::Clip up_24 = engine::read_clip(up_mp4, 0, 24.0);
+        const std::vector<int> up_picked = engine::media_detail::pick_clip_frames(up_native.count, up_native.fps, 24.0);
+        const std::vector<std::uint8_t> up_ref = naive_resample(up_native.frames, up_picked);
+        check::require(up_24.count == int(up_picked.size()) && up_24.count >= 46 &&
+                           Sha256::hex_of(up_24.frames.data(), up_24.frames.size()) ==
+                               Sha256::hex_of(up_ref.data(), up_ref.size()),
+                       "end-to-end 12->24 CFR upsampling SHA-256 parity");
+      }
+
+      {
+        const auto check_size = [](int sw, int sh, const engine::ClipScale& sc, int ew, int eh, const char* msg) {
+          const auto [gw, gh] = engine::resolve_decode_size(sw, sh, sc);
+          check::require(gw == ew && gh == eh,
+                         std::string(msg) + ": expected " + std::to_string(ew) + "x" + std::to_string(eh) + ", got " +
+                             std::to_string(gw) + "x" + std::to_string(gh));
+        };
+        const engine::ClipScale mp023{engine::ClipScaleMode::max_megapixels, 0, 0, 0.23, "area"};
+        check_size(3840, 2160, mp023, 654, 368, "4K 16:9 0.23MP");
+        check_size(2880, 2160, mp023, 568, 426, "4:3 2880x2160 0.23MP");
+        check_size(1919, 1079, mp023, 654, 368, "odd 1919x1079 rounds to even");
+        check_size(512, 288, mp023, 512, 288, "no-upscale invariant for max_megapixels");
+        check_size(4096, 64, mp023, 3928, 62, "extreme aspect 4096x64");
+        const engine::ClipScale extreme_mp{engine::ClipScaleMode::max_megapixels, 0, 0, 1e-5, "area"};
+        check_size(4096, 64, extreme_mp, 26, 2, "extreme aspect small MP clamps height to 2 without rounding to 0");
+        const engine::ClipScale tiny_mp{engine::ClipScaleMode::max_megapixels, 0, 0, 1e-7, "area"};
+        check_size(4096, 64, tiny_mp, 2, 2, "extreme aspect tiny MP clamps to 2x2");
+        check_size(4, 4, tiny_mp, 2, 2, "4x4 tiny MP clamps to 2x2");
+        check_size(2, 2, tiny_mp, 2, 2, "2x2 tiny MP stays 2x2");
+        check_size(1, 1, tiny_mp, 1, 1, "1x1 never upscales");
+        check_size(1920, 1080, {engine::ClipScaleMode::max_megapixels, 0, 0, 0.0, "area"}, 1920, 1080, "0 MP no-op");
+        check_size(1920, 1080, {engine::ClipScaleMode::max_megapixels, 0, 0, -1.0, "area"}, 1920, 1080, "neg MP no-op");
+        check_size(1920, 1080,
+                   {engine::ClipScaleMode::max_megapixels, 0, 0, std::numeric_limits<double>::quiet_NaN(), "area"},
+                   1920, 1080, "NaN MP no-op");
+        check_size(1920, 1080,
+                   {engine::ClipScaleMode::max_megapixels, 0, 0, std::numeric_limits<double>::infinity(), "area"}, 1920,
+                   1080, "inf MP no-op");
+        check_size(3840, 2160, {engine::ClipScaleMode::cover, 1024, 1024, 0.0, "lanczos"}, 1820, 1024,
+                   "cover 4K->1024x1024");
+        check_size(3840, 2160, {engine::ClipScaleMode::cover, 1280, 736, 0.0, "lanczos"}, 1308, 736,
+                   "cover 4K->1280x736");
+        check_size(640, 360, {engine::ClipScaleMode::cover, 1280, 736, 0.0, "lanczos"}, 640, 360,
+                   "cover never upscales");
+        check_size(3840, 2160, {engine::ClipScaleMode::exact, 1280, 736, 0.0, "bilinear"}, 1280, 736,
+                   "exact downscales");
+        check_size(512, 1024, {engine::ClipScaleMode::exact, 1024, 512, 0.0, "bilinear"}, 512, 512,
+                   "exact downscales only larger axis");
+        check_size(320, 240, {engine::ClipScaleMode::exact, 640, 480, 0.0, "bilinear"}, 320, 240,
+                   "exact never upscales");
+        check_size(320, 240, {engine::ClipScaleMode::exact, 0, 480, 0.0, "bilinear"}, 320, 240,
+                   "exact rejects non-positive target");
+      }
+
+      {
+        const std::string ffmpeg = engine::require_media_tool("ffmpeg", "engine_media VFR/NTSC tests");
+        (void)engine::require_media_tool("ffprobe", "engine_media VFR/NTSC tests");
+
+        const fs::path seg1 = dir / "vfr_seg1.mp4";
+        const fs::path seg2 = dir / "vfr_seg2.mp4";
+        const fs::path concat_list = dir / "vfr_list.txt";
+        const fs::path vfr_mp4 = dir / "vfr_38s_av.mp4";
+        run_args({ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=48:duration=1.0",
+                  "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-bf", "0",
+                  "-video_track_timescale", "90000", parse::utf8_from_path(seg1)});
+        run_args({ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=16:duration=2.8125",
+                  "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-bf", "0",
+                  "-video_track_timescale", "90000", parse::utf8_from_path(seg2)});
+        {
+          const std::string p1 = seg1.generic_string();
+          const std::string p2 = seg2.generic_string();
+          std::ofstream out_list(concat_list, std::ios::binary);
+          out_list << "file '" << p1 << "'\nduration 1.0\nfile '" << p2 << "'\nduration 2.8125\n";
+        }
+        run_args({ffmpeg, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", parse::utf8_from_path(concat_list),
+                  "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3.8125", "-map", "0:v:0", "-map",
+                  "1:a:0", "-c:v", "copy", "-c:a", "aac", parse::utf8_from_path(vfr_mp4)});
+
+        const engine::ClipProbe vfr_probe = engine::probe_clip(vfr_mp4);
+        check::require(vfr_probe.is_vfr, "concat VFR MP4 must probe is_vfr=true");
+        check::require(vfr_probe.r_fps > vfr_probe.fps && vfr_probe.r_fps >= 47.0,
+                       "VFR probe exposes r_fps > avg fps");
+        check::require(vfr_probe.duration_s >= 3.5 && vfr_probe.duration_s <= 4.1,
+                       "VFR probe captures ~3.8s duration");
+        check::require(vfr_probe.has_audio && vfr_probe.audio_rate == 48000, "VFR probe captures 48 kHz audio");
+
+        const engine::Clip vfr_24 = engine::read_clip(vfr_mp4, 0, 24.0);
+        check::require(vfr_24.count >= 88 && vfr_24.count <= 96,
+                       "read_clip(vfr, 0, 24.0) returns ~91 frames (not ~182), got " + std::to_string(vfr_24.count));
+        const double audio_dur_s = double(vfr_24.audio_samples) / double(std::max(1, vfr_24.audio_rate));
+        check::require(vfr_24.audio_rate == 48000 && audio_dur_s >= 3.5 && audio_dur_s <= 4.1 &&
+                           rms(vfr_24.audio.data(), vfr_24.audio.size()) > 0.05,
+                       "VFR audio remains intact (~3.8s) without truncation or desync");
+
+        const engine::Clip vfr_30 = engine::read_clip(vfr_mp4, 30, 24.0);
+        check::require(vfr_30.count == 30,
+                       "read_clip(vfr, 30, 24.0) returns exact max_frames=30, got " + std::to_string(vfr_30.count));
+
+        const engine::Clip vfr_native = engine::read_clip(vfr_mp4, 0, 0.0);
+        const double native_dur_s = double(vfr_native.count) / std::max(1e-6, vfr_native.fps);
+        check::require(native_dur_s >= 3.5 && native_dur_s <= 4.1 && vfr_native.count < 130,
+                       "read_clip(vfr, 0, 0.0) keeps ~3.8s duration without r_fps duplication");
+
+        const engine::Clip vfr_scaled = engine::read_clip(
+            vfr_mp4, 0, 24.0, {}, {engine::ClipScaleMode::max_megapixels, 0, 0, 0.002, "area"});
+        check::require(vfr_scaled.count == vfr_24.count && vfr_scaled.width < 128 && vfr_scaled.height < 96 &&
+                           (vfr_scaled.width % 2) == 0 && (vfr_scaled.height % 2) == 0,
+                       "VFR single -vf chain combines fps and scale cleanly");
+
+        engine::VideoReader vfr_reader(vfr_mp4);
+        std::vector<std::uint8_t> vr_frame(os::checked_rgb_bytes(1, vfr_reader.height(), vfr_reader.width()));
+        int vr_count = 0;
+        while (vfr_reader.read_frame(vr_frame.data())) ++vr_count;
+        check::require(std::abs(vr_count - vfr_native.count) <= 2 && vr_count < 130,
+                       "VideoReader VFR frame count matches native avg-fps count, got " + std::to_string(vr_count));
+
+        const fs::path ntsc_23976 = dir / "cfr_24000_1001.mp4";
+        const fs::path ntsc_2997 = dir / "cfr_30000_1001.mp4";
+        run_args({ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=24000/1001:duration=1.0",
+                  "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", parse::utf8_from_path(ntsc_23976)});
+        run_args({ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30000/1001:duration=1.0",
+                  "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", parse::utf8_from_path(ntsc_2997)});
+        const engine::ClipProbe p_23976 = engine::probe_clip(ntsc_23976);
+        const engine::ClipProbe p_2997 = engine::probe_clip(ntsc_2997);
+        check::require(!p_23976.is_vfr && p_23976.fps > 23.9 && p_23976.fps < 24.0,
+                       "24000/1001 CFR probes is_vfr=false");
+        check::require(!p_2997.is_vfr && p_2997.fps > 29.9 && p_2997.fps < 30.0,
+                       "30000/1001 CFR probes is_vfr=false");
+
+        const std::string missing_avg_raw =
+            "[STREAM]\r\n"
+            "codec_type=video\r\n"
+            "codec_name=h264\r\n"
+            "width=320\r\n"
+            "height=240\r\n"
+            "avg_frame_rate=0/0\r\n"
+            "r_frame_rate=30/1\r\n"
+            "duration=N/A\r\n"
+            "nb_frames=N/A\r\n"
+            "[/STREAM]\r\n"
+            "[FORMAT]\r\n"
+            "duration=4.500000\r\n"
+            "[/FORMAT]\r\n";
+        const engine::ClipProbe p_no_avg = engine::media_detail::parse_clip_probe(missing_avg_raw, "missing_avg");
+        check::require(p_no_avg.is_vfr && !p_no_avg.has_avg_fps &&
+                           std::abs(p_no_avg.fps - 30.0) < 1e-6 && std::abs(p_no_avg.duration_s - 4.5) < 1e-6,
+                       "avg_frame_rate=0/0 probes is_vfr=true with CRLF stripping and format duration fallback");
+      }
+
+      {
+        const fs::path big_png = dir / "scale_320x240.png";
+        const fs::path big_mp4 = dir / "scale_320x240.mp4";
+        constexpr int k_bw = 320, k_bh = 240, k_bf = 8;
+        std::vector<std::uint8_t> img_rgb(os::checked_rgb_bytes(1, k_bh, k_bw), 255u);
+        for (int y = 0; y < k_bh; ++y) {
+          for (int x = 0; x < k_bw / 2; ++x) {
+            const std::size_t off = (std::size_t(y) * k_bw + x) * 3;
+            img_rgb[off + 0] = 0;
+            img_rgb[off + 1] = 0;
+            img_rgb[off + 2] = 0;
+          }
+        }
+        engine::write_png(img_rgb.data(), k_bw, k_bh, big_png);
+        std::vector<std::uint8_t> vid_rgb(os::checked_rgb_bytes(k_bf, k_bh, k_bw));
+        for (int f = 0; f < k_bf; ++f)
+          std::memcpy(vid_rgb.data() + std::size_t(f) * img_rgb.size(), img_rgb.data(), img_rgb.size());
+        tela_outputs vout{};
+        vout.frames = vid_rgb.data();
+        vout.frame_count = k_bf;
+        vout.width = k_bw;
+        vout.height = k_bh;
+        engine::write_clip(vout, big_mp4, {16, "yuv420p", "libx264", "ultrafast"}, 24.0);
+
+        const engine::MaskSpec img_mask{.path = big_png};
+        const std::vector<float> m_img = engine::inpaint::load_mask(img_mask, 1, 48, 64);
+        check::require(m_img.size() == 64u * 48u && m_img[24u * 64u + 4u] < 0.05f && m_img[24u * 64u + 60u] > 0.95f,
+                       "load_mask image exact bilinear downscale preserves mask polarity");
+        const engine::MaskSpec vid_mask{.path = big_mp4};
+        const std::vector<float> m_vid = engine::inpaint::load_mask(vid_mask, 4, 48, 64, 24.0);
+        check::require(m_vid.size() == 4u * 64u * 48u && m_vid[24u * 64u + 4u] < 0.05f &&
+                           m_vid[24u * 64u + 60u] > 0.95f,
+                       "load_mask video exact bilinear downscale preserves mask polarity");
+
+        const engine::ClipScale cover_scale{engine::ClipScaleMode::cover, 128, 96, 0.0, "lanczos"};
+        const engine::inpaint::CanvasMedia cm_img = engine::inpaint::load_canvas(big_png, 1, 24.0, cover_scale);
+        const engine::inpaint::CanvasMedia cm_vid = engine::inpaint::load_canvas(big_mp4, 4, 24.0, cover_scale);
+        check::require(cm_img.width == 128 && cm_img.height == 96 && cm_img.count == 1,
+                       "load_canvas image honors ClipScale cover");
+        check::require(cm_vid.width == 128 && cm_vid.height == 96 && cm_vid.count == 4,
+                       "load_canvas video honors ClipScale cover");
+
+        const engine::ControlFrames cf_img = engine::load_control_frames(big_png, 3, 64, 64, 24.0);
+        const engine::ControlFrames cf_vid = engine::load_control_frames(big_mp4, 4, 64, 64, 24.0);
+        check::require(cf_img.width == 64 && cf_img.height == 64 && cf_img.frames == 3 &&
+                           cf_img.src_width < k_bw && cf_img.src_height < k_bh,
+                       "load_control_frames image downscales at decode time via cover");
+        check::require(cf_vid.width == 64 && cf_vid.height == 64 && cf_vid.frames == 4 &&
+                           cf_vid.src_width < k_bw && cf_vid.src_height < k_bh,
+                       "load_control_frames video downscales at decode time via cover");
       }
     }
   });

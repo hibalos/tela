@@ -61,7 +61,8 @@ void conv_transpose1d(const Seq1d& x, const float* weight, const float* bias, co
                       void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 
 void zero_seq1d_halos(const Seq1d& seq, cudaStream_t stream);
-void snake1d(const Seq1d& x, const float* alpha, const Seq1d& y, cudaStream_t stream);
+void snake1d(const Seq1d& x, const float* alpha, const Seq1d& y, cudaStream_t stream,
+             const float* inv_beta = nullptr);
 void grouped_conv1d_f32(const Seq1d& x, const float* weight, const float* bias, const Conv1dParams& p,
                         const Seq1d& y, cudaStream_t stream);
 void transpose1d_f32(const Seq1d& x, const float* weight, const float* bias, const Conv1dParams& p, const Seq1d& y,

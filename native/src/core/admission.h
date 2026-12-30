@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -13,6 +14,8 @@
 namespace tela::admission {
 
 enum class ResourceKind : std::uint8_t { device, process, ram, commit, cgroup, pin, disk };
+inline constexpr std::size_t k_resource_kind_count = static_cast<std::size_t>(ResourceKind::disk) + 1;
+static_assert(k_resource_kind_count == 7 && static_cast<std::size_t>(ResourceKind::device) == 0);
 
 struct Resource {
   ResourceKind kind = ResourceKind::device;
@@ -82,14 +85,33 @@ class Ledger {
     bool is_backed() const noexcept { return owner_ != nullptr && backed_; }
     void back(const Action& acquire, const Action& undo = {});
     void absorb(Grant&& other);
-    void release(const Action& fence_and_return);
-    void teardown(const Action& fence_and_return) noexcept;
-    void teardown_bytes(std::size_t bytes, const Action& fence_and_return) noexcept;
+    template <std::invocable F>
+    void release(F&& fence_and_return) {
+      release_impl(std::nullopt, borrow(fence_and_return));
+    }
+    template <std::invocable F>
+    void teardown(F&& fence_and_return) noexcept {
+      teardown_impl(std::nullopt, borrow(fence_and_return));
+    }
+    template <std::invocable F>
+    void teardown_bytes(std::size_t bytes, F&& fence_and_return) noexcept {
+      teardown_impl(bytes, borrow(fence_and_return));
+    }
    private:
     friend class Ledger;
+    struct ActionRef {
+      void (*call)(void*) = nullptr;
+      void* ctx = nullptr;
+      void operator()() const { call(ctx); }
+    };
+    template <class F>
+    static ActionRef borrow(F& fn) noexcept {
+      return {+[](void* p) { (*static_cast<F*>(p))(); },
+              const_cast<void*>(static_cast<const void*>(std::addressof(fn)))};
+    }
     void withdraw() noexcept;
-    void release_impl(std::optional<std::size_t> partial, const Action& fn);
-    void teardown_impl(std::optional<std::size_t> partial, const Action& fn) noexcept;
+    void release_impl(std::optional<std::size_t> partial, ActionRef fn);
+    void teardown_impl(std::optional<std::size_t> partial, ActionRef fn) noexcept;
     struct Debit {
       std::size_t index = 0;
       std::size_t bytes = 0;

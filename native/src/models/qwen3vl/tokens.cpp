@@ -1,13 +1,72 @@
 #include "models/qwen3vl/tokens.h"
 
+#include "core/os.h"
+#include "core/parse.h"
+
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace tela::text_encoder {
+namespace {
+
+std::string read_tokenizer_file(const std::filesystem::path& path) {
+  constexpr std::size_t k_max_bytes = std::size_t(64) << 20;
+  os::FileReader reader(path);
+  const std::size_t size = reader.size_bytes();
+  if (size > k_max_bytes) {
+    throw std::runtime_error("tokenizer: file exceeds 64 MiB limit: " + parse::utf8_from_path(path));
+  }
+  std::string out(size, '\0');
+  std::size_t off = 0;
+  while (off < size) {
+    const std::size_t n = reader.read_some(
+        std::span<std::byte>(reinterpret_cast<std::byte*>(out.data() + off), size - off));
+    if (n == 0) break;
+    off += n;
+  }
+  out.resize(off);
+  return out;
+}
+
+}
+
+seppia::text::Tokenizer load_tokenizer_dir(
+    const std::filesystem::path& path,
+    std::span<const std::pair<std::string_view, std::int32_t>> extra_added) {
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(path, ec)) {
+    return seppia::text::Tokenizer::from_json(read_tokenizer_file(path), extra_added);
+  }
+  if (!std::filesystem::is_directory(path, ec)) {
+    throw std::runtime_error("tokenizer: path does not exist: " + parse::utf8_from_path(path));
+  }
+  const std::filesystem::path tok_json = path / "tokenizer.json";
+  if (std::filesystem::is_regular_file(tok_json, ec)) {
+    return seppia::text::Tokenizer::from_json(read_tokenizer_file(tok_json), extra_added);
+  }
+  const std::filesystem::path vocab_json = path / "vocab.json";
+  const std::filesystem::path merges_txt = path / "merges.txt";
+  if (std::filesystem::is_regular_file(vocab_json, ec) && std::filesystem::is_regular_file(merges_txt, ec)) {
+    const std::string vocab = read_tokenizer_file(vocab_json);
+    const std::string merges = read_tokenizer_file(merges_txt);
+    const std::filesystem::path cfg_json = path / "tokenizer_config.json";
+    const std::string cfg = std::filesystem::is_regular_file(cfg_json, ec) ? read_tokenizer_file(cfg_json) : "";
+    return seppia::text::Tokenizer::from_vocab_merges(vocab, merges, cfg, extra_added);
+  }
+  throw std::runtime_error("tokenizer: missing tokenizer.json or vocab.json+merges.txt in " +
+                           parse::utf8_from_path(path));
+}
+
+std::int32_t require_token_id(const seppia::text::Tokenizer& tokenizer, std::string_view token) {
+  if (const auto id = tokenizer.token_id(token)) return *id;
+  throw std::runtime_error("tokenizer: unknown special token: " + std::string(token));
+}
 
 std::pair<int, int> smart_resize(int height, int width, int patch, int merge) {
   if (height <= 0 || width <= 0) throw std::runtime_error("tokens: picture dimensions must be positive");
@@ -29,21 +88,21 @@ std::pair<int, int> smart_resize(int height, int width, int patch, int merge) {
   return {h_bar, w_bar};
 }
 
-void append_text(Tokens& out, const text::Tokenizer& tokenizer, std::string_view text) {
+void append_text(Tokens& out, const seppia::text::Tokenizer& tokenizer, std::string_view text) {
   if (text.empty()) return;
-  const std::vector<std::int32_t> ids = tokenizer.encode(text);
+  const std::vector<std::int32_t> ids = tokenizer.encode(text, true);
   out.ids.insert(out.ids.end(), ids.begin(), ids.end());
   out.tags.insert(out.tags.end(), ids.size(), 1);
 }
 
-void append_vision(Tokens& out, const text::Tokenizer& tokenizer, int height, int width, int patch, int merge,
+void append_vision(Tokens& out, const seppia::text::Tokenizer& tokenizer, int height, int width, int patch, int merge,
                    std::vector<std::pair<int, int>>& spans) {
   const auto [hb, wb] = smart_resize(height, width, patch, merge);
   const Grid grid{hb / patch, wb / patch};
   const int mh = grid.h / merge, mw = grid.w / merge;
   const int count = mh * mw;
 
-  out.ids.push_back(tokenizer.special_id("<|vision_start|>"));
+  out.ids.push_back(require_token_id(tokenizer, "<|vision_start|>"));
   out.tags.push_back(0);
   const int start = int(out.ids.size());
   out.ids.resize(std::size_t(start) + count, 0);
@@ -51,7 +110,7 @@ void append_vision(Tokens& out, const text::Tokenizer& tokenizer, int height, in
   for (int k = 0; k < count; ++k) out.vision.push_back(start + k);
   out.grids.push_back(grid);
   spans.emplace_back(start, count);
-  out.ids.push_back(tokenizer.special_id("<|vision_end|>"));
+  out.ids.push_back(require_token_id(tokenizer, "<|vision_end|>"));
   out.tags.push_back(0);
 }
 

@@ -117,9 +117,17 @@ __global__ void normalize_feathered_kernel(float* __restrict__ data, const float
   if (w > 0.0f) data[idx] /= w;
 }
 
-template <bool ApplySilu>
+template <NormAct Act>
+__device__ __forceinline__ float apply_norm_act(float v) {
+  if constexpr (Act == NormAct::silu) return __fdiv_rn(v, 1.0f + expf(-v));
+  if constexpr (Act == NormAct::relu) return fmaxf(v, 0.0f);
+  return v;
+}
+
+template <bool HasGamma, NormAct Act>
 __global__ void rms_norm_3d_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ gamma,
-                                   __nv_bfloat16* __restrict__ out, int rows, int cols, float scale) {
+                                   __nv_bfloat16* __restrict__ out, int rows, int cols, float scale_or_inv_cols,
+                                   float eps) {
   const int lane = threadIdx.x & (k_warp_size - 1);
   const int warp = threadIdx.x >> 5;
   const int row = blockIdx.x * k_warps_per_block + warp;
@@ -134,18 +142,26 @@ __global__ void rms_norm_3d_kernel(const __nv_bfloat16* __restrict__ x, const fl
     sum_sq = fmaf(v, v, sum_sq);
   }
   sum_sq = kernels::warp_reduce_sum(sum_sq);
-  const float inv = scale / fmaxf(sqrtf(sum_sq), k_rms_eps);
+  float inv = 0.0f;
+  if constexpr (HasGamma) {
+    (void)eps;
+    inv = scale_or_inv_cols / fmaxf(sqrtf(sum_sq), k_rms_eps);
+  } else {
+    (void)gamma;
+    inv = rsqrtf(sum_sq * scale_or_inv_cols + eps);
+  }
 
   for (int c = lane; c < cols; c += k_warp_size) {
-    float v = to_f32(row_in[c]) * inv * gamma[c];
-    if constexpr (ApplySilu) v = __fdiv_rn(v, 1.0f + expf(-v));
-    row_out[c] = from_f32<__nv_bfloat16>(v);
+    float v = to_f32(row_in[c]) * inv;
+    if constexpr (HasGamma) v *= gamma[c];
+    row_out[c] = from_f32<__nv_bfloat16>(apply_norm_act<Act>(v));
   }
 }
 
-template <bool ApplySilu, int SubWarp, int MaxVecsPerLane>
+template <bool HasGamma, NormAct Act, int SubWarp, int MaxVecsPerLane>
 __global__ void rms_norm_3d_vec8_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ gamma,
-                                        __nv_bfloat16* __restrict__ out, int rows, int cols_vec, float scale) {
+                                        __nv_bfloat16* __restrict__ out, int rows, int cols_vec,
+                                        float scale_or_inv_cols, float eps) {
   constexpr int k_rows_per_block = 128 / SubWarp;
   const int sub_lane = threadIdx.x & (SubWarp - 1);
   const int sub_id = threadIdx.x / SubWarp;
@@ -154,7 +170,7 @@ __global__ void rms_norm_3d_vec8_kernel(const __nv_bfloat16* __restrict__ x, con
 
   const uint4* row_in = valid ? (reinterpret_cast<const uint4*>(x) + std::size_t(row) * cols_vec) : nullptr;
   uint4* row_out = valid ? (reinterpret_cast<uint4*>(out) + std::size_t(row) * cols_vec) : nullptr;
-  const float4* g4 = reinterpret_cast<const float4*>(gamma);
+  const float4* g4 = HasGamma ? reinterpret_cast<const float4*>(gamma) : nullptr;
 
   uint4 cached[MaxVecsPerLane];
   float sum_sq = 0.0f;
@@ -175,7 +191,14 @@ __global__ void rms_norm_3d_vec8_kernel(const __nv_bfloat16* __restrict__ x, con
     sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, mask);
   }
   if (!valid) return;
-  const float inv = scale / fmaxf(sqrtf(sum_sq), k_rms_eps);
+  float inv = 0.0f;
+  if constexpr (HasGamma) {
+    (void)eps;
+    inv = scale_or_inv_cols / fmaxf(sqrtf(sum_sq), k_rms_eps);
+  } else {
+    (void)g4;
+    inv = rsqrtf(sum_sq * scale_or_inv_cols + eps);
+  }
 
 #pragma unroll
   for (int it = 0; it < MaxVecsPerLane; ++it) {
@@ -183,18 +206,49 @@ __global__ void rms_norm_3d_vec8_kernel(const __nv_bfloat16* __restrict__ x, con
     if (cv < cols_vec) {
       float fv[8];
       kernels::unpack_bf16x8(cached[it], fv);
-      const float4 ga = g4[cv * 2];
-      const float4 gb = g4[cv * 2 + 1];
-      const float g[8] = {ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w};
+      if constexpr (HasGamma) {
+        const float4 ga = g4[cv * 2];
+        const float4 gb = g4[cv * 2 + 1];
+        const float g[8] = {ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w};
 #pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        float v = fv[k] * inv * g[k];
-        if constexpr (ApplySilu) v = __fdiv_rn(v, 1.0f + expf(-v));
-        fv[k] = v;
+        for (int k = 0; k < 8; ++k) fv[k] = apply_norm_act<Act>(fv[k] * inv * g[k]);
+      } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) fv[k] = apply_norm_act<Act>(fv[k] * inv);
       }
       row_out[cv] = kernels::pack_bf16x8(fv);
     }
   }
+}
+
+template <bool HasGamma, NormAct Act>
+void launch_rms_norm_3d(const __nv_bfloat16* x, const float* gamma, __nv_bfloat16* out, int rows, int cols,
+                        float scale_or_inv_cols, float eps, cudaStream_t stream) {
+  const bool gamma_aligned = !HasGamma || is_aligned16(gamma);
+  if ((cols % 8 == 0) && cols <= 768 && is_aligned16(x) && gamma_aligned && is_aligned16(out)) {
+    const int cols_vec = cols / 8;
+    if (cols_vec <= 8) {
+      const unsigned grid = blocks_for(std::size_t(rows), 16);
+      rms_norm_3d_vec8_kernel<HasGamma, Act, 8, 1>
+          <<<grid, 128, 0, stream>>>(x, gamma, out, rows, cols_vec, scale_or_inv_cols, eps);
+    } else if (cols_vec <= 16) {
+      const unsigned grid = blocks_for(std::size_t(rows), 8);
+      rms_norm_3d_vec8_kernel<HasGamma, Act, 16, 1>
+          <<<grid, 128, 0, stream>>>(x, gamma, out, rows, cols_vec, scale_or_inv_cols, eps);
+    } else if (cols_vec <= 32) {
+      const unsigned grid = blocks_for(std::size_t(rows), 4);
+      rms_norm_3d_vec8_kernel<HasGamma, Act, 32, 1>
+          <<<grid, 128, 0, stream>>>(x, gamma, out, rows, cols_vec, scale_or_inv_cols, eps);
+    } else {
+      const unsigned grid = blocks_for(std::size_t(rows), 4);
+      rms_norm_3d_vec8_kernel<HasGamma, Act, 32, 3>
+          <<<grid, 128, 0, stream>>>(x, gamma, out, rows, cols_vec, scale_or_inv_cols, eps);
+    }
+    return;
+  }
+  const unsigned grid = blocks_for(std::size_t(rows), k_warps_per_block);
+  const unsigned threads = k_warps_per_block * k_warp_size;
+  rms_norm_3d_kernel<HasGamma, Act><<<grid, threads, 0, stream>>>(x, gamma, out, rows, cols, scale_or_inv_cols, eps);
 }
 
 __global__ void f32_bias_to_bf16_kernel(const float* __restrict__ src, const float* __restrict__ bias,
@@ -595,32 +649,29 @@ void rms_norm_3d(const __nv_bfloat16* x, const float* gamma, __nv_bfloat16* out,
   TELA_CHECK(!overlaps(out, x_bytes, x, x_bytes) && !overlaps(out, x_bytes, gamma, g_bytes),
            "rms_norm_3d: out overlaps x or gamma");
   const float scale = std::sqrt(float(cols));
-  if ((cols % 8 == 0) && cols <= 768 && is_aligned16(x) && is_aligned16(gamma) && is_aligned16(out)) {
-    const int cols_vec = cols / 8;
-    kernels::dispatch_bool(apply_silu, [&](auto silu_tag) {
-      constexpr bool k_silu = decltype(silu_tag)::value;
-      if (cols_vec <= 8) {
-        const unsigned grid = blocks_for(std::size_t(rows), 16);
-        rms_norm_3d_vec8_kernel<k_silu, 8, 1><<<grid, 128, 0, stream>>>(x, gamma, out, rows, cols_vec, scale);
-      } else if (cols_vec <= 16) {
-        const unsigned grid = blocks_for(std::size_t(rows), 8);
-        rms_norm_3d_vec8_kernel<k_silu, 16, 1><<<grid, 128, 0, stream>>>(x, gamma, out, rows, cols_vec, scale);
-      } else if (cols_vec <= 32) {
-        const unsigned grid = blocks_for(std::size_t(rows), 4);
-        rms_norm_3d_vec8_kernel<k_silu, 32, 1><<<grid, 128, 0, stream>>>(x, gamma, out, rows, cols_vec, scale);
-      } else {
-        const unsigned grid = blocks_for(std::size_t(rows), 4);
-        rms_norm_3d_vec8_kernel<k_silu, 32, 3><<<grid, 128, 0, stream>>>(x, gamma, out, rows, cols_vec, scale);
-      }
-    });
-    CUDA_CHECK(cudaGetLastError());
-    return;
+  if (apply_silu) launch_rms_norm_3d<true, NormAct::silu>(x, gamma, out, rows, cols, scale, 0.0f, stream);
+  else launch_rms_norm_3d<true, NormAct::none>(x, gamma, out, rows, cols, scale, 0.0f, stream);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void rms_norm_no_affine_3d(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols, float eps, NormAct act,
+                           cudaStream_t stream) {
+  TELA_CHECK(x != nullptr && out != nullptr, "rms_norm_no_affine_3d: null pointer");
+  TELA_CHECK(rows > 0 && cols > 0 && eps > 0.0f && std::isfinite(eps), "rms_norm_no_affine_3d: invalid dimensions");
+  const std::size_t x_bytes = std::size_t(rows) * cols * sizeof(__nv_bfloat16);
+  TELA_CHECK(!overlaps(out, x_bytes, x, x_bytes), "rms_norm_no_affine_3d: out overlaps x");
+  const float inv_cols = 1.0f / float(cols);
+  switch (act) {
+    case NormAct::none:
+      launch_rms_norm_3d<false, NormAct::none>(x, nullptr, out, rows, cols, inv_cols, eps, stream);
+      break;
+    case NormAct::silu:
+      launch_rms_norm_3d<false, NormAct::silu>(x, nullptr, out, rows, cols, inv_cols, eps, stream);
+      break;
+    case NormAct::relu:
+      launch_rms_norm_3d<false, NormAct::relu>(x, nullptr, out, rows, cols, inv_cols, eps, stream);
+      break;
   }
-  const unsigned grid = blocks_for(std::size_t(rows), k_warps_per_block);
-  const unsigned threads = k_warps_per_block * k_warp_size;
-  kernels::dispatch_bool(apply_silu, [&](auto silu_tag) {
-    rms_norm_3d_kernel<decltype(silu_tag)::value><<<grid, threads, 0, stream>>>(x, gamma, out, rows, cols, scale);
-  });
   CUDA_CHECK(cudaGetLastError());
 }
 

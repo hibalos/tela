@@ -341,7 +341,7 @@ AdalnLayerInfo inspect_adaln_layer(const Safetensors& file, const std::filesyste
     sc.resize(static_cast<std::size_t>(rows));
     quant::read_int8_row_scales(file, tensor_prefix, rows, sc.data());
     if (quant::has_comfy_quant(file, tensor_prefix)) {
-      convrot_gs = quant::read_int8_convrot_groupsize(file, tensor_prefix, k_time_out_dim);
+      convrot_gs = quant::require_convrot_groupsize(file, tensor_prefix, k_time_out_dim);
     }
   } else {
     throw std::runtime_error(path.string() + ": " + w_key + " has unsupported dtype " + dtype_name(wv.dtype));

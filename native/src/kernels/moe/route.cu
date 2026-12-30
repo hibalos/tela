@@ -115,7 +115,7 @@ smem_scatter_kernel(const std::int32_t* __restrict__ idx, int tokens, int expert
     const int c = sh_counts[tid];
     if (tid == experts - 1) *w.tiles_n = t0 + (c + tr - 1) / tr;
     for (int i = 0; i * tr < c; ++i) {
-      w.tiles[t0 + i] = TileDesc{tid, o + i * tr, min(tr, c - i * tr), 0};
+      w.tiles[t0 + i] = TileSpec{tid, o + i * tr, min(tr, c - i * tr), 0};
     }
   }
   __syncthreads();
@@ -161,7 +161,7 @@ generic_scatter_kernel(const std::int32_t* __restrict__ idx, int tokens, int exp
       const int c = w.counts[e];
       const int nt = c > 0 ? (c + tr - 1) / tr : 0;
       for (int i = 0; i < nt; ++i) {
-        w.tiles[tile_off + i] = TileDesc{e, pair_off + i * tr, min(tr, c - i * tr), 0};
+        w.tiles[tile_off + i] = TileSpec{e, pair_off + i * tr, min(tr, c - i * tr), 0};
       }
       w.counts[e] = pair_off;
       pair_off += c;

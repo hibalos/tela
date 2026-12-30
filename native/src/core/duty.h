@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/check.h"
+#include "core/duty_state.h"
 
 #include <algorithm>
 #include <atomic>
@@ -89,19 +90,25 @@ inline void pace(cudaStream_t stream) {
 struct DutyScope {
   std::optional<DutyPacer> pacer;
   DutyPacer* prev = nullptr;
+  int prev_duty = 0;
   bool active = false;
 
   explicit DutyScope(int duty, const std::atomic<bool>* stop = nullptr) noexcept {
     if (duty < DutyPacer::k_max_duty) {
       pacer.emplace(duty, stop);
       prev = active_pacer_slot();
+      prev_duty = active_pacer_duty_slot();
       active_pacer_slot() = &*pacer;
+      active_pacer_duty_slot() = pacer->duty();
       active = true;
     }
   }
 
   ~DutyScope() noexcept {
-    if (active) active_pacer_slot() = prev;
+    if (active) {
+      active_pacer_slot() = prev;
+      active_pacer_duty_slot() = prev_duty;
+    }
   }
 
   DutyScope(const DutyScope&) = delete;

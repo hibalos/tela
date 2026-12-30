@@ -13,8 +13,8 @@
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
-#include "core/safetensors.h"
-#include "core/spill_file.h"
+#include "core/safetensors_cuda.h"
+#include "core/spill_file_cuda.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
@@ -664,9 +664,9 @@ struct DecodeChoice {
 };
 
 std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) {
-  if (vram_budget == 0) return std::numeric_limits<std::size_t>::max();
-  if (cuda::try_device_vram_info()) return vram::usable_bytes(-1, owned_bytes, vram_budget);
-  return vram::budget_from_raw(vram_budget);
+  std::optional<std::size_t> live_usable;
+  if (cuda::try_device_vram_info()) live_usable = vram::usable_bytes(-1, owned_bytes, vram_budget);
+  return resolve_decode_budget(vram_budget, live_usable);
 }
 
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
@@ -1193,14 +1193,25 @@ std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
   return static_weights_bytes() + LayerTable::ram_bytes(layer_slot_bytes(precision), k_dec_layers);
 }
 
-std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
-  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(precision), precision,
-                              usable_decode_budget(vram_budget), false)
+std::size_t resolve_decode_budget(std::size_t vram_budget,
+                                  std::optional<std::size_t> live_usable_bytes) noexcept {
+  if (live_usable_bytes) return *live_usable_bytes;
+  return vram_budget == 0 ? std::numeric_limits<std::size_t>::max() : vram::budget_from_raw(vram_budget);
+}
+
+std::size_t Decoder::scratch_bytes_for_limit(int t, int h, int w, DecodePrecision precision, std::size_t limit_bytes) {
+  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(precision), precision, limit_bytes,
+                              false)
       .bytes;
 }
 
-std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
-  return Decoder::scratch_bytes(t, h, w, impl_->precision, impl_->vram_budget_bytes);
+std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget,
+                                   std::size_t owned_bytes) {
+  return scratch_bytes_for_limit(t, h, w, precision, usable_decode_budget(vram_budget, owned_bytes));
+}
+
+std::size_t Decoder::scratch_bytes(int t, int h, int w, std::size_t owned_bytes) const {
+  return Decoder::scratch_bytes(t, h, w, impl_->precision, impl_->vram_budget_bytes, owned_bytes);
 }
 
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_bytes,

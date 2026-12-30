@@ -54,12 +54,22 @@ def parse_manifest(manifest_path: Path) -> list[tuple[str, str, str | None]]:
     return entries
 
 
-def verify(root: Path, manifest_path: Path, seppia_dir: Path | None = None) -> tuple[int, list[str]]:
+def verify(
+    root: Path,
+    manifest_path: Path,
+    seppia_dir: Path | None = None,
+    prefixes: list[str] | None = None,
+) -> tuple[int, list[str]]:
     errors: list[str] = []
     try:
         entries = parse_manifest(manifest_path)
     except ValueError as exc:
         return 0, [str(exc)]
+
+    if prefixes:
+        entries = [e for e in entries if any(e[1].startswith(p) for p in prefixes)]
+        if not entries:
+            return 0, [f"{manifest_path}: no entries match prefixes {prefixes}"]
 
     for expected, tela_rel, seppia_rel in entries:
         tela_file = root / tela_rel
@@ -102,6 +112,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional local seppia checkout to cross-check byte-identical upstream digests",
     )
+    ap.add_argument(
+        "--prefix",
+        action="append",
+        default=None,
+        help="Optional tela-path prefix filter (repeatable), e.g. native/third_party/seppia/",
+    )
     args = ap.parse_args(argv)
     root = args.root.resolve()
     manifest = args.manifest if args.manifest is not None else (root / DEFAULT_MANIFEST)
@@ -109,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest = (root / manifest).resolve()
     seppia_dir = args.seppia_dir.resolve() if args.seppia_dir is not None else None
 
-    count, errors = verify(root, manifest, seppia_dir)
+    count, errors = verify(root, manifest, seppia_dir, args.prefix)
     if errors:
         for err in errors:
             print(f"FAIL: {err}", file=sys.stderr)

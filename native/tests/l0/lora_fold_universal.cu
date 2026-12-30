@@ -105,7 +105,7 @@ void test_lora_ranks_and_stacks(const fs::path& dir, cudaStream_t stream, int& c
   {
     constexpr int slice = 48, rows = 3 * slice, cols = 64, R = 8;
     const std::vector<lora::Linear> lins{{"blocks.0.attn.qkv_proj", rows, cols}};
-    const lora::KeyPolicy pol{
+    const lora::KeyOps pol{
         .alias = [](const void*, std::string_view k) -> std::optional<lora::Alias> {
           if (k == "q") return lora::Alias{"blocks.0.attn.qkv_proj", 0, false};
           if (k == "k") return lora::Alias{"blocks.0.attn.qkv_proj", 48, false};

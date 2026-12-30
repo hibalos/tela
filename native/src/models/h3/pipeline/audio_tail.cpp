@@ -209,9 +209,10 @@ bool proxy(model::Model& net, const model::Options& opts, engine::Codecs& codecs
   const auto horizontal = os::checked_rgb_bytes(int(sizeof(float)), h * model::latent_pixels, pw);
   const auto decode_host = checked::add(checked::add(bytes, horizontal), checked::mul(2, chunk));
   const auto host = checked::add(decode_host, vae::Decoder::host_bytes(opts.vae_decode_precision));
-  const auto decode = codecs.decode_scratch_bytes(t, h, w);
+  const auto decode = codecs.decode_scratch_bytes(t, h, w, 0, engine::AudioMode::forced, {}, false, net.arena.capacity());
   if (!admit(gpu::Phase::decode, decode, host)) return false;
-  const auto after_eviction = codecs.decode_scratch_bytes(t, h, w);
+  const auto after_eviction =
+      codecs.decode_scratch_bytes(t, h, w, 0, engine::AudioMode::forced, {}, false, net.arena.capacity());
   if (after_eviction > decode && !admit(gpu::Phase::decode, after_eviction, host)) return false;
   ProxySink sink(ph, pw);
   {

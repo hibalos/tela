@@ -3,14 +3,12 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "models/common/quantize.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <format>
-#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -38,16 +36,32 @@ bool decode_key(std::string_view hex, std::array<std::uint8_t, 32>& out) noexcep
   return true;
 }
 
+bool read_exact(os::FileReader& reader, std::span<std::byte> dst) {
+  std::size_t off = 0;
+  while (off < dst.size()) {
+    const std::size_t n = reader.read_some(dst.subspan(off));
+    if (n == 0) return false;
+    off += n;
+  }
+  return true;
+}
+
 bool read_entry(const fs::path& path, const std::array<std::uint8_t, 32>& key, std::uint32_t version,
                 std::vector<std::byte>& out, bool& opened, bool& sized) {
-  std::ifstream in(path, std::ios::binary | std::ios::ate);
-  opened = in.is_open();
-  const std::streamoff size = opened ? static_cast<std::streamoff>(in.tellg()) : std::streamoff(-1);
-  sized = size >= 0;
-  if (size < static_cast<std::streamoff>(k_header_bytes)) return false;
+  os::FileReader in;
+  try {
+    in = os::FileReader(path);
+  } catch (const std::exception&) {
+    opened = false;
+    sized = false;
+    return false;
+  }
+  opened = true;
+  const std::size_t size = in.size_bytes();
+  sized = true;
+  if (size < k_header_bytes) return false;
   std::array<std::byte, k_header_bytes> hdr{};
-  in.seekg(0, std::ios::beg);
-  if (!in.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(k_header_bytes))) return false;
+  if (!read_exact(in, hdr)) return false;
   std::uint32_t ver = 0;
   std::uint64_t bytes = 0;
   std::memcpy(&ver, hdr.data() + 8, 4);
@@ -56,7 +70,7 @@ bool read_entry(const fs::path& path, const std::array<std::uint8_t, 32>& key, s
       std::memcmp(hdr.data() + 12, key.data(), 32) != 0 || bytes != static_cast<std::uint64_t>(size) - k_header_bytes)
     return false;
   std::vector<std::byte> buf(static_cast<std::size_t>(bytes));
-  if (bytes > 0 && !in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(bytes))) return false;
+  if (bytes > 0 && !read_exact(in, buf)) return false;
   out = std::move(buf);
   return true;
 }
@@ -64,7 +78,7 @@ bool read_entry(const fs::path& path, const std::array<std::uint8_t, 32>& key, s
 }
 
 void BlobStore::sweep_once() const noexcept {
-  if (!swept_.exchange(true, std::memory_order_acq_rel)) quant::sweep_stale_temps(dir_, "blob_store");
+  if (!swept_.exchange(true, std::memory_order_acq_rel)) os::sweep_stale_temps(dir_, "blob_store");
 }
 
 bool BlobStore::load(std::string_view key_hex, std::vector<std::byte>& out) const noexcept {

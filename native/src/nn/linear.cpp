@@ -177,10 +177,10 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
       throw std::invalid_argument("Linear: branch LoRA requires CodedTensor::plain");
     if (cg)
       lora::branch_gate(lin.branch, in_kind, plain.data, n, lin.in_features(), cg->raw(), br_ws.data, c.stream,
-                        lin.out_features());
+                        lin.out_features(), c.sigma_dev);
     else
       lora::branch(lin.branch, in_kind, plain.data, n, lin.in_features(), dst.data, br_ws.data, c.stream,
-                   lin.out_features());
+                   lin.out_features(), c.sigma_dev);
   };
   if (out_mode == OutMode::add_gate) {
     const Gate cg = gate_out->slice(local, n);

@@ -67,7 +67,8 @@ PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int
     stop_workers();
     threads_ = 1;
     stop_ = false;
-    perf::state().note(note_tag_.c_str(), "worker_thread_failed");
+    const std::string detail = note_tag_ + ": worker_thread_failed";
+    perf::state().note("uploader_worker_thread_failed", detail.c_str());
   }
 }
 
@@ -78,7 +79,8 @@ bool PinnedUploader::ensure_gpu() {
   gpu_init_attempted_ = true;
   const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align_bytes;
   auto fail = [&](const char* reason, bool clear) {
-    perf::state().note(note_tag_.c_str(), reason);
+    const std::string detail = note_tag_ + ": " + reason;
+    perf::state().note("uploader_unpinned", detail.c_str());
     if (clear) clear_gpu_buffers();
     return false;
   };

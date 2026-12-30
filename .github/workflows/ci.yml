@@ -260,11 +260,21 @@ jobs:
           python3 scripts/premerge_gate.py --step ctest-cpu --build build
 
   linux-cpu-tsan:
-    name: Linux CPU Tests (GCC 13 · TSan + 5x MT Stress)
+    name: Linux CPU Tests (GCC 13 · ${{ matrix.label }})
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "TSan CPU Suite"
+            step: "ctest-cpu"
+            extra_args: ""
+          - label: "TSan 5x MT Stress"
+            step: "ctest-mt"
+            extra_args: "--repeat 5"
     steps:
       - uses: actions/checkout@v4
 
@@ -324,14 +334,13 @@ jobs:
           sccache --show-stats || true
           sccache --stop-server || true
 
-      - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
+      - name: Run ${{ matrix.label }} under TSan
         shell: bash
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           set -euo pipefail
-          python3 scripts/premerge_gate.py --step ctest-cpu --build build
-          python3 scripts/premerge_gate.py --step ctest-mt --build build --repeat 5
+          python3 scripts/premerge_gate.py --step "${{ matrix.step }}" --build build ${{ matrix.extra_args }}
 
   windows-cpu-tests:
     name: Windows CPU Tests (MSVC · CUDA 13.4 · sm_86;89;120 Release + DLLs)
@@ -469,8 +478,15 @@ jobs:
           PY=$(command -v python3 || command -v python)
           "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
           cg_bin="$(cygpath -u "$RUNNER_TEMP")/codec_gazer/bin"
-          doctor_json="$(PATH="${cg_bin}:$PATH" ./build/tela.exe doctor --json 2>/dev/null || true)"
+          set +e
+          doctor_json="$(PATH="${cg_bin}:$PATH" ./build/tela.exe doctor --json)"
+          doctor_rc=$?
+          set -e
           echo "$doctor_json"
+          if [[ "$doctor_rc" -ne 0 && "$doctor_rc" -ne 1 ]]; then
+            echo "error: tela.exe doctor --json exited unexpectedly with code $doctor_rc" >&2
+            exit "$doctor_rc"
+          fi
           grep -q '"codec_gazer": true' <<< "$doctor_json"
           grep -q '"cuda_toolkit": "13.4"' <<< "$doctor_json"
           grep -q '"l2_hints": true' <<< "$doctor_json"

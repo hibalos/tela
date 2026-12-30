@@ -21,6 +21,7 @@
 #include "models/h3/dit_spectral.h"
 #include "models/common/spectral_kernels.h"
 #include "models/h3/kernels/dit_embed.h"
+#include "models/h3/kernels/dwd_kernels.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -136,7 +137,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
     if (request.loop) request.loop->mods.push_back(std::move(mod));
   }
   upload(b.curve_t, t, stream);
-  embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream);
+  embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream, model.weights.curve_dim);
   upload(b.ranges, ranges, stream);
   if (b.row_mod) upload(b.row_mod, row_mod, stream);
   if (b.video_head_t) upload(b.video_head_t, video_head_t, stream);
@@ -826,9 +827,11 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
 
   const int inner = heads * head_dim;
   const bool has_control = request != nullptr && !request->control_latent.empty();
+  const int adaln_rank = model.weights.curve_dim > 0 ? model.weights.curve_dim : model::curve_dim;
   b = {};
   b.timesteps = s.timesteps;
   b.range_count = s.range_count;
+  b.curve_dim = adaln_rank;
   b.step_ranges_cap = s.step_ranges_cap;
   b.swiglu_chunk = sc.swiglu_chunk;
   b.swiglu_quant = sc.swiglu_quant;
@@ -866,10 +869,11 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.res_prev2, s.hist >= 2 ? s.floats : 0, setup, head);
   slots.add(b.text, std::size_t(s.text) * hidden, setup, head);
   slots.add(b.rope, std::size_t(s.rows) * 3 * rope_freqs * 4, setup, head);
-  slots.add(b.curve, std::size_t(s.steps) * s.timesteps * curve_dim, setup, head);
+  slots.add(b.curve, std::size_t(s.steps) * s.timesteps * b.curve_dim, setup, head);
   slots.add(b.ranges, std::size_t(s.steps) * s.range_count, setup, head);
-  slots.add(b.step_curve, std::size_t(s.timesteps) * curve_dim, setup, head);
+  slots.add(b.step_curve, std::size_t(s.timesteps) * b.curve_dim, setup, head);
   slots.add(b.step_ranges, std::size_t(s.step_ranges_cap), setup, head);
+  slots.add(b.step_sigma, 1, setup, head);
   if (s.use_row_mod) {
     b.row_mod_stride = s.rows;
     slots.add(b.row_mod, std::size_t(s.steps) * s.rows, setup, head);
@@ -1315,6 +1319,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   if (has_dwd && model.weights.adaln_unpruned)
     throw std::runtime_error(
         "dwd_adapter: --dwd-adapter requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`");
+  if (has_dwd && model.weights.curve_dim != dwd::k_t_dim)
+    throw std::runtime_error(std::format(
+        "dwd_adapter: --dwd-adapter requires AdaLN curve rank {} but DiT checkpoint has adaln_t_table rank {}",
+        dwd::k_t_dim, model.weights.curve_dim));
   Buffers& b = model.buffers;
   b.video_locked = (request.loop && request.loop->tail) || detail::is_video_locked(request);
   const int steps = int(request.sigmas.size()) - 1;
@@ -1377,9 +1385,24 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   coarse::Trace trace(model, request, attention,
                         std::span<const coarse::Branch>(branches.data(), has_cfg ? 2 : 1), stream);
 
+  const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
+  std::uint64_t prev_regime = has_sigma ? lora::sigma_regime_hash(model.weights.branch_factors, evals[0].sigma) : 0;
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
     trace.refresh(ev.step, stream);
+    if (has_sigma) {
+      const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
+      if (cur_regime != prev_regime) {
+        cache.have_prev = false;
+        cache.have_prev2 = false;
+        cache.have_metric = false;
+        cache.consec_skips = 0;
+        b.qkv_stats_valid.fill(false);
+        if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
+        if (has_cfg && cfg.plan.reblock_cache) cfg.plan.reblock_cache->invalidate(stream);
+        prev_regime = cur_regime;
+      }
+    }
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
     if (cur_no_kf != prev_no_kf) {
       auto rebind = [&](const layout::Layout& lay, __nv_bfloat16* rope, plan::Resources& res, void* state) {
@@ -1548,32 +1571,25 @@ bool has_heterogeneous_va_mask(const Request& request) noexcept {
 
 }
 
-plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
-  plan::Settings out = attention;
-  if (request.loop) {
-    out.variant = plan::Variant::dense;
-    out.reblock_reuse = false;
-    out.ref_cache = plan::RefCache::off;
-    out.ref_cache_mask = 0;
-    out.reuse_blocks = 0;
-    out.reuse_adaptive = false;
-    out.step_cache = plan::StepCache::off;
-    if (log_disable) perf::state().set_field("adapter_attention", "dense");
-    return out;
-  }
-  if (out.step_cache == plan::StepCache::liteca) {
-    const int steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0;
-    const char* reason = nullptr;
-    if (steps < liteca::k_min_steps) reason = "too_few_steps";
-    else if (request.spectral.active()) reason = "spectral_trace";
-    else if (request.layout_no_kf.rows > 0) reason = "keyframe_until";
-    else if (stage_count(request.sampler) > 1) reason = "multi_stage_sampler";
-    else if (needs_step_noise(request.sampler)) reason = "stochastic_sampler";
-    else if (request.guidance.has_slg()) reason = "slg";
-    else if (!request.dwd_adapter.empty() || request.stop_after_step > 0) reason = "dwd_or_early_stop";
-    else if (!request.control_latent.empty()) reason = "controlnet";
-    else if (has_heterogeneous_va_mask(request)) reason = "heterogeneous_mask";
+const char* liteca_disable_reason(const StepCacheCheck& check) noexcept {
+  if (check.steps < liteca::k_min_steps) return "too_few_steps";
+  if (check.has_spectral) return "spectral_trace";
+  if (check.has_keyframe_until) return "keyframe_until";
+  if (stage_count(check.sampler) > 1) return "multi_stage_sampler";
+  if (needs_step_noise(check.sampler)) return "stochastic_sampler";
+  if (check.has_slg) return "slg";
+  if (check.has_dwd || check.has_early_stop) return "dwd_or_early_stop";
+  if (check.has_control) return "controlnet";
+  if (check.has_heterogeneous_mask) return "heterogeneous_mask";
+  if (check.has_sigma_lora) return "sigma_lora";
+  return nullptr;
+}
 
+plan::Settings effective_step_attention(const StepCacheCheck& check, const plan::Settings& attention,
+                                        bool log_disable) {
+  plan::Settings out = attention;
+  if (out.step_cache == plan::StepCache::liteca) {
+    const char* reason = liteca_disable_reason(check);
     if (reason != nullptr) {
       out.step_cache = plan::StepCache::off;
       if (log_disable) perf::state().note("liteca_disable", reason);
@@ -1586,10 +1602,11 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
       if (log_disable && had_reuse) perf::state().note("liteca_reuse_off", "liteca disables ref_cache and reuse");
     }
   }
-  const bool spectral_on = request.spectral.active();
-  if (request.layout_no_kf.rows > 0 || spectral_on) {
-    const bool drop_step_cache = out.step_cache == plan::StepCache::reuse ||
-                                 (spectral_on && (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor));
+  if (check.has_keyframe_until || check.has_spectral || check.has_sigma_lora) {
+    const bool drop_step_cache =
+        out.step_cache == plan::StepCache::reuse ||
+        (check.has_spectral &&
+         (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor));
     const bool dropped = out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || drop_step_cache;
     out.ref_cache = plan::RefCache::off;
     out.ref_cache_mask = 0;
@@ -1597,9 +1614,12 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     out.reuse_adaptive = false;
     if (drop_step_cache) out.step_cache = plan::StepCache::off;
     if (log_disable && dropped)
-      perf::state().note("dynamic_layout_cache_disable", spectral_on ? "spectral_trace disables ref_cache and reuse" : "keyframe_until disables ref_cache and reuse");
+      perf::state().note("dynamic_layout_cache_disable",
+                         check.has_spectral     ? "spectral_trace disables ref_cache and reuse"
+                         : check.has_sigma_lora ? "sigma_lora disables ref_cache and reuse"
+                                                : "keyframe_until disables ref_cache and reuse");
   }
-  if (stage_count(request.sampler) > 1 &&
+  if (stage_count(check.sampler) > 1 &&
       (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor)) {
     out.step_cache = plan::StepCache::off;
     if (log_disable) {
@@ -1607,6 +1627,35 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     }
   }
   return out;
+}
+
+plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable,
+                                        bool has_sigma_lora) {
+  if (request.loop) {
+    plan::Settings out = attention;
+    out.variant = plan::Variant::dense;
+    out.reblock_reuse = false;
+    out.ref_cache = plan::RefCache::off;
+    out.ref_cache_mask = 0;
+    out.reuse_blocks = 0;
+    out.reuse_adaptive = false;
+    out.step_cache = plan::StepCache::off;
+    if (log_disable) perf::state().set_field("adapter_attention", "dense");
+    return out;
+  }
+  const StepCacheCheck check{
+      .steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0,
+      .sampler = request.sampler,
+      .has_dwd = !request.dwd_adapter.empty(),
+      .has_early_stop = request.stop_after_step > 0,
+      .has_control = !request.control_latent.empty(),
+      .has_spectral = request.spectral.active(),
+      .has_slg = request.guidance.has_slg(),
+      .has_keyframe_until = request.layout_no_kf.rows > 0,
+      .has_heterogeneous_mask = has_heterogeneous_va_mask(request),
+      .has_sigma_lora = has_sigma_lora,
+  };
+  return effective_step_attention(check, attention, log_disable);
 }
 
 void mask_input(const Request& request, const Latents& latents, int step, const float* x, float* x_in,
@@ -1668,7 +1717,8 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
 }
 
 looped::PlanFit looped::plan_fit(const Model& model, const Request& request, const plan::Settings& attention) {
-  const auto eff = effective_step_attention(request, attention);
+  const auto eff = effective_step_attention(request, attention, false,
+                                            lora::has_sigma_gate(model.weights.branch_factors));
   const auto shape = make_dit_shape(request, eval_schedule(request.sampler, request.sigmas));
   const auto plan = pick_dit_plan(model, shape, &request, eff, 0, false, false, false,
                                   [](const plan::Settings&) { return std::size_t(0); });
@@ -1677,14 +1727,16 @@ looped::PlanFit looped::plan_fit(const Model& model, const Request& request, con
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream) {
-  const plan::Settings eff_attn = effective_step_attention(request, attention, false);
+  const plan::Settings eff_attn =
+      effective_step_attention(request, attention, false, lora::has_sigma_gate(model.weights.branch_factors));
   controlnet::prepare(model, request, eff_attn, stream);
   prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
 }
 
 Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
-  const plan::Settings eff_attn = apply_skip_reuse(effective_step_attention(request, attention, true),
-                                                   model.buffers.skip_reuse);
+  const plan::Settings eff_attn = apply_skip_reuse(
+      effective_step_attention(request, attention, true, lora::has_sigma_gate(model.weights.branch_factors)),
+      model.buffers.skip_reuse);
   const int text = detail::text_rows(request);
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
   const bool has_cfg = request.has_cfg();

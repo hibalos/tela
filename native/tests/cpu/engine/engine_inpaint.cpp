@@ -1,5 +1,5 @@
 #include "common/bf16_support.h"
-#include "core/safetensors.h"
+#include "core/safetensors_cuda.h"
 #include "engine/engine_internal.h"
 #include "engine/inpaint.h"
 #include "models/h3/dit.h"

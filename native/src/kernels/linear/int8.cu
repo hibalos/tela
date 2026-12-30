@@ -1042,7 +1042,7 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
   else run.template operator()<false>();
 }
 
-struct GemmBase {
+struct Int8GemmCore {
   using Output = cutlass::bfloat16_t;
   using Layout = cutlass::layout::RowMajor;
   static constexpr int align = 16;
@@ -1073,7 +1073,7 @@ struct GemmBase {
 };
 
 template <int SwizzleN>
-struct Gemm : GemmBase {
+struct Gemm : Int8GemmCore {
   using Epilogue = cutlass::epilogue::threadblock::Sm80EVT<Store, WithBias>;
   using Adapter = AdapterFor<Epilogue, SwizzleN>;
 };

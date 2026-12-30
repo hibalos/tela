@@ -377,6 +377,12 @@ class Codecs {
   void set_peer_host_need(std::size_t peer_host_need_bytes) noexcept;
   static bool host_fits_codecs(const CodecPaths& paths) noexcept;
   bool has_resident_text() const noexcept;
+  bool can_preload_text() const noexcept;
+  bool is_comfy_nvfp4_text() const noexcept;
+  text_encoder::WeightPrecision text_precision() const noexcept;
+  text_encoder::Config text_config() const noexcept;
+  std::size_t text_estimated_host_bytes() const noexcept;
+  std::size_t peer_host_need_bytes() const noexcept;
   ResidencyStatus residency_status() const noexcept;
   void check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const;
   bool should_overlap_encode() const;
@@ -413,7 +419,8 @@ class Codecs {
                                    bool need_sound, bool need_keyframes = false) const;
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
-                                   AudioWindow audio_window = {}, bool lock_video = false) const;
+                                   AudioWindow audio_window = {}, bool lock_video = false,
+                                   std::size_t arena_bytes = 0) const;
   Decoded decode_latent(std::span<const float> video, int t, int h, int w,
                         std::span<const float> audio, int audio_t, float audio_scale,
                         Arena& arena, cudaStream_t stream, FrameSink* sink = nullptr,
@@ -429,6 +436,8 @@ class Codecs {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+std::string format_preload_degraded_log(std::size_t need_bytes, const os::HostBudget& budget);
 
 void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, const tela_audio_ref& src,
                          int src_cut_samples, AudioWindow window);

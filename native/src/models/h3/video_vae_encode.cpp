@@ -10,7 +10,7 @@
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
-#include "core/safetensors.h"
+#include "core/safetensors_cuda.h"
 #include "kernels/conv/conv.h"
 #include "nn/ctx.h"
 #include "nn/tensor.h"

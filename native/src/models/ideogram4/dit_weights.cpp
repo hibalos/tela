@@ -56,15 +56,15 @@ std::string layer_prefix(const ArchConfig& arch, int idx) {
 std::vector<lora::Linear> build_lora_linears(const ArchConfig& arch) {
   std::vector<lora::Linear> out;
   out.reserve(static_cast<std::size_t>(arch.num_layers) * 5u + 8u);
-  auto add = [&](std::string key, int rows, int cols, bool has_bias) {
-    out.push_back(lora::Linear{std::move(key), rows, cols, rows, lora::BranchKind::kernel, has_bias});
+  auto add = [&](std::string key, int rows, int cols, bool has_bias, bool step_invariant = false) {
+    out.push_back(lora::Linear{std::move(key), rows, cols, rows, lora::BranchKind::kernel, has_bias, 0, step_invariant});
   };
   add("input_proj", arch.emb_dim, arch.in_channels, true);
-  if (arch.has_ref_cond) add("ref_latent_proj", arch.emb_dim, arch.ref_in_channels, true);
-  add("llm_cond_proj", arch.emb_dim, arch.llm_features_dim, true);
-  add("t_embedding.mlp_in", arch.emb_dim, arch.emb_dim, true);
-  add("t_embedding.mlp_out", arch.emb_dim, arch.emb_dim, true);
-  add("adaln_proj", arch.adaln_dim, arch.emb_dim, true);
+  if (arch.has_ref_cond) add("ref_latent_proj", arch.emb_dim, arch.ref_in_channels, true, true);
+  add("llm_cond_proj", arch.emb_dim, arch.llm_features_dim, true, true);
+  add("t_embedding.mlp_in", arch.emb_dim, arch.emb_dim, true, true);
+  add("t_embedding.mlp_out", arch.emb_dim, arch.emb_dim, true, true);
+  add("adaln_proj", arch.adaln_dim, arch.emb_dim, true, true);
   add("final_layer.adaln_modulation", arch.emb_dim, arch.adaln_dim, true);
   add("final_layer.linear", arch.in_channels, arch.emb_dim, true);
   for (int i = 0; i < arch.num_layers; ++i) {

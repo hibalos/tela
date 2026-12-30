@@ -3,8 +3,7 @@
 
 #include "core/os.h"
 #include "core/parse.h"
-#include "gpu/profile.h"
-#include "engine/inpaint.h"
+#include "gpu/memory_plan.h"
 #include "models/common/fit.h"
 
 #include <algorithm>
@@ -16,7 +15,6 @@
 #include <format>
 #include <future>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -136,6 +134,145 @@ std::vector<float> read_stereo(const fs::path& file, int* rate) {
 
 namespace media_detail {
 
+std::string format_fps_arg(double fps, int fps_num, int fps_den) {
+  if (fps_num > 0 && fps_den > 0) return std::to_string(fps_num) + "/" + std::to_string(fps_den);
+  if (std::abs(fps - std::round(fps)) < 1e-6) return std::to_string(static_cast<long long>(std::llround(fps)));
+  return std::format("{:.6g}", fps);
+}
+
+ClipProbe parse_clip_probe(std::string_view raw, std::string_view label) {
+  ClipProbe p;
+  bool got_video = false, got_audio = false;
+  int avg_num = 0, avg_den = 0, r_num = 0, r_den = 0;
+  double video_duration_s = 0.0, format_duration_s = 0.0;
+  auto parse_rate = [](std::string_view v, int& num, int& den) noexcept -> bool {
+    const std::size_t slash = v.find('/');
+    if (slash == std::string_view::npos) return false;
+    int n = 0, d = 0;
+    const auto [s1, e1] = std::from_chars(v.data(), v.data() + slash, n);
+    const auto [s2, e2] = std::from_chars(v.data() + slash + 1, v.data() + v.size(), d);
+    if (e1 == std::errc{} && s1 == v.data() + slash && e2 == std::errc{} && s2 == v.data() + v.size() && n > 0 &&
+        d > 0) {
+      num = n;
+      den = d;
+      return true;
+    }
+    return false;
+  };
+  auto parse_pos_double = [](std::string_view v) noexcept -> double {
+    const std::string_view trimmed = parse::trim(v);
+    if (trimmed.empty()) return 0.0;
+    double val = 0.0;
+    const auto [stop, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), val);
+    return (ec == std::errc{} && stop == trimmed.data() + trimmed.size() && std::isfinite(val) && val > 0.0) ? val : 0.0;
+  };
+  enum class ProbeSection : std::uint8_t { none, stream, format };
+  ProbeSection section = ProbeSection::none;
+  struct StreamRec {
+    std::string codec_type;
+    std::string codec_name;
+    int width = 0;
+    int height = 0;
+    int avg_n = 0, avg_d = 0;
+    int r_n = 0, r_d = 0;
+    std::int64_t nb_frames = 0;
+    double duration_s = 0.0;
+    int sample_rate = 0;
+  } cur;
+  auto commit = [&]() {
+    if (cur.codec_type == "video" && !got_video) {
+      got_video = true;
+      p.width = cur.width;
+      p.height = cur.height;
+      avg_num = cur.avg_n;
+      avg_den = cur.avg_d;
+      r_num = cur.r_n;
+      r_den = cur.r_d;
+      p.nb_frames = cur.nb_frames;
+      video_duration_s = cur.duration_s;
+    } else if (cur.codec_type == "audio" && !got_audio) {
+      got_audio = true;
+      p.has_audio = true;
+      p.audio_rate = cur.sample_rate;
+      p.audio_codec = parse::ascii_lower(cur.codec_name);
+    }
+    cur = {};
+  };
+  for (std::size_t pos = 0; pos < raw.size();) {
+    const std::size_t nl = raw.find('\n', pos);
+    std::string_view line = (nl == std::string_view::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos);
+    pos = (nl == std::string_view::npos) ? raw.size() : (nl + 1);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line == "[STREAM]") {
+      commit();
+      section = ProbeSection::stream;
+      continue;
+    }
+    if (line == "[/STREAM]") {
+      commit();
+      section = ProbeSection::none;
+      continue;
+    }
+    if (line == "[FORMAT]") {
+      commit();
+      section = ProbeSection::format;
+      continue;
+    }
+    if (line == "[/FORMAT]") {
+      section = ProbeSection::none;
+      continue;
+    }
+    const std::size_t eq = line.find('=');
+    if (eq == std::string_view::npos) continue;
+    const std::string_view key = line.substr(0, eq), val = line.substr(eq + 1);
+    if (section == ProbeSection::format) {
+      if (key == "duration" && format_duration_s <= 0.0) format_duration_s = parse_pos_double(val);
+      continue;
+    }
+    if (key == "codec_type") cur.codec_type = std::string(val);
+    else if (key == "codec_name") cur.codec_name = std::string(val);
+    else if (key == "width") (void)std::from_chars(val.data(), val.data() + val.size(), cur.width);
+    else if (key == "height") (void)std::from_chars(val.data(), val.data() + val.size(), cur.height);
+    else if (key == "avg_frame_rate" && cur.avg_n <= 0) (void)parse_rate(val, cur.avg_n, cur.avg_d);
+    else if (key == "r_frame_rate" && cur.r_n <= 0) (void)parse_rate(val, cur.r_n, cur.r_d);
+    else if (key == "duration" && cur.duration_s <= 0.0) cur.duration_s = parse_pos_double(val);
+    else if (key == "nb_frames" && cur.nb_frames <= 0) {
+      std::int64_t nf = 0;
+      const auto [stop, ec] = std::from_chars(val.data(), val.data() + val.size(), nf);
+      if (ec == std::errc{} && stop == val.data() + val.size() && nf > 0) cur.nb_frames = nf;
+    } else if (key == "sample_rate") {
+      (void)std::from_chars(val.data(), val.data() + val.size(), cur.sample_rate);
+    }
+  }
+  commit();
+  const std::string label_str(label);
+  if (!got_video || p.width <= 0 || p.height <= 0) fail(label_str + " has no video or picture stream");
+  const bool has_avg = avg_num > 0 && avg_den > 0;
+  const bool has_r = r_num > 0 && r_den > 0;
+  if (has_r) {
+    p.r_fps_num = r_num;
+    p.r_fps_den = r_den;
+    p.r_fps = double(r_num) / double(r_den);
+  }
+  if (has_avg) {
+    p.fps_num = avg_num;
+    p.fps_den = avg_den;
+    p.fps = double(avg_num) / double(avg_den);
+  } else if (has_r) {
+    p.fps_num = r_num;
+    p.fps_den = r_den;
+    p.fps = p.r_fps;
+  }
+  if (p.fps <= 0) fail(label_str + " has no frame rate");
+  p.has_avg_fps = has_avg;
+  p.is_vfr = !has_avg || (has_r && std::abs(p.fps - p.r_fps) > 0.01 * std::max(p.fps, p.r_fps));
+  if (video_duration_s > 0.0) p.duration_s = video_duration_s;
+  else if (format_duration_s > 0.0) p.duration_s = format_duration_s;
+  else if (p.nb_frames > 0 && p.fps > 0.0) p.duration_s = double(p.nb_frames) / p.fps;
+  if (p.has_audio && p.audio_rate <= 0) fail(label_str + " has no audio sample rate");
+  return p;
+}
+
 std::vector<int> pick_clip_frames(int source_frames, double src_fps, double target_fps) {
   if (source_frames <= 0) return {};
   const double base = 1.0 / src_fps, step = 1.0 / target_fps;
@@ -155,7 +292,8 @@ std::vector<int> pick_clip_frames(int source_frames, double src_fps, double targ
 }
 
 bool resample_clip_frames(std::vector<std::uint8_t>& source, int source_frames, std::size_t frame_bytes,
-                          std::span<const int> picked, std::vector<std::uint8_t>& out) {
+                          std::span<const int> picked, std::vector<std::uint8_t>& out,
+                          gpu::HostFitCredit credit) {
   if (picked.empty()) {
     out.clear();
     return true;
@@ -176,7 +314,7 @@ bool resample_clip_frames(std::vector<std::uint8_t>& source, int source_frames, 
     return true;
   }
   const std::size_t resampled_bytes = picked.size() * frame_bytes;
-  gpu::require_host_memory(resampled_bytes, "read_clip resampled frames");
+  gpu::require_host_memory(resampled_bytes, "read_clip resampled frames", credit);
   std::vector<std::uint8_t> alias_tmp;
   std::vector<std::uint8_t>& dst = (&out == &source) ? alias_tmp : out;
   dst.clear();
@@ -195,28 +333,98 @@ bool resample_clip_frames(std::vector<std::uint8_t>& source, int source_frames, 
 
 namespace {
 
+std::size_t sat_rgb_bytes(int frames, int height, int width) noexcept {
+  if (frames <= 0 || height <= 0 || width <= 0) return 0;
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  auto sat_mul = [](std::size_t a, std::size_t b) noexcept -> std::size_t {
+    return (b != 0 && a > k_max / b) ? k_max : a * b;
+  };
+  return sat_mul(sat_mul(sat_mul(static_cast<std::size_t>(frames), static_cast<std::size_t>(height)),
+                         static_cast<std::size_t>(width)),
+                 std::size_t{3});
+}
+
+int compute_source_frame_limit(const ClipProbe& info, int max_frames, double target_fps) noexcept {
+  if (max_frames <= 0) return 0;
+  if (target_fps == 0.0) return max_frames;
+  const double raw = std::ceil(double(max_frames) * info.fps / target_fps) + 2.0;
+  if (!std::isfinite(raw) || raw >= double(std::numeric_limits<int>::max())) return std::numeric_limits<int>::max();
+  return std::max(1, static_cast<int>(raw));
+}
+
+struct FramePicker {
+  double base = 0.0;
+  double step = 0.0;
+  double clock = 0.0;
+  int max_output = 0;
+  int emitted = 0;
+  bool active = false;
+
+  static FramePicker make(double src_fps, double target_fps, int max_frames) noexcept {
+    FramePicker p;
+    if (!(src_fps > 0.0 && target_fps > 0.0)) return p;
+    const double base = 1.0 / src_fps;
+    const double step = 1.0 / target_fps;
+    if (base > step) return p;
+    p.base = base;
+    p.step = step;
+    p.clock = step;
+    p.max_output = max_frames;
+    p.active = true;
+    return p;
+  }
+
+  bool take(int frame_idx) noexcept {
+    if (!active) return true;
+    if (frame_idx > 0) clock += base;
+    if (clock < step) return false;
+    clock -= step;
+    if (max_output > 0 && emitted >= max_output) return false;
+    ++emitted;
+    return true;
+  }
+};
+
+std::string build_vf_chain(std::string_view fps_filter, int src_w, int src_h, int dec_w, int dec_h,
+                           const ClipScale& scale) {
+  std::string vf(fps_filter);
+  if (dec_w != src_w || dec_h != src_h) {
+    if (!vf.empty()) vf.push_back(',');
+    const char* flags = (scale.flags && scale.flags[0] != '\0') ? scale.flags : "lanczos";
+    vf += "scale=" + std::to_string(dec_w) + ":" + std::to_string(dec_h) + ":flags=" + flags;
+  }
+  return vf;
+}
+
 std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, int* count,
-                                   int max_source_frames = 0, std::int64_t expected_frames = 0) {
+                                   int max_source_frames = 0, std::int64_t expected_frames = 0,
+                                   gpu::HostFitCredit credit = {}, std::string_view vf = {},
+                                   FramePicker picker = {}) {
   const std::string u8 = parse::utf8_from_path(file);
   const std::size_t frame_bytes = os::checked_rgb_bytes(1, height, width);
-  Args opts = {"-f", "rawvideo", "-pix_fmt", "rgb24"};
+  Args opts;
+  if (!vf.empty()) opts.insert(opts.end(), {"-vf", std::string(vf)});
+  opts.insert(opts.end(), {"-f", "rawvideo", "-pix_fmt", "rgb24"});
   if (max_source_frames > 0) opts.insert(opts.end(), {"-frames:v", std::to_string(max_source_frames)});
   os::Process proc(ffmpeg_read_args(file, opts), false, true, false, true);
 
   std::vector<std::uint8_t> rgb;
   if (expected_frames > 0 && expected_frames <= std::numeric_limits<int>::max()) {
     const std::size_t est_bytes = os::checked_rgb_bytes(static_cast<int>(expected_frames), height, width);
-    gpu::require_host_memory(est_bytes, "read_clip(" + parse::utf8_from_path(file.filename()) + ")");
+    gpu::require_host_memory(est_bytes, "read_clip(" + parse::utf8_from_path(file.filename()) + ")", credit);
     rgb.reserve(est_bytes);
   }
   std::vector<std::uint8_t> frame(frame_bytes);
+  int src_idx = 0;
   int n_frames = 0;
   std::size_t checked_limit = rgb.capacity();
   while (proc.read_exact(frame.data(), frame_bytes)) {
+    const bool keep = picker.take(src_idx++);
+    if (!keep) continue;
     const std::size_t next_size = rgb.size() + frame_bytes;
     if (next_size > checked_limit) {
       const std::size_t target_cap = std::max(next_size, rgb.capacity() + std::max(frame_bytes, rgb.capacity() / 2));
-      gpu::require_host_memory(target_cap, "read_clip(" + parse::utf8_from_path(file.filename()) + ")");
+      gpu::require_host_memory(target_cap, "read_clip(" + parse::utf8_from_path(file.filename()) + ")", credit);
       checked_limit = target_cap;
     }
     rgb.insert(rgb.end(), frame.begin(), frame.end());
@@ -235,108 +443,14 @@ std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, 
 ClipProbe probe_clip_stream(const fs::path& file) {
   const std::string u8 = parse::utf8_from_path(file);
   if (!fs::exists(file)) fail("no such file " + u8);
-  const auto raw = capture({require_media_tool("ffprobe", "probing " + u8), "-v", "error", "-show_entries",
-                            "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,sample_rate",
-                            "-of", "default", u8});
-  ClipProbe p;
-  bool got_video = false, got_audio = false;
-  int avg_num = 0, avg_den = 0, r_num = 0, r_den = 0;
-  auto parse_rate = [](const std::string& v, int& num, int& den) -> bool {
-    int n = 0, d = 0;
-    if (std::sscanf(v.c_str(), "%d/%d", &n, &d) == 2 && n > 0 && d > 0) {
-      num = n;
-      den = d;
-      return true;
-    }
-    return false;
-  };
-  struct StreamRec {
-    std::string codec_type;
-    std::string codec_name;
-    int width = 0;
-    int height = 0;
-    int avg_n = 0, avg_d = 0;
-    int r_n = 0, r_d = 0;
-    std::int64_t nb_frames = 0;
-    int sample_rate = 0;
-  } cur;
-  auto commit = [&]() {
-    if (cur.codec_type == "video" && !got_video) {
-      got_video = true;
-      p.width = cur.width;
-      p.height = cur.height;
-      avg_num = cur.avg_n;
-      avg_den = cur.avg_d;
-      r_num = cur.r_n;
-      r_den = cur.r_d;
-      p.nb_frames = cur.nb_frames;
-    } else if (cur.codec_type == "audio" && !got_audio) {
-      got_audio = true;
-      p.has_audio = true;
-      p.audio_rate = cur.sample_rate;
-      p.audio_codec = parse::ascii_lower(cur.codec_name);
-    }
-    cur = {};
-  };
-  std::istringstream in(std::string(raw.begin(), raw.end()));
-  for (std::string line; std::getline(in, line);) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line == "[STREAM]") {
-      commit();
-      continue;
-    }
-    if (line == "[/STREAM]") {
-      commit();
-      continue;
-    }
-    const std::size_t eq = line.find('=');
-    if (eq == std::string::npos) continue;
-    const std::string key = line.substr(0, eq), val = line.substr(eq + 1);
-    if (key == "codec_type") cur.codec_type = val;
-    else if (key == "codec_name") cur.codec_name = val;
-    else if (key == "width") cur.width = std::atoi(val.c_str());
-    else if (key == "height") cur.height = std::atoi(val.c_str());
-    else if (key == "avg_frame_rate" && cur.avg_n <= 0) (void)parse_rate(val, cur.avg_n, cur.avg_d);
-    else if (key == "r_frame_rate" && cur.r_n <= 0) (void)parse_rate(val, cur.r_n, cur.r_d);
-    else if (key == "nb_frames" && cur.nb_frames <= 0) {
-      std::int64_t nf = 0;
-      const auto [stop, ec] = std::from_chars(val.data(), val.data() + val.size(), nf);
-      if (ec == std::errc{} && stop == val.data() + val.size() && nf > 0) cur.nb_frames = nf;
-    } else if (key == "sample_rate") {
-      cur.sample_rate = std::atoi(val.c_str());
-    }
-  }
-  commit();
-  if (!got_video || p.width <= 0 || p.height <= 0) fail(u8 + " has no video or picture stream");
-  if (avg_num > 0 && avg_den > 0) {
-    p.fps_num = avg_num;
-    p.fps_den = avg_den;
-    p.fps = double(avg_num) / double(avg_den);
-  } else if (r_num > 0 && r_den > 0) {
-    p.fps_num = r_num;
-    p.fps_den = r_den;
-    p.fps = double(r_num) / double(r_den);
-  }
-  if (p.fps <= 0) fail(u8 + " has no frame rate");
-  if (p.has_audio && p.audio_rate <= 0) fail(u8 + " has no audio sample rate");
-  return p;
+  const auto raw = capture(
+      {require_media_tool("ffprobe", "probing " + u8), "-v", "error", "-show_entries",
+       "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,sample_rate:format=duration",
+       "-of", "default", u8});
+  return media_detail::parse_clip_probe(std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size()), u8);
 }
 
-double probe_video_duration_s(const fs::path& file) {
-  auto parse_pos = [](const std::string& text) -> double {
-    double v = 0.0;
-    return (std::sscanf(text.c_str(), "%lf", &v) == 1 && std::isfinite(v) && v > 0.0) ? v : 0.0;
-  };
-  const std::string u8 = parse::utf8_from_path(file);
-  const std::string ffprobe = require_media_tool("ffprobe", "probing " + u8);
-  const auto stream_raw = capture({ffprobe, "-v", "error", "-select_streams", "v:0",
-                                   "-show_entries", "stream=duration", "-of", "csv=p=0", u8});
-  if (const double d = parse_pos(std::string(stream_raw.begin(), stream_raw.end())); d > 0.0) return d;
-  const auto fmt_raw = capture({ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", u8});
-  if (const double d = parse_pos(std::string(fmt_raw.begin(), fmt_raw.end())); d > 0.0) return d;
-  const ClipProbe p = probe_clip_stream(file);
-  return (p.nb_frames > 0 && p.fps > 0.0) ? (double(p.nb_frames) / p.fps) : 0.0;
-}
+double probe_video_duration_s(const fs::path& file) { return probe_clip_stream(file).duration_s; }
 
 }
 
@@ -344,33 +458,145 @@ void check_file(const fs::path& file, const char* what) {
   if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + parse::utf8_from_path(file));
 }
 
-Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
-  if (!std::isfinite(target_fps) || target_fps < 0.0) fail("target_fps must be finite and non-negative");
-  const ClipProbe info = probe_clip_stream(video);
+std::pair<int, int> resolve_decode_size(int src_w, int src_h, const ClipScale& scale) noexcept {
+  if (src_w <= 0 || src_h <= 0) return {src_w, src_h};
+  auto round_even = [](double v) noexcept -> int {
+    if (!std::isfinite(v) || v <= 2.0) return 2;
+    const double rounded = std::round(v * 0.5) * 2.0;
+    if (rounded >= double(std::numeric_limits<int>::max() - 1)) return std::numeric_limits<int>::max() & ~1;
+    return std::max(2, static_cast<int>(rounded));
+  };
+  switch (scale.mode) {
+    case ClipScaleMode::none:
+      return {src_w, src_h};
+    case ClipScaleMode::exact: {
+      if (scale.width <= 0 || scale.height <= 0) return {src_w, src_h};
+      if (scale.width >= src_w && scale.height >= src_h) return {src_w, src_h};
+      return {std::min(src_w, scale.width), std::min(src_h, scale.height)};
+    }
+    case ClipScaleMode::cover: {
+      if (scale.width <= 0 || scale.height <= 0) return {src_w, src_h};
+      const double sx = double(scale.width) / double(src_w);
+      const double sy = double(scale.height) / double(src_h);
+      const double s = std::max(sx, sy);
+      if (!std::isfinite(s) || s >= 1.0) return {src_w, src_h};
+      const int dst_w = std::clamp(round_even(double(src_w) * s), std::min(src_w, scale.width), src_w);
+      const int dst_h = std::clamp(round_even(double(src_h) * s), std::min(src_h, scale.height), src_h);
+      return {dst_w, dst_h};
+    }
+    case ClipScaleMode::max_megapixels: {
+      if (!std::isfinite(scale.max_megapixels) || scale.max_megapixels <= 0.0) return {src_w, src_h};
+      const double target_pixels = scale.max_megapixels * 1024.0 * 1024.0;
+      const double src_pixels = double(src_w) * double(src_h);
+      if (src_pixels <= target_pixels) return {src_w, src_h};
+      const double s = std::sqrt(target_pixels / src_pixels);
+      if (!std::isfinite(s) || s >= 1.0) return {src_w, src_h};
+      return {std::min(src_w, round_even(double(src_w) * s)), std::min(src_h, round_even(double(src_h) * s))};
+    }
+  }
+  return {src_w, src_h};
+}
+
+ClipReadBounds clip_read_bounds(const ClipProbe& info, int max_frames, double target_fps,
+                                const ClipScale& scale) noexcept {
+  if (info.width <= 0 || info.height <= 0 || !std::isfinite(info.fps) || info.fps <= 0.0 ||
+      !std::isfinite(target_fps) || target_fps < 0.0)
+    return {};
+  const auto [dec_w, dec_h] = resolve_decode_size(info.width, info.height, scale);
   const bool keep_native_fps = (target_fps == 0.0);
   const double eff_fps = keep_native_fps ? info.fps : target_fps;
-  const int src_limit =
-      max_frames > 0 ? (keep_native_fps ? max_frames : int(std::ceil(max_frames * info.fps / eff_fps)) + 2) : 0;
-  std::int64_t expected_src = info.nb_frames;
+  if (info.is_vfr) {
+    std::int64_t expected = 0;
+    const bool uses_fps_filter = !keep_native_fps || info.has_avg_fps;
+    if (uses_fps_filter && std::isfinite(info.duration_s) && info.duration_s > 0.0) {
+      const double raw = std::ceil(info.duration_s * eff_fps);
+      expected = (!std::isfinite(raw) || raw >= double(std::numeric_limits<int>::max()))
+                     ? std::numeric_limits<int>::max()
+                     : std::max<std::int64_t>(1, static_cast<std::int64_t>(raw));
+    } else if (info.nb_frames > 0) {
+      expected = info.nb_frames;
+    }
+    if (max_frames > 0) expected = expected > 0 ? std::min<std::int64_t>(expected, max_frames) : max_frames;
+    const int frames =
+        expected <= 0 ? 0 : static_cast<int>(std::min<std::int64_t>(expected, std::numeric_limits<int>::max()));
+    const std::size_t bytes = sat_rgb_bytes(frames, dec_h, dec_w);
+    return {
+        .source_frames = frames,
+        .target_frames = frames,
+        .source_rgb_bytes = bytes,
+        .target_rgb_bytes = bytes,
+        .compacts_on_read = false,
+    };
+  }
+  const int src_limit = compute_source_frame_limit(info, max_frames, target_fps);
+  std::int64_t expected_src = info.nb_frames > 0 ? info.nb_frames : 0;
   if (src_limit > 0) expected_src = expected_src > 0 ? std::min<std::int64_t>(expected_src, src_limit) : src_limit;
-  if (expected_src > 0 && expected_src <= std::numeric_limits<int>::max()) {
-    gpu::require_host_memory(os::checked_rgb_bytes(static_cast<int>(expected_src), info.height, info.width),
-                         "read_clip(" + parse::utf8_from_path(video.filename()) + ")");
+  const int source_frames =
+      expected_src <= 0 ? 0 : static_cast<int>(std::min<std::int64_t>(expected_src, std::numeric_limits<int>::max()));
+  int target_frames = 0;
+  if (source_frames > 0) {
+    if (keep_native_fps) {
+      target_frames = source_frames;
+    } else {
+      const double est = std::ceil(double(source_frames) * eff_fps / info.fps);
+      int raw_target = (!std::isfinite(est) || est >= double(std::numeric_limits<int>::max()))
+                           ? std::numeric_limits<int>::max()
+                           : std::max(1, static_cast<int>(est));
+      if (max_frames > 0) raw_target = std::min(raw_target, max_frames);
+      target_frames = raw_target;
+    }
+  }
+  const bool compacts_on_read = !keep_native_fps && (1.0 / info.fps) <= (1.0 / eff_fps);
+  return {
+      .source_frames = source_frames,
+      .target_frames = target_frames,
+      .source_rgb_bytes = sat_rgb_bytes(source_frames, dec_h, dec_w),
+      .target_rgb_bytes = sat_rgb_bytes(target_frames, dec_h, dec_w),
+      .compacts_on_read = compacts_on_read,
+  };
+}
+
+Clip read_clip(const fs::path& video, int max_frames, double target_fps, gpu::HostFitCredit credit,
+               const ClipScale& scale) {
+  if (!std::isfinite(target_fps) || target_fps < 0.0) fail("target_fps must be finite and non-negative");
+  const ClipProbe info = probe_clip_stream(video);
+  const auto [dec_w, dec_h] = resolve_decode_size(info.width, info.height, scale);
+  const bool keep_native_fps = (target_fps == 0.0);
+  const double eff_fps = keep_native_fps ? info.fps : target_fps;
+  const ClipReadBounds bounds = clip_read_bounds(info, max_frames, target_fps, scale);
+  const FramePicker picker =
+      (info.is_vfr || keep_native_fps) ? FramePicker{} : FramePicker::make(info.fps, eff_fps, max_frames);
+  const int expected_frames = (info.is_vfr || picker.active) ? bounds.target_frames : bounds.source_frames;
+  if (expected_frames > 0) {
+    gpu::require_host_memory(os::checked_rgb_bytes(expected_frames, dec_h, dec_w),
+                             "read_clip(" + parse::utf8_from_path(video.filename()) + ")", credit);
   }
 
+  std::string fps_filter;
+  if (info.is_vfr) {
+    if (!keep_native_fps) {
+      fps_filter = "fps=" + media_detail::format_fps_arg(eff_fps, 0, 0);
+    } else if (info.has_avg_fps) {
+      fps_filter = "fps=" + media_detail::format_fps_arg(info.fps, info.fps_num, info.fps_den);
+    }
+  }
+  const std::string vf = build_vf_chain(fps_filter, info.width, info.height, dec_w, dec_h, scale);
+  const int ffmpeg_limit = info.is_vfr ? max_frames : compute_source_frame_limit(info, max_frames, target_fps);
+
   Clip clip;
-  clip.width = info.width;
-  clip.height = info.height;
+  clip.width = dec_w;
+  clip.height = dec_h;
   clip.fps = eff_fps;
 
   std::future<std::vector<float>> audio_fut;
   if (info.has_audio) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
   }
-  int source_frames = 0;
+  int decoded_frames = 0;
   std::vector<std::uint8_t> source;
   try {
-    source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit, expected_src);
+    source = read_rgb(video, clip.width, clip.height, &decoded_frames, ffmpeg_limit, expected_frames, credit, vf,
+                      picker);
   } catch (...) {
     if (audio_fut.valid()) {
       try {
@@ -380,14 +606,14 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
     }
     throw;
   }
-  if (keep_native_fps) {
+  if (info.is_vfr || keep_native_fps || picker.active) {
     clip.frames = std::move(source);
-    clip.count = source_frames;
+    clip.count = decoded_frames;
   } else {
-    std::vector<int> picked = media_detail::pick_clip_frames(source_frames, info.fps, eff_fps);
+    std::vector<int> picked = media_detail::pick_clip_frames(decoded_frames, info.fps, eff_fps);
     if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
     const std::size_t frame_bytes = os::checked_rgb_bytes(1, clip.height, clip.width);
-    (void)media_detail::resample_clip_frames(source, source_frames, frame_bytes, picked, clip.frames);
+    (void)media_detail::resample_clip_frames(source, decoded_frames, frame_bytes, picked, clip.frames, credit);
     clip.count = int(picked.size());
   }
   if (info.has_audio) {
@@ -398,11 +624,15 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
   return clip;
 }
 
-Picture read_picture(const fs::path& image) {
+Picture read_picture(const fs::path& image, gpu::HostFitCredit credit, const ClipScale& scale) {
+  const auto [src_w, src_h] = probe_size(image);
+  const auto [dec_w, dec_h] = resolve_decode_size(src_w, src_h, scale);
+  const std::string vf = build_vf_chain({}, src_w, src_h, dec_w, dec_h, scale);
   Picture picture;
-  std::tie(picture.width, picture.height) = probe_size(image);
+  picture.width = dec_w;
+  picture.height = dec_h;
   int count = 0;
-  picture.rgb = read_rgb(image, picture.width, picture.height, &count, 0, 1);
+  picture.rgb = read_rgb(image, picture.width, picture.height, &count, 0, 1, credit, vf);
   if (count != 1) fail(parse::utf8_from_path(image) + " is not one picture");
   return picture;
 }
@@ -625,11 +855,14 @@ ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, in
 ControlFrames load_control_frames(const std::filesystem::path& path, int target_frames, int target_w, int target_h,
                                   double target_fps) {
   check_file(path, "control");
-  if (inpaint::is_image_path(path)) {
-    const Picture pic = read_picture(path);
+  const ClipScale scale{ClipScaleMode::cover, target_w, target_h, 0.0, "lanczos"};
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(path.extension()));
+  const bool is_img = ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".webp";
+  if (is_img) {
+    const Picture pic = read_picture(path, {}, scale);
     return fit_control_frames(pic.rgb.data(), 1, pic.width, pic.height, target_frames, target_w, target_h);
   }
-  const Clip clip = read_clip(path, target_frames, target_fps);
+  const Clip clip = read_clip(path, target_frames, target_fps, {}, scale);
   if (clip.count <= 0) throw std::runtime_error("controlnet: " + parse::utf8_from_path(path) + " has no frames");
   return fit_control_frames(clip.frames.data(), clip.count, clip.width, clip.height, target_frames, target_w, target_h);
 }

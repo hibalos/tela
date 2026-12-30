@@ -5,9 +5,10 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 #include "output_name.h"
 #include "preview.h"
-#include "shots.h"
+#include "spec/shots.h"
 
 #include <algorithm>
 #include <atomic>
@@ -153,10 +154,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "shots") {
       cli.shots = cur.need(key, eq);
     } else if (norm == "prompt") {
-      apply_spec_field(cli.spec, "prompt", cur.need(key, eq), SpecPolicy::local_fs);
+      apply_spec_field(cli.spec, "prompt", cur.need(key, eq), SpecMode::local_fs);
       cli.has_prompt = true;
     } else if (norm == "prompt-neg") {
-      apply_spec_field(cli.spec, "prompt-neg", cur.need(key, eq), SpecPolicy::local_fs);
+      apply_spec_field(cli.spec, "prompt-neg", cur.need(key, eq), SpecMode::local_fs);
     } else if (norm == "guide") {
       begin_ref_override();
       const std::string val = cur.need(key, eq);
@@ -171,14 +172,14 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.refs.sheets.push_back({val, 0.0, 0});
     } else if (norm == "audio") {
       try {
-        const AudioSpec parsed = parse_audio_spec(cur.need(key, eq));
+        const AudioSpec parsed = parse_audio_entry(cur.need(key, eq));
         if (parsed.is_mode) {
-          apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+          apply_spec_field(cli.spec, "audio", parsed.option_value, SpecMode::local_fs);
         } else {
           cli.spec.refs.push_back(parsed.path);
           cli.refs.audios.push_back(parsed.path);
           if (!parsed.option_value.empty())
-            apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+            apply_spec_field(cli.spec, "audio", parsed.option_value, SpecMode::local_fs);
         }
       } catch (const std::exception& e) {
         usage(e.what());
@@ -212,7 +213,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
         else if (norm == "seconds") { if (!cli_has_frames) cli.spec.frames = 0; cli_has_seconds = true; }
         else if (norm == "width" || norm == "height") { cli.spec.size.clear(); }
         else if (norm == "model") { cli_has_model = true; }
-        apply_spec_field(cli.spec, norm, cur.need(key, eq), SpecPolicy::local_fs);
+        apply_spec_field(cli.spec, norm, cur.need(key, eq), SpecMode::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
       }
@@ -221,7 +222,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       if (!def) usage("unknown option '" + norm + "'");
       const std::string val = (def->kind == engine::OptionKind::flag) ? cur.opt(eq) : cur.need(key, eq);
       try {
-        apply_spec_field(cli.spec, norm, val, SpecPolicy::local_fs);
+        apply_spec_field(cli.spec, norm, val, SpecMode::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
       }
@@ -542,7 +543,7 @@ void run_request(const RenderCli& cli) {
   const TensorView latent{Dtype::f32, shape, reinterpret_cast<const std::byte*>(out.latent),
                           out.latent_floats * sizeof(float)};
   std::vector<std::pair<std::string, std::string>> meta;
-  if (cli.metadata == MetadataMode::embed) meta.emplace_back("tela", spec_to_json(cli.spec).dump());
+  if (cli.metadata == MetadataMode::embed) meta.emplace_back("tela", to_json(cli.spec).dump());
   write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}}, meta);
   if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(cli.output, cli.spec);
 }
@@ -648,13 +649,16 @@ void run_clips(const RenderCli& cli) {
       pre_probed && pre_probed->spec.supports_streaming_source && !is_image_out && !is_latent_out &&
       has_single_video_guide;
 
+  const engine::Family* pre_family = pre_probed ? pre_probed->family : nullptr;
   RefBundle init_refs = cli.refs;
   if (is_batch) init_refs.guides = {{cli.batch_guides[0], 0.0, 0}};
   RefBundle eager_init_refs = init_refs;
   if (pre_stream_source) eager_init_refs.guides.clear();
+  const std::vector<engine::ClipScale> init_guide_scales =
+      resolve_guide_scales(eager_init_refs, pre_family, &pre_target.parsed, cli.spec.width, cli.spec.height);
   std::future<LoadedRefs> init_fut =
-      std::async(std::launch::async, [eager_init_refs, max_clip_frames, clip_target_fps] {
-        return load_refs(eager_init_refs, max_clip_frames, clip_target_fps);
+      std::async(std::launch::async, [eager_init_refs, max_clip_frames, clip_target_fps, init_guide_scales] {
+        return load_refs(eager_init_refs, max_clip_frames, clip_target_fps, nullptr, init_guide_scales);
       });
 
   std::vector<std::string> engine_options = cli.spec.options;
@@ -708,7 +712,10 @@ void run_clips(const RenderCli& cli) {
       } else {
         if (i == 0) {
           if (pre_stream_source && !init_refs.guides.empty()) {
-            run_clips_vec.push_back(engine::read_clip(init_refs.guides[0].path, max_clip_frames, clip_target_fps));
+            const engine::ClipScale fallback_scale = engine::guide_decode_scale(
+                pre_family, pre_target.parsed, init_refs.guides[0].mp, cli.spec.width, cli.spec.height);
+            run_clips_vec.push_back(
+                engine::read_clip(init_refs.guides[0].path, max_clip_frames, clip_target_fps, {}, fallback_scale));
           } else {
             run_clips_vec = std::move(init.clips);
           }
@@ -717,8 +724,10 @@ void run_clips(const RenderCli& cli) {
         }
         if (is_batch && i + 1 < cli.batch_guides.size()) {
           const fs::path next_guide = cli.batch_guides[i + 1];
-          next_clip_fut = std::async(std::launch::async, [next_guide, max_clip_frames, clip_target_fps] {
-            return engine::read_clip(next_guide, max_clip_frames, clip_target_fps);
+          const engine::ClipScale next_scale =
+              engine::guide_decode_scale(pre_family, pre_target.parsed, 0.0, cli.spec.width, cli.spec.height);
+          next_clip_fut = std::async(std::launch::async, [next_guide, max_clip_frames, clip_target_fps, next_scale] {
+            return engine::read_clip(next_guide, max_clip_frames, clip_target_fps, {}, next_scale);
           });
         }
       }
@@ -785,7 +794,7 @@ void run_clips(const RenderCli& cli) {
         if (cli.metadata == MetadataMode::embed) {
           const fs::path* guide_ptr = is_batch ? &cli.batch_guides[i] : nullptr;
           stream_sink->metadata_fn = [&, guide_ptr](int w, int h, int f) {
-            return spec_to_json(make_resolved_spec(cli.spec, meta, engine.handle, w, h, f, guide_ptr)).dump();
+            return to_json(make_resolved_spec(cli.spec, meta, engine.handle, w, h, f, guide_ptr)).dump();
           };
         }
         stream_sink->base_opts.encode = cli.spec.video_encode;
@@ -823,7 +832,7 @@ void run_clips(const RenderCli& cli) {
           cli.spec, meta, engine.handle, is_latent_out ? cli.spec.width : out.width,
           is_latent_out ? cli.spec.height : out.height, is_latent_out ? eff_frames : out.frame_count,
           is_batch ? &cli.batch_guides[i] : nullptr);
-      const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
+      const std::string embed_json = cli.metadata == MetadataMode::embed ? to_json(resolved).dump() : std::string{};
       if (streamed_output) {
         reserved->commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
@@ -895,7 +904,7 @@ void run_shots(const RenderCli& cli) {
   const engine::Family* pre_family = pre_target.probed ? pre_target.probed->family : nullptr;
   const engine::ModelSpec* pre_mspec =
       pre_target.probed ? &pre_target.probed->spec : (pre_target.standalone_upscaler ? &standalone_spec : nullptr);
-  validate_shots_upfront(cli.spec, cli.refs, shots, SpecPolicy::local_fs, pre_family, pre_mspec);
+  validate_shots_upfront(cli.spec, cli.refs, shots, SpecMode::local_fs, pre_family, pre_mspec);
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled()};
@@ -923,7 +932,12 @@ void run_shots(const RenderCli& cli) {
       cli.spec, cli.refs, shots, shot_fps, {}, {}, nullptr, {},
       [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
         engine.set(ctx.spec.options);
-        const LoadedRefs media = load_refs(ctx.eff_refs, ctx.spec.frames <= 0 ? 0 : ctx.spec.frames + 32);
+        const std::optional<engine::Options> shot_parsed =
+            parse_guide_scale_options(ctx.eff_refs, pre_family, ctx.spec.options);
+        const std::vector<engine::ClipScale> shot_scales = resolve_guide_scales(
+            ctx.eff_refs, pre_family, shot_parsed ? &*shot_parsed : nullptr, ctx.spec.width, ctx.spec.height);
+        const LoadedRefs media =
+            load_refs(ctx.eff_refs, ctx.spec.frames <= 0 ? 0 : ctx.spec.frames + 32, 24.0, nullptr, shot_scales);
         const tela_inputs inputs =
             build_inputs(media.guide_views, media.sheet_views, media.audio_views, ctx.spec.prompt, ctx.spec.width,
                          ctx.spec.height, ctx.spec.frames, ctx.spec.seed, ctx.spec.prompt_neg, ctx.spec.cfg);
@@ -978,7 +992,7 @@ void run_shots(const RenderCli& cli) {
         auto reserved = output_name::reserve(out_spec, fields);
         RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, stats.width, stats.height, stats.frames);
         if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
-        const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
+        const std::string embed_json = cli.metadata == MetadataMode::embed ? to_json(resolved).dump() : std::string{};
         engine::concat_clips(shot_mp4s, reserved.path(), embed_json);
         reserved.commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);

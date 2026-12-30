@@ -24,6 +24,7 @@ struct ControlHeader {
   int blocks = 0;
   std::vector<int> injection_layers;
   int in_channels = 0;
+  int curve_dim = model::curve_dim;
   bool inpaint_post_norm = false;
 };
 

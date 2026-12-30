@@ -74,15 +74,19 @@ Shape pick_shape(Path path, const Device& device);
 std::size_t dense_bytes(Path path, int rows, int heads);
 DenseOperands carve_dense(Path path, void* workspace, int rows, int heads);
 void prepare_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                   cudaStream_t stream);
+                   cudaStream_t stream, bool center_v = true);
+void run_dense_kernel(DenseKernel kernel, const Source& src, const std::int32_t* order, int rows, int heads,
+                      const DenseOperands& ops, Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0,
+                      int kv_rows = 0, int kv_heads = 0, const float* sinks = nullptr, bool center_v = true);
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0, int kv_rows = 0);
+               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0, int kv_rows = 0,
+               int kv_heads = 0, const float* sinks = nullptr, bool center_v = true);
 
 void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                            Fp4PvMode pv_mode, cudaStream_t stream);
+                            Fp4PvMode pv_mode, cudaStream_t stream, bool center_v = true);
 void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                         Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0,
-                        int kv_rows = 0);
+                        int kv_rows = 0, bool center_v = true);
 void repack_dense_int8_to_fp4_120a(const DenseOperands& ops, int rows, int heads, cudaStream_t stream);
 Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode);
 

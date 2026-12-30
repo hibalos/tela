@@ -4,8 +4,9 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "doctor.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 #include "models/common/quantize.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -116,16 +117,16 @@ void run() {
   const engine::Family* h3_fam = find_h3_family();
   require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family registered with validate");
   const auto* residency = engine::find_option("refiner-residency", h3_fam);
-  require(residency && residency->kind == engine::OptionKind::text && residency->http == engine::HttpPolicy::deny,
+  require(residency && residency->kind == engine::OptionKind::text && residency->http == engine::HttpMode::deny,
           "H3 refiner placement is a local load option");
   const auto host = parse_eng({"refiner-residency=host"});
   require(model::parse(host).force_host_refiner && !model::parse(parse_eng({"reset=on"}, host)).force_host_refiner,
           "engine reset restores automatic refiner placement");
   const auto* av_lam_opt = engine::find_option("av-lambda", h3_fam);
-  require(av_lam_opt && av_lam_opt->kind == engine::OptionKind::number && av_lam_opt->http == engine::HttpPolicy::deny,
+  require(av_lam_opt && av_lam_opt->kind == engine::OptionKind::number && av_lam_opt->http == engine::HttpMode::deny,
           "H3 av-lambda is a local quant option");
   const auto* keep_i8_opt = engine::find_option("keep-int8-blocks", h3_fam);
-  require(keep_i8_opt && keep_i8_opt->kind == engine::OptionKind::text && keep_i8_opt->http == engine::HttpPolicy::deny,
+  require(keep_i8_opt && keep_i8_opt->kind == engine::OptionKind::text && keep_i8_opt->http == engine::HttpMode::deny,
           "H3 keep-int8-blocks is a local quant option");
   const auto qopts = parse_eng({"av-lambda=0.4", "keep-int8-blocks=0,1,48,49"});
   const auto qparsed = model::parse(qopts);
@@ -201,6 +202,144 @@ void run() {
               std::fabs(univ.loras[0].strength - 0.8f) < 1e-6f && univ.loras[0].apply == lora::Apply::branch,
           "branch lora parsed into opts.loras");
   require(univ.extra.empty(), "universal flags do not spill into opts.extra");
+
+  {
+    const engine::Options gated = parse_eng({
+        "lora=k.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
+        "lora=k.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41",
+        "lora=b.safetensors:0.6:blocks=0,5..12,40..49",
+        "lora=https://huggingface.co/org/repo/resolve/main/m.safetensors::branch:blocks=10..20:sigma=0.5..0.9",
+    });
+    require(gated.loras.size() == 4, "non-overlapping sigma LoRAs are not deduplicated");
+    require(std::fabs(gated.loras[0].strength - 0.8f) < 1e-6f && gated.loras[0].apply == lora::Apply::branch &&
+                std::fabs(gated.loras[0].sigma.lo - 0.76f) < 1e-6f &&
+                std::fabs(gated.loras[0].sigma.hi - 1.0f) < 1e-6f && gated.loras[0].blocks.active &&
+                gated.loras[0].blocks.contains(0) && gated.loras[0].blocks.contains(41) &&
+                !gated.loras[0].blocks.contains(42) && lora::format_blocks(gated.loras[0].blocks) == "0..41",
+            "sigma+blocks branch LoRA parsed accurately");
+    require(std::fabs(gated.loras[1].strength - 0.3f) < 1e-6f &&
+                std::fabs(gated.loras[1].sigma.lo - 0.0f) < 1e-6f &&
+                std::fabs(gated.loras[1].sigma.hi - 0.75f) < 1e-6f,
+            "second non-overlapping sigma regime of same file preserved");
+    require(gated.loras[2].apply == lora::Apply::fold && gated.loras[2].blocks.contains(0) &&
+                gated.loras[2].blocks.contains(12) && !gated.loras[2].blocks.contains(13) &&
+                lora::format_blocks(gated.loras[2].blocks) == "0,5..12,40..49",
+            "fold LoRA accepts :blocks= without :branch");
+    require(parse::utf8_from_path(gated.loras[3].path) ==
+                "https://huggingface.co/org/repo/resolve/main/m.safetensors" &&
+                std::fabs(gated.loras[3].strength - 1.f) < 1e-6f && gated.loras[3].apply == lora::Apply::branch &&
+                std::fabs(gated.loras[3].sigma.lo - 0.5f) < 1e-6f && gated.loras[3].blocks.contains(15),
+            "URL LoRA supports empty strength + swapped modifier order");
+
+    const engine::Options inclusive_seam = parse_eng({
+        "lora=k.safetensors:0.8:branch:sigma=0.75..1.0:blocks=0..41",
+        "lora=k.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41",
+    });
+    require(inclusive_seam.loras.size() == 2 &&
+                std::fabs(inclusive_seam.loras[0].sigma.lo - 0.75f) < 1e-6f &&
+                std::fabs(inclusive_seam.loras[1].sigma.hi - 0.75f) < 1e-6f,
+            "distinct inclusive-seam sigma regimes of same file are both kept");
+
+    const engine::Options neg_zero = parse_eng({
+        "lora=k.safetensors:0.8:branch:sigma=-0.0..1.0",
+        "lora=j.safetensors:0.5:branch:sigma=-0.0..-0.0",
+    });
+    require(neg_zero.loras.size() == 2 && neg_zero.loras[0].sigma.lo == 0.f &&
+                !std::signbit(neg_zero.loras[0].sigma.lo) && neg_zero.loras[1].sigma.lo == 0.f &&
+                !std::signbit(neg_zero.loras[1].sigma.lo) && neg_zero.loras[1].sigma.hi == 0.f &&
+                !std::signbit(neg_zero.loras[1].sigma.hi),
+            "-0.0 sigma endpoints normalize to +0.0");
+
+    const engine::Options spaced = parse_eng({
+        "lora=foo.safetensors: branch",
+        "lora=bar.safetensors:blocks=0..3",
+        "lora=r.safetensors:ref",
+        "lora=r2.safetensors:1.0: ref ",
+        "lora=r3.safetensors: ref ",
+    });
+    require(spaced.loras.size() == 2 && spaced.loras[0].path == "foo.safetensors" &&
+                std::fabs(spaced.loras[0].strength - 1.f) < 1e-6f && spaced.loras[0].apply == lora::Apply::branch &&
+                spaced.loras[1].path == "bar.safetensors" && spaced.loras[1].blocks.active &&
+                lora::format_blocks(spaced.loras[1].blocks) == "0..3",
+            "trimmed strengthless : branch and :blocks= parse cleanly");
+    require(spaced.extra == std::vector<std::string>({"lora=r.safetensors:1.0:ref",
+                                                      "lora=r2.safetensors:1.0:ref",
+                                                      "lora=r3.safetensors:1.0:ref"}),
+            "strengthless and whitespace :ref normalize cleanly in opts.extra");
+    const model::Options ref_strengthless = model::parse(parse_eng({"lora=r.safetensors:ref"}));
+    require(ref_strengthless.codec_opsd.lora == "r.safetensors" &&
+                std::fabs(ref_strengthless.codec_opsd.lora_strength - 1.f) < 1e-6f,
+            "H3 model::parse accepts strengthless :ref LoRA");
+
+    const engine::Options dup = parse_eng({
+        "lora=k.safetensors:0.5:branch:sigma=0.75..1.0:blocks=0..41",
+        "lora=k.safetensors:0.9:branch:sigma=0.75..1.0:blocks=0..41",
+    });
+    require(dup.loras.size() == 1 && std::fabs(dup.loras[0].strength - 0.9f) < 1e-6f,
+            "identical path+sigma+blocks deduplicates with last-wins");
+
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:sigma=0...1"}); }).find("sigma") !=
+                std::string::npos,
+            "triple-dot sigma=0...1 fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:fold:sigma=0.75..1.0"}); }).find(":branch") !=
+                std::string::npos,
+            ":fold + :sigma= fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:fold:sigma=0.0..1.0"}); }).find(":branch") !=
+                std::string::npos,
+            ":fold + :sigma=0.0..1.0 fails fast consistently");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:sigma=0.75..1.0"}); }).find(":branch") !=
+                std::string::npos,
+            "implicit :fold + :sigma= fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:sigma=0.0..1.0"}); }).find(":branch") !=
+                std::string::npos,
+            "implicit :fold + :sigma=0.0..1.0 fails fast consistently");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:ref:sigma=0.5..1.0"}); }).find(":ref") !=
+                std::string::npos,
+            ":ref + :sigma= fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:ref:blocks=0..5"}); }).find(":ref") !=
+                std::string::npos,
+            ":ref + :blocks= fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:sigma=0.8..0.2"}); }).find("sigma") !=
+                std::string::npos,
+            "inverted sigma range fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:blocks=5..2"}); }).find("blocks") !=
+                std::string::npos,
+            "inverted blocks range fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:blocks=256"}); }).find("block index") !=
+                std::string::npos,
+            "out-of-range block index fails fast");
+    cli::RenderSpec http_spec;
+    cli::apply_spec_field(http_spec, "lora", "k.safetensors:0.8:branch:sigma=0.75..1.0:blocks=0..41",
+                          cli::SpecMode::http_upload);
+    cli::apply_spec_field(http_spec, "lora", "k.safetensors:0.8:branch:SIGMA=0.5..1.0: BLOCKS = 0..41 ",
+                          cli::SpecMode::http_upload);
+    require(http_spec.options.size() == 2 &&
+                http_spec.options[0] == "lora=k.safetensors:0.8:branch:sigma=0.75..1.0:blocks=0..41" &&
+                http_spec.options[1] == "lora=k.safetensors:0.8:branch:SIGMA=0.5..1.0: BLOCKS = 0..41 ",
+            "HTTP bare asset guard allows case-insensitive trimmed :sigma= and :blocks= numeric ranges");
+    require(!check::error_of([&] {
+              cli::RenderSpec bad;
+              cli::apply_spec_field(bad, "lora", "../k.safetensors:0.8:branch:sigma=0.75..1.0",
+                                    cli::SpecMode::http_upload);
+            }).empty() &&
+                !check::error_of([&] {
+                  cli::RenderSpec bad;
+                  cli::apply_spec_field(bad, "lora", "k.safetensors:vae=..foo", cli::SpecMode::http_upload);
+                }).empty() &&
+                !check::error_of([&] {
+                  cli::RenderSpec bad;
+                  cli::apply_spec_field(bad, "lora", "k.safetensors:..=1", cli::SpecMode::http_upload);
+                }).empty() &&
+                !check::error_of([&] {
+                  cli::RenderSpec bad;
+                  cli::apply_spec_field(bad, "lora", "k.safetensors:branch:sigma=..", cli::SpecMode::http_upload);
+                }).empty() &&
+                !check::error_of([&] {
+                  cli::RenderSpec bad;
+                  cli::apply_spec_field(bad, "lora", "k.safetensors:branch:sigma=0...1", cli::SpecMode::http_upload);
+                }).empty(),
+            "HTTP bare asset guard rejects path traversal, :..=1, bare .., and triple dots");
+  }
 
   const std::string bad_sampler = check::error_of([&] { h3_fam->validate(parse_eng({"sampler=flowmatch"})); });
   require(bad_sampler.find("sampler") != std::string::npos,
@@ -316,11 +455,11 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   full.video_encode = {12, "yuv444p", "h264_nvenc", "p4"};
   full.video_flags = {.has_crf = true, .has_codec = true, .has_preset = true};
 
-  const nlohmann::json full_json = cli::spec_to_json(full);
+  const nlohmann::json full_json = cli::to_json(full);
   require(full_json.at("tela_version") == TELA_VERSION,
           "spec_to_json must embed TELA_VERSION: " + full_json.dump());
   cli::RenderSpec full_back;
-  cli::parse_spec_json(full_json, full_back, cli::SpecPolicy::local_fs);
+  cli::parse_spec_json(full_json, full_back, cli::SpecMode::local_fs);
   require(full_back.prompt == full.prompt && full_back.prompt_neg == full.prompt_neg &&
               full_back.model == full.model && full_back.size == full.size &&
               full_back.width == full.width && full_back.height == full.height &&
@@ -335,16 +474,16 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
 
   cli::RenderSpec mp_spec;
   mp_spec.prompt = "Megapixel spec";
-  cli::apply_spec_field(mp_spec, "size", "0.92mp", cli::SpecPolicy::local_fs);
+  cli::apply_spec_field(mp_spec, "size", "0.92mp", cli::SpecMode::local_fs);
   mp_spec.seconds = 3.5;
   mp_spec.seed = 7;
-  const nlohmann::json mp_json = cli::spec_to_json(mp_spec);
+  const nlohmann::json mp_json = cli::to_json(mp_spec);
   require(!mp_json.contains("crf") && !mp_json.contains("pix_fmt") && !mp_json.contains("video_codec") &&
               !mp_json.contains("video_preset") && !mp_json.contains("width") &&
               mp_json.at("size") == "0.92mp" && mp_json.at("seconds") == 3.5,
           "megapixel RenderSpec JSON omits default video_encode and zero dims: " + mp_json.dump());
   cli::RenderSpec mp_back;
-  cli::parse_spec_json(mp_json, mp_back, cli::SpecPolicy::local_fs);
+  cli::parse_spec_json(mp_json, mp_back, cli::SpecMode::local_fs);
   require(mp_back.size == "0.92mp" && mp_back.width == 0 && mp_back.height == 0 &&
               mp_back.seconds.has_value() && std::abs(*mp_back.seconds - 3.5) < 1e-9 &&
               mp_back.options == std::vector<std::string>{"megapixels=0.92"},
@@ -353,11 +492,11 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   cli::RenderSpec mixed = mp_spec;
   mixed.width = 736;
   mixed.height = 1312;
-  const nlohmann::json mixed_json = cli::spec_to_json(mixed);
+  const nlohmann::json mixed_json = cli::to_json(mixed);
   require(!mixed_json.contains("size") && mixed_json.at("width") == 736 && mixed_json.at("height") == 1312,
           "conflicting megapixel size omitted when concrete width/height are set");
   cli::RenderSpec mixed_back;
-  cli::parse_spec_json(mixed_json, mixed_back, cli::SpecPolicy::local_fs);
+  cli::parse_spec_json(mixed_json, mixed_back, cli::SpecMode::local_fs);
   cli::validate_spec_geometry(mixed_back);
   require(mixed_back.width == 736 && mixed_back.height == 1312, "mixed spec round-trips valid geometry");
 
@@ -379,7 +518,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
     std::ifstream in(sidecar, std::ios::binary);
     const nlohmann::json loaded = nlohmann::json::parse(in);
     cli::RenderSpec sidecar_back;
-    cli::parse_spec_json(loaded, sidecar_back, cli::SpecPolicy::local_fs);
+    cli::parse_spec_json(loaded, sidecar_back, cli::SpecMode::local_fs);
     require(sidecar_back.prompt == full.prompt && sidecar_back.seed == full.seed &&
                 sidecar_back.width == full.width && sidecar_back.height == full.height &&
                 sidecar_back.frames == full.frames && sidecar_back.refs == full.refs &&
@@ -466,7 +605,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
     replay_spec.options = {"steps=6", "quant=dit=int8"};
     const fs::path replay_png = meta_dir / "replay_src.png";
     const fs::path replay_json = meta_dir / "replay_src.json";
-    cli::write_output_media(pout, replay_png, {}, 24.0, cli::spec_to_json(replay_spec).dump());
+    cli::write_output_media(pout, replay_png, {}, 24.0, cli::to_json(replay_spec).dump());
     cli::write_metadata_sidecar(replay_png, replay_spec);
 
     const CliResult from_png_dry =
@@ -949,28 +1088,28 @@ TEST_NOINLINE void test_ref_tokens_window_audio(const model::Options& base) {
       expect_rejected(bad_aw, "audio");
     }
 
-    const cli::AudioSpec s1 = cli::parse_audio_spec("voice.wav:0.4s-2.8s");
+    const cli::AudioSpec s1 = cli::parse_audio_entry("voice.wav:0.4s-2.8s");
     require(!s1.is_mode && s1.path == "voice.wav" && s1.option_value == "forced:0.4s-2.8s",
             "parse_audio_spec splits voice.wav:0.4s-2.8s");
-    const cli::AudioSpec s2 = cli::parse_audio_spec(R"(D:\audio\voice.wav:400ms-2800ms)");
+    const cli::AudioSpec s2 = cli::parse_audio_entry(R"(D:\audio\voice.wav:400ms-2800ms)");
     require(!s2.is_mode && s2.path == R"(D:\audio\voice.wav)" && s2.option_value == "forced:400ms-2800ms",
             "parse_audio_spec handles Windows drive path with :START-END");
-    const cli::AudioSpec s3 = cli::parse_audio_spec(R"(C:\dir\voice.wav)");
+    const cli::AudioSpec s3 = cli::parse_audio_entry(R"(C:\dir\voice.wav)");
     require(!s3.is_mode && s3.path == R"(C:\dir\voice.wav)" && s3.option_value.empty(),
             "parse_audio_spec preserves Windows path without range");
-    const cli::AudioSpec s4 = cli::parse_audio_spec("C:voice.wav");
+    const cli::AudioSpec s4 = cli::parse_audio_entry("C:voice.wav");
     require(!s4.is_mode && s4.path == "C:voice.wav" && s4.option_value.empty(),
             "parse_audio_spec preserves Windows drive-relative path without range");
-    const cli::AudioSpec s5 = cli::parse_audio_spec("C:voice.wav:0.4s-2.8s");
+    const cli::AudioSpec s5 = cli::parse_audio_entry("C:voice.wav:0.4s-2.8s");
     require(!s5.is_mode && s5.path == "C:voice.wav" && s5.option_value == "forced:0.4s-2.8s",
             "parse_audio_spec splits Windows drive-relative path with range");
-    const cli::AudioSpec s6 = cli::parse_audio_spec("clip-1-2.wav");
+    const cli::AudioSpec s6 = cli::parse_audio_entry("clip-1-2.wav");
     require(!s6.is_mode && s6.path == "clip-1-2.wav" && s6.option_value.empty(),
             "parse_audio_spec preserves hyphenated filename without range");
-    const cli::AudioSpec s7 = cli::parse_audio_spec("my:clip.wav");
+    const cli::AudioSpec s7 = cli::parse_audio_entry("my:clip.wav");
     require(!s7.is_mode && s7.path == "my:clip.wav" && s7.option_value.empty(),
             "parse_audio_spec preserves colon filename when suffix is not a time window");
-    const cli::AudioSpec s8 = cli::parse_audio_spec("forced:0.4s-2.8s");
+    const cli::AudioSpec s8 = cli::parse_audio_entry("forced:0.4s-2.8s");
     require(s8.is_mode && s8.path.empty() && s8.option_value == "forced:0.4s-2.8s",
             "parse_audio_spec parses forced:0.4s-2.8s");
     for (const char* bad_spec : {"", "generate:0.4s-2.8s", "none:0.4s-2.8s", "voice.wav:300-800",
@@ -978,7 +1117,7 @@ TEST_NOINLINE void test_ref_tokens_window_audio(const model::Options& base) {
                                  R"(C:\dir\voice.wav:300-800)"}) {
       bool threw = false;
       try {
-        (void)cli::parse_audio_spec(bad_spec);
+        (void)cli::parse_audio_entry(bad_spec);
       } catch (const std::exception&) {
         threw = true;
       }
@@ -986,7 +1125,7 @@ TEST_NOINLINE void test_ref_tokens_window_audio(const model::Options& base) {
     }
 
     cli::RenderSpec spec;
-    cli::apply_spec_field(spec, "audio", R"(D:\audio\voice.wav:0.4s-2.8s)", cli::SpecPolicy::local_fs);
+    cli::apply_spec_field(spec, "audio", R"(D:\audio\voice.wav:0.4s-2.8s)", cli::SpecMode::local_fs);
     require(spec.refs.size() == 1 && spec.refs[0] == R"(D:\audio\voice.wav)" &&
                 spec.options.size() == 1 && spec.options[0] == "audio=forced:0.4s-2.8s",
             "apply_spec_field splits local audio path and forced window");
@@ -1269,7 +1408,7 @@ TEST_NOINLINE void test_spectral_model_spec() {
           "spectral=off and no spectral flag pass on any model");
 
   const engine::OptionDef* def = engine::find_option("spectral");
-  require(def != nullptr && def->http == engine::HttpPolicy::allow, "spectral is a model-agnostic engine option allowed over HTTP");
+  require(def != nullptr && def->http == engine::HttpMode::allow, "spectral is a model-agnostic engine option allowed over HTTP");
   const engine::Options parsed = engine::parse(std::vector<std::string_view>{"spectral=on:0.02:0.5"});
   require(parsed.spectral.mode == tela::spectral::Mode::online && parsed.spectral.delta == 0.02f && parsed.spectral.min_scale == 0.5f &&
               parsed.extra.empty(),
@@ -1444,8 +1583,8 @@ void test_stop_preview_options() {
   }
   const engine::OptionDef* stop_preview = h3 ? engine::find_option("stop-preview", h3) : nullptr;
   require(stop_preview != nullptr && stop_preview->role == engine::OptionRole::latent_only &&
-              stop_preview->http == engine::HttpPolicy::deny,
-          "stop-preview is registered as a latent-only, HttpPolicy::deny option");
+              stop_preview->http == engine::HttpMode::deny,
+          "stop-preview is registered as a latent-only, HttpMode::deny option");
   const model::Options stopped_only = parse({"stop-after-step=2"});
   require(stopped_only.stop_after_step == 2 && !stopped_only.stop_preview && stopped_only.skips_decode(),
           "stop-after-step without stop-preview skips decode");
@@ -1610,23 +1749,23 @@ int main(int argc, char** argv) {
     test_ref_tokens_window_audio(base);
 
     {
-      const cli::ParsedRef match_ref = cli::parse_ref_spec("face.png:match");
+      const cli::ParsedRef match_ref = cli::parse_ref_entry("face.png:match");
       require(match_ref.kind == cli::RefKind::image && match_ref.mp == 0.0 && match_ref.short_edge == 0,
               "parse_ref_spec maps face.png:match to the default generation area");
-      const cli::ParsedRef max_ref = cli::parse_ref_spec("face.png:max");
+      const cli::ParsedRef max_ref = cli::parse_ref_entry("face.png:max");
       require(max_ref.kind == cli::RefKind::image && max_ref.mp == 0.0 && max_ref.short_edge == cli::k_ref_max_short_edge,
               "parse_ref_spec maps face.png:max to the 2048 short-edge cap");
-      const cli::ParsedRef max_win = cli::parse_ref_spec("face.png:max:w1-2");
+      const cli::ParsedRef max_win = cli::parse_ref_entry("face.png:max:w1-2");
       require(max_win.short_edge == cli::k_ref_max_short_edge && max_win.window_mask != 0,
               "parse_ref_spec combines :max with a window scope");
-      const cli::ParsedRef win_max = cli::parse_ref_spec("face.png:w1-2:max");
-      const cli::ParsedRef win_match = cli::parse_ref_spec("face.png:w0,2:match");
+      const cli::ParsedRef win_max = cli::parse_ref_entry("face.png:w1-2:max");
+      const cli::ParsedRef win_match = cli::parse_ref_entry("face.png:w0,2:match");
       require(win_max.path == max_win.path && win_max.short_edge == max_win.short_edge &&
                   win_max.window_mask == max_win.window_mask && win_match.short_edge == 0 && win_match.window_mask == 5ull,
               "parse_ref_spec reads the size suffix on either side of :w");
-      const cli::ParsedRef area_ref = cli::parse_ref_spec("face.png:0.92mp");
+      const cli::ParsedRef area_ref = cli::parse_ref_entry("face.png:0.92mp");
       require(area_ref.mp == 0.92 && area_ref.short_edge == 0, "parse_ref_spec leaves an explicit area suffix alone");
-      const cli::ParsedRef drive_ref = cli::parse_ref_spec(R"(C:\refs\face.png:max)");
+      const cli::ParsedRef drive_ref = cli::parse_ref_entry(R"(C:\refs\face.png:max)");
       require(drive_ref.short_edge == cli::k_ref_max_short_edge && drive_ref.path == R"(C:\refs\face.png)",
               "parse_ref_spec reads :max after a Windows drive path");
       const cli::RefBundle bundle = cli::parse_refs({"face.png:w0:max", "tail.mp4:0.23mp:w0"});
@@ -1634,14 +1773,14 @@ int main(int argc, char** argv) {
                   bundle.sheets[0].window_mask == 1ull && bundle.guides.size() == 1,
               "parse_refs keeps :max on the image sheet only");
 
-      const cli::ParsedRef prompt_ref = cli::parse_ref_spec("mood.png:1mp:prompt");
-      const cli::ParsedRef prompt_first = cli::parse_ref_spec("mood.png:prompt:1mp");
-      const cli::ParsedRef prompt_max = cli::parse_ref_spec("mood.png:prompt:max");
+      const cli::ParsedRef prompt_ref = cli::parse_ref_entry("mood.png:1mp:prompt");
+      const cli::ParsedRef prompt_first = cli::parse_ref_entry("mood.png:prompt:1mp");
+      const cli::ParsedRef prompt_max = cli::parse_ref_entry("mood.png:prompt:max");
       require(prompt_ref.prompt_only && prompt_ref.mp == 1.0 && prompt_first.prompt_only && prompt_first.mp == 1.0 &&
                   prompt_max.prompt_only && prompt_max.short_edge == cli::k_ref_max_short_edge &&
                   prompt_ref.path == "mood.png",
               ":prompt parses in any suffix order alongside :size or :max");
-      const cli::ParsedRef prompt_clip = cli::parse_ref_spec("clip.mp4:0.23mp:prompt:w1");
+      const cli::ParsedRef prompt_clip = cli::parse_ref_entry("clip.mp4:0.23mp:prompt:w1");
       require(prompt_clip.prompt_only && prompt_clip.window_mask == 2ull && prompt_clip.mp == 0.23,
               ":prompt composes with a video size and window scope");
       const cli::RefBundle prompt_bundle = cli::parse_refs({"a.png", "b.png:prompt", "c.mp4:prompt"});
@@ -1660,7 +1799,7 @@ int main(int argc, char** argv) {
       const std::vector<tela_picture> matched = cli::make_sheet_views({pic}, {cli::SheetRef{}});
       require(matched.size() == 1 && matched[0].megapixels == 0.0,
               "make_sheet_views leaves a plain image ref at the generation area");
-      const cli::ParsedRef colon_name = cli::parse_ref_spec("2026-01-01_12:30.png:prompt");
+      const cli::ParsedRef colon_name = cli::parse_ref_entry("2026-01-01_12:30.png:prompt");
       require(colon_name.prompt_only && colon_name.path == "2026-01-01_12:30.png",
               "parse_ref_spec keeps colons before the extension while peeling :prompt");
       for (const char* bad_ref : {"face.png:max:max", "face.png:match:match", "face.png:max:match",
@@ -1669,7 +1808,7 @@ int main(int argc, char** argv) {
                                   "face.png:text-only", "face.png:vlm", R"(C:\refs\face.png:text-only)"}) {
         bool threw = false;
         try {
-          (void)cli::parse_ref_spec(bad_ref);
+          (void)cli::parse_ref_entry(bad_ref);
         } catch (const std::exception&) {
           threw = true;
         }
@@ -2041,38 +2180,38 @@ int main(int argc, char** argv) {
         require(!engine::parse(os_off).is_oneshot, "oneshot=off clears is_oneshot");
 
         cli::RenderSpec dub_spec{};
-        cli::apply_spec_field(dub_spec, "dub", "clip.mp4", cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_spec, "dub", "clip.mp4", cli::SpecMode::local_fs);
         require(dub_spec.options == std::vector<std::string>{"dub=clip.mp4"},
                 "--dub stores clean dub=<video> without synthetic canvas/lock-video/audio options");
         require(cli::dub_source_video(dub_spec.options) == fs::path("clip.mp4"),
                 "dub_source_video resolves active --dub path");
-        cli::apply_spec_field(dub_spec, "dub", "next.mp4", cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_spec, "dub", "next.mp4", cli::SpecMode::local_fs);
         require(cli::dub_source_video(dub_spec.options) == fs::path("next.mp4"),
                 "later --dub overrides earlier --dub");
-        cli::apply_spec_field(dub_spec, "dub", "off", cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_spec, "dub", "off", cli::SpecMode::local_fs);
         require(cli::dub_source_video(dub_spec.options).empty(), "dub=off clears active dub video");
         require(!check::error_of([&] {
                   cli::RenderSpec s{};
-                  cli::apply_spec_field(s, "v2a", "clip.mp4", cli::SpecPolicy::local_fs);
+                  cli::apply_spec_field(s, "v2a", "clip.mp4", cli::SpecMode::local_fs);
                 }).empty(),
                 "--v2a is removed and rejected as unknown");
         require(!check::error_of([&] {
                   cli::RenderSpec s{};
-                  cli::apply_spec_field(s, "lock-video", "on", cli::SpecPolicy::local_fs);
+                  cli::apply_spec_field(s, "lock-video", "on", cli::SpecMode::local_fs);
                 }).empty(),
                 "--lock-video is removed and rejected as unknown");
         require(!check::error_of([&] {
                   cli::RenderSpec s{};
-                  cli::apply_spec_field(s, "dub", "/etc/passwd", cli::SpecPolicy::http_upload);
+                  cli::apply_spec_field(s, "dub", "/etc/passwd", cli::SpecMode::http_upload);
                 }).empty(),
                 "HTTP upload policy rejects local path for --dub");
         const fs::path dub_real = scratch / "dub_real.mp4";
         std::ofstream(dub_real) << "stub";
         cli::RenderSpec dub_override_spec{};
-        cli::apply_spec_field(dub_override_spec, "dub", (scratch / "deleted_old.mp4").string(), cli::SpecPolicy::local_fs);
-        cli::apply_spec_field(dub_override_spec, "dub", dub_real.string(), cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_override_spec, "dub", (scratch / "deleted_old.mp4").string(), cli::SpecMode::local_fs);
+        cli::apply_spec_field(dub_override_spec, "dub", dub_real.string(), cli::SpecMode::local_fs);
         cli::validate_local_media_inputs(dub_override_spec);
-        cli::apply_spec_field(dub_override_spec, "dub", "off", cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_override_spec, "dub", "off", cli::SpecMode::local_fs);
         cli::validate_local_media_inputs(dub_override_spec);
         const std::vector<std::string> dub_plus_canvas = {"dub=" + dub_real.string(), "canvas=" + dub_real.string()};
         require(check::error_of([&] { cli::preflight_validate_options(dub_plus_canvas); }).find("--dub") !=
@@ -3211,6 +3350,32 @@ int main(int argc, char** argv) {
             require(m.loras.size() == 1 && m.loras[0].strength == 1.5f && m.loras[0].apply == lora::Apply::branch &&
                         count_substr(err, want_warn) == 1,
                     "duplicate explicit LoRA keeps last entry and emits exact warning once, got:\n" + err);
+          }
+
+          {
+            const std::vector<std::string_view> gated_args = {
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
+            };
+            const engine::Options eng_gated = engine::parse_with_auto_preset(gated_args, {}, true, def_preset);
+            model::Options m_gated = model::parse(eng_gated, false);
+            const std::string err_gated = capture_stderr([&] { engine::resolve_loras(m_gated, roots, true); });
+            require(m_gated.loras.size() == 1 && m_gated.auto_preset_lora_count == 0 &&
+                        std::fabs(m_gated.loras[0].strength - 0.8f) < 1e-6f &&
+                        std::fabs(m_gated.loras[0].sigma.lo - 0.76f) < 1e-6f &&
+                        m_gated.loras[0].blocks.active &&
+                        err_gated.find("warning: duplicate LoRA") == std::string::npos,
+                    "auto-preset Pika superseded by explicit sigma+blocks override without double-stacking");
+
+            const std::vector<std::string_view> split_args = {
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41",
+            };
+            const engine::Options eng_split = engine::parse_with_auto_preset(split_args, {}, true, def_preset);
+            model::Options m_split = model::parse(eng_split, false);
+            const std::string err_split = capture_stderr([&] { engine::resolve_loras(m_split, roots, true); });
+            require(m_split.loras.size() == 2 && m_split.auto_preset_lora_count == 0 &&
+                        err_split.find("warning: duplicate LoRA") == std::string::npos,
+                    "auto-preset Pika superseded cleanly by two explicit sigma regimes (not 3)");
           }
 
           if (!sym_ec) {

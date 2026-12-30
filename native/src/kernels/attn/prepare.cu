@@ -459,13 +459,13 @@ DenseOperands carve_dense(Path path, void* workspace, int rows, int heads) {
 }
 
 void prepare_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, bool center_v) {
   switch (path) {
     case Path::mma_int8_f16: return prepare<Path::mma_int8_f16>(src, order, rows, heads, ops, stream);
     case Path::mma_fp8: return prepare<Path::mma_fp8>(src, order, rows, heads, ops, stream);
     case Path::mma_int8: return prepare<Path::mma_int8>(src, order, rows, heads, ops, stream);
     case Path::mma_fp4:
-      return prepare_dense_fp4_120a(src, order, rows, heads, ops, k_default_fp4_pv_mode, stream);
+      return prepare_dense_fp4_120a(src, order, rows, heads, ops, k_default_fp4_pv_mode, stream, center_v);
   }
 }
 

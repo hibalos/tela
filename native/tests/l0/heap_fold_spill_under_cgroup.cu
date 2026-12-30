@@ -4,7 +4,7 @@
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
-#include "core/spill_file.h"
+#include "core/spill_file_cuda.h"
 #include "core/capacity.h"
 #include "gpu/memory_plan.h"
 
@@ -242,11 +242,11 @@ void test_async_ring_with_spilled_ranges(const fs::path& spill_root, tela::gpu::
     const auto* raw = reinterpret_cast<const std::byte*>(expected[i].data());
     if ((i & 1) == 0) {
       const tela::SpillRange r = session.write_host(raw, k_slot);
-      pieces.copies[i] = {r.copy(0)};
+      pieces.copies[i] = {tela::spill_copy(r, 0)};
     } else {
       const tela::SpillRange r0 = session.write_host(raw, k_half);
       const tela::SpillRange r1 = session.write_host(raw + k_half, k_half);
-      pieces.copies[i] = {r0.copy(0), r1.copy(k_half)};
+      pieces.copies[i] = {tela::spill_copy(r0, 0), tela::spill_copy(r1, k_half)};
     }
   }
 

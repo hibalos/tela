@@ -377,7 +377,7 @@ void Ledger::Grant::absorb(Grant&& o) {
   o.owner_.reset(); o.debits_.clear(); o.backed_ = false;
 }
 
-void Ledger::Grant::release_impl(std::optional<std::size_t> partial, const Action& fn) {
+void Ledger::Grant::release_impl(std::optional<std::size_t> partial, ActionRef fn) {
   if (!owner_ || !backed_) throw std::logic_error("memory grant is not backed");
   if (partial && *partial == 0) { fn(); return; }
   auto owner = owner_;
@@ -407,13 +407,10 @@ void Ledger::Grant::release_impl(std::optional<std::size_t> partial, const Actio
   if (retiring) { owner_.reset(); debits_.clear(); backed_ = false; }
 }
 
-void Ledger::Grant::teardown_impl(std::optional<std::size_t> partial, const Action& fn) noexcept {
+void Ledger::Grant::teardown_impl(std::optional<std::size_t> partial, ActionRef fn) noexcept {
   try { if (!is_backed() || (partial && *partial == 0)) fn(); else release_impl(partial, fn); }
   catch (const std::exception& e) { std::fprintf(stderr, "memory teardown failed: %s\n", e.what()); }
   catch (...) { std::fputs("memory teardown failed\n", stderr); }
 }
-void Ledger::Grant::release(const Action& fn) { release_impl(std::nullopt, fn); }
-void Ledger::Grant::teardown(const Action& fn) noexcept { teardown_impl(std::nullopt, fn); }
-void Ledger::Grant::teardown_bytes(std::size_t bytes, const Action& fn) noexcept { teardown_impl(bytes, fn); }
 
 }  // namespace tela::admission

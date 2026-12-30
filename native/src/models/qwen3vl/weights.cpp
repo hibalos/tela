@@ -784,7 +784,7 @@ struct PackedLayerCache {
       const fs::path dir = spec.path.parent_path();
       fs::create_directories(dir, ec);
       if (ec || !fs::is_directory(dir, ec)) return std::nullopt;
-      quant::sweep_stale_temps(dir, spec.tag);
+      os::sweep_stale_temps(dir, spec.tag);
       const auto sp = fs::space(dir, ec);
       if (ec || sp.available < k_cache_free_headroom_bytes || sp.available - k_cache_free_headroom_bytes < total)
         return std::nullopt;
@@ -979,7 +979,7 @@ AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_
   out.host.pieces.copies.resize(lay.starts.size());
   for (std::size_t p = 0; p < lay.starts.size(); ++p) {
     out.bases[p] = base + lay.starts[p];
-    out.host.pieces.copies[p] = {{out.bases[p], 0, lay.ends[p]}};
+    out.host.region->append_copies(lay.starts[p], 0, lay.ends[p], out.host.pieces.copies[p]);
   }
   return out;
 }
@@ -1684,7 +1684,7 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
   out.vocab_rows = static_cast<std::size_t>(tv.shape[0]);
   out.hidden = int(tv.shape[1]);
   if (tv.dtype == Dtype::i8) {
-    if (const auto spec = quant::read_comfy_quant_spec(checkpoint, base); spec && spec->convrot.value_or(false)) {
+    if (const auto spec = quant::parse_comfy_quant(checkpoint, base); spec && spec->convrot.value_or(false)) {
       quant::verify_convrot_256(checkpoint, base, out.hidden);
       out.convrot_256 = true;
     }
@@ -1794,6 +1794,10 @@ bool is_qwen3vl_checkpoint(const Safetensors& checkpoint) {
   if (!prefix) return false;
   const std::string lm(lm_root_of(*prefix));
   if (!checkpoint.has(lm + "embed_tokens.weight")) return false;
+  if (checkpoint.has(lm + "layers.0.linear_attn.A_log") ||
+      checkpoint.has(lm + "layers.0.linear_attn.in_proj_qkv.weight") ||
+      checkpoint.has(lm + "layers.0.linear_attn.in_proj_qkv.packed"))
+    return false;
   return checkpoint.has("visual.patch_embed.proj.weight") ||
          checkpoint.has("model.visual.patch_embed.proj.weight") ||
          checkpoint.has(lm + "layers.0.self_attn.q_proj.weight") ||
@@ -1823,12 +1827,16 @@ bool is_bf16_checkpoint(const Safetensors& checkpoint) {
 std::size_t layer_slot_bytes(WeightPrecision precision, const Config& cfg, int w4a8_group_size, int w4a8_rank,
                              bool w4a8_has_smooth, bool nvfp4_has_pre_scale) {
   Placer sizing({nullptr});
-  if (precision == WeightPrecision::bf16) walk_dense_layer<Dtype::bf16>(sizing, 0, "", cfg);
-  else if (precision == WeightPrecision::int4) walk_layer_w4(sizing, 0, "", cfg);
-  else if (precision == WeightPrecision::w4a8)
-    walk_layer_w4a8(sizing, 0, "", cfg, w4a8_group_size, w4a8_rank, w4a8_has_smooth);
-  else if (is_nvfp4_precision(precision)) walk_layer_nvfp4(sizing, 0, "", cfg, 0, true, nvfp4_has_pre_scale);
-  else walk_dense_layer<Dtype::i8>(sizing, 0, "", cfg);
+  switch (precision) {
+    case WeightPrecision::bf16: walk_dense_layer<Dtype::bf16>(sizing, 0, "", cfg); break;
+    case WeightPrecision::int8: walk_dense_layer<Dtype::i8>(sizing, 0, "", cfg); break;
+    case WeightPrecision::int4: walk_layer_w4(sizing, 0, "", cfg); break;
+    case WeightPrecision::w4a8: walk_layer_w4a8(sizing, 0, "", cfg, w4a8_group_size, w4a8_rank, w4a8_has_smooth); break;
+    case WeightPrecision::nvfp4:
+    case WeightPrecision::nvfp4a8:
+      walk_layer_nvfp4(sizing, 0, "", cfg, 0, true, nvfp4_has_pre_scale);
+      break;
+  }
   return sizing.end(0);
 }
 
@@ -2132,13 +2140,13 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
         if (!has_smooth) out_w.smooth_scale = nullptr;
         const auto raw =
             calibrator.calibrate_layer(d_w_fp32, x_rms_ptr, sp.rows, sp.cols, layer * 4 + pi, out_w, stream);
-        writer.write_dev(raw.q_weight, std::size_t(sp.rows) * (sp.cols / 2), stream);
-        writer.write_dev(raw.w_scale_nk, std::size_t(sp.rows) * (sp.cols / opts.group_size) * sizeof(__half), stream);
+        write_dev(writer, raw.q_weight, std::size_t(sp.rows) * (sp.cols / 2), stream);
+        write_dev(writer, raw.w_scale_nk, std::size_t(sp.rows) * (sp.cols / opts.group_size) * sizeof(__half), stream);
         if (opts.rank > 0) {
-          writer.write_dev(raw.lora_up, std::size_t(sp.rows) * opts.rank * sizeof(__nv_bfloat16), stream);
-          writer.write_dev(raw.lora_down_raw, std::size_t(opts.rank) * sp.cols * sizeof(__nv_bfloat16), stream);
+          write_dev(writer, raw.lora_up, std::size_t(sp.rows) * opts.rank * sizeof(__nv_bfloat16), stream);
+          write_dev(writer, raw.lora_down_raw, std::size_t(opts.rank) * sp.cols * sizeof(__nv_bfloat16), stream);
         }
-        if (has_smooth) writer.write_dev(raw.smooth_scale, std::size_t(sp.cols) * sizeof(__nv_bfloat16), stream);
+        if (has_smooth) write_dev(writer, raw.smooth_scale, std::size_t(sp.cols) * sizeof(__nv_bfloat16), stream);
       }
     }
     log_export_progress("text_w4a8", layer, cfg.layers, t0);
@@ -2256,9 +2264,9 @@ void export_nvfp4(const fs::path& checkpoint, const fs::path& out_path, cudaStre
       const linear::Weight out_w = linear::nvfp4::place_weight(d_nvfp4, sp.rows, sp.cols, hadamard, false);
       linear::nvfp4::quantize_weight(d_f32, out_w, stream, search_4over6);
       linear::nvfp4::unpack_weight_scales(out_w.block_scale, d_scales_lin, sp.rows, sp.cols, stream);
-      writer.write_dev(out_w.codes, std::size_t(sp.rows) * (sp.cols / 2), stream);
-      writer.write_dev(d_scales_lin, std::size_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems), stream);
-      writer.write_dev(out_w.scale, sizeof(float), stream);
+      write_dev(writer, out_w.codes, std::size_t(sp.rows) * (sp.cols / 2), stream);
+      write_dev(writer, d_scales_lin, std::size_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems), stream);
+      write_dev(writer, out_w.scale, sizeof(float), stream);
     }
     log_export_progress("text_nvfp4", layer, cfg.layers, t0);
   }

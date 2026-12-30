@@ -2,7 +2,7 @@
 #include "doctor.h"
 #include "engine/options.h"
 #include "models/h3/options.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <exception>
 #include <string>
@@ -60,10 +60,10 @@ void exercise_deep_cli_and_options_parsing() {
       {"spark", "on"},
       {"audio", "generate"},
   };
-  tela::cli::parse_spec_json(j, spec, tela::cli::SpecPolicy::local_fs);
+  tela::cli::parse_spec_json(j, spec, tela::cli::SpecMode::local_fs);
   tela::cli::validate_spec_geometry(spec);
   tela::cli::preflight_validate_options(spec.options);
-  const nlohmann::json roundtrip = tela::cli::spec_to_json(spec);
+  const nlohmann::json roundtrip = tela::cli::to_json(spec);
   require(roundtrip.at("width").get<int>() == 1280 && roundtrip.at("height").get<int>() == 720,
           "stack_headroom: spec JSON roundtrip");
 

@@ -88,7 +88,7 @@ class FakePreviewPipeline final : public engine::Pipeline {
   void release_vram(cudaStream_t) noexcept override {}
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_ = flag; }
-  void set_progress_tracker(engine::ProgressBandTracker* tracker) noexcept override { tracker_ = tracker; }
+  void set_progress_tracker(engine::ProgressBands* tracker) noexcept override { tracker_ = tracker; }
 
   engine::PreviewFramesView preview_frames() const noexcept override {
     std::lock_guard<std::mutex> lk(preview_mu_);
@@ -102,7 +102,7 @@ class FakePreviewPipeline final : public engine::Pipeline {
   std::atomic<std::uint64_t> calls_{0};
   std::atomic<bool> observed_cancel_{false};
   const std::atomic<bool>* cancel_ = nullptr;
-  engine::ProgressBandTracker* tracker_ = nullptr;
+  engine::ProgressBands* tracker_ = nullptr;
   std::vector<std::uint8_t> preview_buf_;
   mutable std::mutex preview_mu_;
   engine::PreviewFramesView preview_view_{};

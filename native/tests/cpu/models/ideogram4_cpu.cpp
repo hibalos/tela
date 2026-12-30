@@ -10,6 +10,7 @@
 #include "models/ideogram4/dit.h"
 #include "models/ideogram4/lora_policy.h"
 #include "models/ideogram4/options.h"
+#include "models/ideogram4/preview.h"
 #include "models/ideogram4/pipeline.h"
 #include "models/ideogram4/snapback.h"
 #include "models/ideogram4/vae.h"
@@ -169,29 +170,29 @@ void test_probe_and_options() {
   for (const auto& d : defs) {
     if (d.key == "vae") {
       saw_vae = true;
-      require(d.http == engine::HttpPolicy::deny && d.kind == engine::OptionKind::model_asset, "vae policy");
+      require(d.http == engine::HttpMode::deny && d.kind == engine::OptionKind::model_asset, "vae policy");
     } else if (d.key == "snapback") {
       saw_snapback = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "snapback policy");
+      require(d.http == engine::HttpMode::allow && d.kind == engine::OptionKind::flag, "snapback policy");
     } else if (d.key == "canvas") {
       saw_canvas = true;
-      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
+      require(d.http == engine::HttpMode::upload_only && d.kind == engine::OptionKind::media_input &&
                   d.role == engine::OptionRole::edit_canvas,
               "canvas policy and role");
     } else if (d.key == "mask") {
       saw_mask = true;
-      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
+      require(d.http == engine::HttpMode::upload_only && d.kind == engine::OptionKind::media_input &&
                   d.role == engine::OptionRole::edit_mask,
               "mask policy and role");
     } else if (d.key == "denoise") {
       saw_denoise = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::number, "denoise policy");
+      require(d.http == engine::HttpMode::allow && d.kind == engine::OptionKind::number, "denoise policy");
     } else if (d.key == "diff-diffusion") {
       saw_diff = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::text, "diff-diffusion policy");
+      require(d.http == engine::HttpMode::allow && d.kind == engine::OptionKind::text, "diff-diffusion policy");
     } else if (d.key == "facefix") {
       saw_facefix = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "facefix policy");
+      require(d.http == engine::HttpMode::allow && d.kind == engine::OptionKind::flag, "facefix policy");
     }
   }
   require(saw_vae && saw_snapback && saw_canvas && saw_mask && saw_denoise && saw_diff && saw_facefix,
@@ -254,7 +255,7 @@ void test_lora_policy() {
   ArchConfig arch{};
   arch.emb_dim = 2048;
   arch.intermediate_size = 6144;
-  const lora::KeyPolicy pol = lora_policy(arch);
+  const lora::KeyOps pol = lora_policy(arch);
 
   const auto q = pol.alias(pol.ctx, "transformer.layers.5.attention.to_q");
   const auto k = pol.alias(pol.ctx, "lora_unet_layers_5_attention_to_k");
@@ -553,6 +554,19 @@ void test_inpaint_options_and_patchify() {
       }
     }
   }
+
+  std::vector<float> velocity(z_tok.size()), z_part(z_tok.size()), latent;
+  for (std::size_t i = 0; i < z_tok.size(); ++i) {
+    velocity[i] = std::sin(float(i)) * 0.5f;
+    z_part[i] = z_tok[i] - 0.25f * velocity[i];
+  }
+  denoised_latent_2x2(z_part, velocity, 0.25f, grid_h, grid_w, ae_ch, latent);
+  require(latent.size() == z_chw.size(), "denoised_latent_2x2 output size");
+  for (std::size_t i = 0; i < latent.size(); ++i)
+    require(std::abs(latent[i] - z_chw[i]) < 1e-4f, "denoised_latent_2x2 steps to t=1 and undoes norm_patchify_2x2");
+  std::vector<std::uint8_t> preview_rgb;
+  project_preview_rgb(latent, lh, lw, preview_rgb);
+  require(preview_rgb.size() == static_cast<std::size_t>(lh) * lw * 3u, "project_preview_rgb output size");
 
   std::vector<float> mask_ae(static_cast<std::size_t>(lh) * lw);
   for (int y = 0; y < lh; ++y)

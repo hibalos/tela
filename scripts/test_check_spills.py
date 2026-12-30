@@ -494,6 +494,33 @@ def main() -> int:
         if not ok:
             failures += 1
 
+        # "test_" must NOT allowlist production substrings like fastest_/latest_; only boundary test_* names
+        checks += 1
+        ok = (
+            not gate.is_cold_allowlisted("fastest_attn_kernel kernels/attn.cu.o")
+            and not gate.is_cold_allowlisted("latest_state_kernel kernels/state.cu.o")
+            and gate.is_cold_allowlisted("test_dummy_kernel kernels/foo.cu.o")
+            and gate.is_cold_allowlisted("my_kernel CMakeFiles/test_foo.dir/bar.cu.o")
+            and "test_" not in gate.COLD_ALLOWLIST
+        )
+        print(f"{'PASS' if ok else 'FAIL'} cold-allowlist-test-boundary: ok={ok}")
+        if not ok:
+            failures += 1
+
+        # 0-match --filter or --arch MUST fail closed (exit 2)
+        checks += 1
+        rc_filt0, out_filt0 = run_gate(stubs["clean"], ("--strict-hot", "--filter", "no_such_kernel_xyz"), work)
+        rc_arch0, out_arch0 = run_gate(stubs["clean"], ("--strict-hot", "--arch", "sm_999"), work)
+        ok = (
+            rc_filt0 == 2
+            and "matched 0 kernel-arch entries" in out_filt0
+            and rc_arch0 == 2
+            and "matched 0 kernel-arch entries" in out_arch0
+        )
+        print(f"{'PASS' if ok else 'FAIL'} zero-match-filter-and-arch-fail-closed: filt={rc_filt0} arch={rc_arch0}")
+        if not ok:
+            failures += 1
+
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0
 

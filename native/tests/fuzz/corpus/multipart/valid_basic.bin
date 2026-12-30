@@ -1,0 +1,7 @@
+multipart/form-data; boundary=tela_seed_01
+
+--tela_seed_01
+Content-Disposition: form-data; name="prompt"
+
+hello world
+--tela_seed_01--
